@@ -1,0 +1,1108 @@
+//! Tier 3 AOT Native Compiler: lowers a verified v0.1 `CompiledModule` (Prefix AST IR)
+//! directly into standalone, zero-dependency Rust source and compiles it via `rustc -O`
+//! into a native executable.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::intrinsics::FIRST_USER_FN_ID;
+use crate::ir::{CompiledModule, NumValue, Token, decode_num_payload};
+use crate::opcode::Opcode;
+use crate::vm::skip_node;
+
+const AOT_RUNTIME_TEMPLATE: &str = include_str!("aot_runtime.rs");
+
+/// Emit a complete, self-contained Rust source file for `module`.
+pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
+    let mut out = String::with_capacity(AOT_RUNTIME_TEMPLATE.len() + module.tokens.len() * 24);
+    out.push_str(AOT_RUNTIME_TEMPLATE);
+    out.push_str("\n// =============================================================================\n");
+    out.push_str("// Generated AOT Module Code\n");
+    out.push_str("// =============================================================================\n\n");
+
+    // 1. Emit sidecar tables (STRS, KEYS, TYPES)
+    out.push_str("static STRS: &[&str] = &[\n");
+    for s in &module.tables.strs {
+        let _ = writeln!(out, "    {s:?},");
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("static KEYS: &[&str] = &[\n");
+    for k in &module.tables.keys {
+        let _ = writeln!(out, "    {k:?},");
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("static TYPES: &[(&str, &[(u16, u16)])] = &[\n");
+    for t in &module.tables.types {
+        let _ = write!(out, "    ({:?}, &[", t.name);
+        for &(k, ty) in &t.fields {
+            let _ = write!(out, "({k}, {ty}), ");
+        }
+        out.push_str("]),\n");
+    }
+    out.push_str("];\n\n");
+
+    // 2. Discover top-level <DEF> functions vs bare script expression
+    let mut fn_defs: Vec<(u16, u8, usize, usize)> = Vec::new(); // (id, arity, body_start, body_end)
+    let mut fn_arities: HashMap<u16, u8> = HashMap::new();
+    let mut bare_expr: Option<(usize, usize)> = None;
+
+    let mut pos = 0usize;
+    let tokens = &module.tokens;
+    while pos < tokens.len() {
+        match tokens[pos] {
+            Token::Op(Opcode::Use) | Token::Op(Opcode::Export) => {
+                pos += 2;
+            }
+            Token::Op(Opcode::Type) => {
+                pos += 2; // <TYPE> T:id
+                let n = match tokens.get(pos) {
+                    Some(&Token::Arity(n)) => {
+                        pos += 1;
+                        n as usize
+                    }
+                    other => return Err(format!("expected Arity in <TYPE>, got {other:?}")),
+                };
+                pos += n * 2;
+            }
+            Token::Op(Opcode::Def) => {
+                pos += 1;
+                let fn_id = match tokens.get(pos) {
+                    Some(&Token::Fn(id)) => {
+                        pos += 1;
+                        id
+                    }
+                    other => return Err(format!("expected FnId after <DEF>, got {other:?}")),
+                };
+                let arity = match tokens.get(pos) {
+                    Some(&Token::Arity(a)) => {
+                        pos += 1;
+                        a
+                    }
+                    other => return Err(format!("expected Arity after <DEF> #{fn_id}, got {other:?}")),
+                };
+                let body_start = pos;
+                skip_node(tokens, &mut pos)?;
+                let body_end = pos;
+                fn_defs.push((fn_id, arity, body_start, body_end));
+                fn_arities.insert(fn_id, arity);
+            }
+            _ => {
+                let start = pos;
+                skip_node(tokens, &mut pos)?;
+                bare_expr = Some((start, pos));
+            }
+        }
+    }
+
+    // 3. Emit each user function as a native Rust `fn fn_<id>(rt: &mut Rt, p0: &Val, ...) -> Res`
+    let mut cg = Codegen {
+        tokens,
+        strs: &module.tables.strs,
+        fn_arities: &fn_arities,
+        next_var: 0,
+    };
+
+    for &(fn_id, arity, body_start, body_end) in &fn_defs {
+        let body_slice = &tokens[body_start..body_end];
+        let needs_ret_or_defer = slice_contains_any(body_slice, &[Opcode::Ret, Opcode::Defer]);
+        let _ = write!(out, "#[inline]\nfn fn_{fn_id}(rt: &mut Rt");
+        for i in 0..arity {
+            let _ = write!(out, ", p{i}: &Val");
+        }
+        out.push_str(") -> Res {\n");
+
+        let mut ctx = FnCtx {
+            param_count: arity as usize,
+            param_is_ref: true,
+            locals: Vec::new(),
+            in_try_depth: 0,
+        };
+        let mut cur = body_start;
+        let expr_code = cg.emit_expr(&mut cur, &mut ctx)?;
+        if cur != body_end {
+            return Err(format!(
+                "AOT codegen consumed up to {cur}, expected {body_end} in fn #{fn_id}"
+            ));
+        }
+
+        if needs_ret_or_defer {
+            out.push_str("    let __defer_base = rt.defers.len();\n");
+            let _ = writeln!(out, "    let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
+            out.push_str("    if rt.defers.len() > __defer_base {\n");
+            out.push_str("        rt.run_defers(__defer_base);\n");
+            out.push_str("    }\n");
+            out.push_str("    match __res {\n");
+            out.push_str("        Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
+            out.push_str("        Err(e) => Err(e),\n");
+            out.push_str("    }\n");
+        } else {
+            let _ = writeln!(out, "    Ok({expr_code})");
+        }
+        out.push_str("}\n\n");
+    }
+
+    // 4. Emit bare expression runner if module had no `#main`
+    if let Some((start, end)) = bare_expr {
+        out.push_str("fn __run_bare(rt: &mut Rt) -> Res {\n");
+        let mut ctx = FnCtx {
+            param_count: 0,
+            param_is_ref: true,
+            locals: Vec::new(),
+            in_try_depth: 0,
+        };
+        let mut cur = start;
+        let expr_code = cg.emit_expr(&mut cur, &mut ctx)?;
+        if cur != end {
+            return Err("AOT codegen mismatch on bare expression".to_string());
+        }
+        out.push_str("    let __defer_base = rt.defers.len();\n");
+        let _ = writeln!(out, "    let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
+        out.push_str("    if rt.defers.len() > __defer_base {\n");
+        out.push_str("        rt.run_defers(__defer_base);\n");
+        out.push_str("    }\n");
+        out.push_str("    match __res {\n");
+        out.push_str("        Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
+        out.push_str("        Err(e) => Err(e),\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+    }
+
+    // 5. Emit dynamic user-function dispatch table (for first-class FnRef calls)
+    out.push_str("fn dispatch_user(rt: &mut Rt, id: u16, args: &[Val]) -> Res {\n");
+    out.push_str("    match id {\n");
+    for &(fn_id, arity, _, _) in &fn_defs {
+        let _ = writeln!(out, "        {fn_id} => {{");
+        let _ = writeln!(
+            out,
+            "            if args.len() != {arity} {{ return Err(Sig::Err(format!(\"function expects {arity} args, got {{}}\", args.len()))); }}"
+        );
+        let _ = write!(out, "            fn_{fn_id}(rt");
+        for i in 0..arity {
+            let _ = write!(out, ", &args[{i}]");
+        }
+        out.push_str(")\n        }\n");
+    }
+    out.push_str("        _ => Err(Sig::Err(format!(\"undefined function #{id}\"))),\n");
+    out.push_str("    }\n}\n\n");
+
+    // 6. Emit native `fn main()`
+    let main_id = module
+        .tables
+        .lookup_user_fn("main")
+        .filter(|id| fn_arities.contains_key(id));
+
+    out.push_str("fn main() {\n");
+    out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+    if let Some(mid) = main_id {
+        let _ = writeln!(out, "    let res = fn_{mid}(&mut rt);");
+    } else if bare_expr.is_some() {
+        out.push_str("    let res = __run_bare(&mut rt);\n");
+    } else {
+        out.push_str("    let res: Res = Ok(Val::None);\n");
+    }
+    out.push_str("    match res {\n");
+    out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
+    out.push_str("        Err(Sig::Throw(v)) => {\n");
+    out.push_str("            eprintln!(\"uncaught fault: {}\", v.format_rt(&rt));\n");
+    out.push_str("            std::process::exit(1);\n");
+    out.push_str("        }\n");
+    out.push_str("        Err(Sig::Err(e)) => {\n");
+    out.push_str("            eprintln!(\"runtime error: {e}\");\n");
+    out.push_str("            std::process::exit(1);\n");
+    out.push_str("        }\n");
+    out.push_str("        Err(_) => {\n");
+    out.push_str("            eprintln!(\"runtime error: unexpected loop signal\");\n");
+    out.push_str("            std::process::exit(1);\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+
+    Ok(out)
+}
+
+/// Compile `module` into a standalone optimized native binary at `out_bin` using `rustc -O`.
+/// If `emit_rs` is `Some(path)`, writes and preserves the generated Rust source there.
+pub fn build_native_binary(
+    module: &CompiledModule,
+    out_bin: impl AsRef<Path>,
+    emit_rs: Option<&Path>,
+) -> Result<(), String> {
+    let rs_src = emit_rust(module)?;
+    let out_bin = out_bin.as_ref();
+
+    let (rs_path, cleanup) = if let Some(p) = emit_rs {
+        (p.to_path_buf(), false)
+    } else {
+        let uniq = format!(
+            "prefix_aot_{}_{}.rs",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        (std::env::temp_dir().join(uniq), true)
+    };
+
+    if let Some(parent) = rs_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+    }
+    if let Some(parent) = out_bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
+    }
+
+    fs::write(&rs_path, &rs_src)
+        .map_err(|e| format!("failed to write generated Rust `{}`: {e}", rs_path.display()))?;
+
+    let output = Command::new("rustc")
+        .arg("-O")
+        .arg("--edition=2024")
+        .arg("-C")
+        .arg("opt-level=3")
+        .arg("-C")
+        .arg("strip=symbols")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(out_bin)
+        .output()
+        .map_err(|e| format!("failed to invoke `rustc`: {e}"))?;
+
+    if cleanup {
+        let _ = fs::remove_file(&rs_path);
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("rustc failed to compile AOT output:\n{stderr}"));
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Recursive Prefix AST -> Native Rust Expression Emitter
+// =============================================================================
+
+struct FnCtx {
+    param_count: usize,
+    param_is_ref: bool,
+    locals: Vec<(String, bool)>, // (rust_ident, is_boxed)
+    in_try_depth: usize,
+}
+
+struct Codegen<'a> {
+    tokens: &'a [Token],
+    strs: &'a [String],
+    fn_arities: &'a HashMap<u16, u8>,
+    next_var: usize,
+}
+
+fn wrap_binds(binds: &str, expr: String) -> String {
+    if binds.is_empty() {
+        expr
+    } else {
+        format!("{{ {binds}{expr} }}")
+    }
+}
+
+impl<'a> Codegen<'a> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.next_var;
+        self.next_var += 1;
+        format!("{prefix}_{id}")
+    }
+
+    fn next_tok(&self, pos: &mut usize) -> Result<Token, String> {
+        let t = *self
+            .tokens
+            .get(*pos)
+            .ok_or_else(|| "unexpected EOF in AOT codegen".to_string())?;
+        *pos += 1;
+        Ok(t)
+    }
+
+    fn expect_arity(&self, pos: &mut usize) -> Result<usize, String> {
+        match self.next_tok(pos)? {
+            Token::Arity(n) => Ok(n as usize),
+            other => Err(format!("expected Arity in AOT codegen, got {other:?}")),
+        }
+    }
+
+    fn emit_clones_for_move(&self, ctx: &FnCtx) -> String {
+        let mut s = String::new();
+        for i in 0..ctx.param_count {
+            let _ = write!(s, "let p{i}: Val = p{i}.clone(); ");
+        }
+        // Only clone the latest binding for each unique name (all names are unique via `fresh`)
+        for (name, _) in &ctx.locals {
+            let _ = write!(s, "let {name} = {name}.clone(); ");
+        }
+        s
+    }
+
+    /// Emit an expression as a `&Val` reference, returning `(optional_prebind_stmt, ref_expr)`.
+    /// Avoids cloning `Param`, non-boxed `Local`, `SmallInt`, `None`, `True`, and `False`.
+    fn emit_arg_ref(
+        &mut self,
+        pos: &mut usize,
+        ctx: &mut FnCtx,
+        binds: &mut String,
+    ) -> Result<String, String> {
+        if let Some(&tok) = self.tokens.get(*pos) {
+            match tok {
+                Token::Param(i) => {
+                    *pos += 1;
+                    return Ok(if ctx.param_is_ref {
+                        format!("p{i}")
+                    } else {
+                        format!("&p{i}")
+                    });
+                }
+                Token::Local(d) => {
+                    let idx = ctx
+                        .locals
+                        .len()
+                        .checked_sub(1 + d as usize)
+                        .ok_or_else(|| format!("local @{d} out of bounds in AOT codegen"))?;
+                    let (name, is_boxed) = &ctx.locals[idx];
+                    if !*is_boxed {
+                        *pos += 1;
+                        return Ok(format!("&{name}"));
+                    }
+                }
+                Token::SmallInt(n) => {
+                    *pos += 1;
+                    return Ok(format!("&Val::Int({n})"));
+                }
+                Token::Op(Opcode::None) => {
+                    *pos += 1;
+                    return Ok("&Val::None".to_string());
+                }
+                Token::Op(Opcode::True) => {
+                    *pos += 1;
+                    return Ok("&Val::Bool(true)".to_string());
+                }
+                Token::Op(Opcode::False) => {
+                    *pos += 1;
+                    return Ok("&Val::Bool(false)".to_string());
+                }
+                _ => {}
+            }
+        }
+        let expr = self.emit_expr(pos, ctx)?;
+        let v = self.fresh("r");
+        let _ = write!(binds, "let {v} = {expr}; ");
+        Ok(format!("&{v}"))
+    }
+
+    fn emit_expr(&mut self, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        let tok = self.next_tok(pos)?;
+        match tok {
+            Token::SmallInt(n) => Ok(format!("Val::Int({n})")),
+            Token::Str(sid) => Ok(format!("rt.str_lit({sid})")),
+            Token::Fn(id) => Ok(format!("Val::FnRef({id})")),
+            Token::Type(tid) => Ok(format!("Val::TypeRef({tid})")),
+            Token::Param(i) => Ok(format!("p{i}.clone()")),
+            Token::Local(d) => {
+                let idx = ctx
+                    .locals
+                    .len()
+                    .checked_sub(1 + d as usize)
+                    .ok_or_else(|| format!("local @{d} out of bounds in AOT codegen"))?;
+                let (name, is_boxed) = &ctx.locals[idx];
+                if *is_boxed {
+                    Ok(format!("{name}.borrow().clone()"))
+                } else {
+                    Ok(format!("{name}.clone()"))
+                }
+            }
+            Token::Op(op) => self.emit_op(op, pos, ctx),
+            other => Err(format!("unexpected token {other:?} in expression position")),
+        }
+    }
+
+    fn emit_op(&mut self, op: Opcode, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        match op {
+            Opcode::None => Ok("Val::None".to_string()),
+            Opcode::True => Ok("Val::Bool(true)".to_string()),
+            Opcode::False => Ok("Val::Bool(false)".to_string()),
+            Opcode::Num => {
+                let (nv, consumed) = decode_num_payload(&self.tokens[*pos..])?;
+                *pos += consumed;
+                match nv {
+                    NumValue::Int(i) => Ok(format!("Val::Int({i}_i64)")),
+                    NumValue::Float(f) => {
+                        if f.is_nan() {
+                            Ok("Val::Float(f64::NAN)".to_string())
+                        } else if f.is_infinite() {
+                            if f.is_sign_positive() {
+                                Ok("Val::Float(f64::INFINITY)".to_string())
+                            } else {
+                                Ok("Val::Float(f64::NEG_INFINITY)".to_string())
+                            }
+                        } else {
+                            Ok(format!("Val::Float({f:?}_f64)"))
+                        }
+                    }
+                }
+            }
+
+            // Bindings & Mutation
+            Opcode::Let => {
+                let val = self.emit_expr(pos, ctx)?;
+                let name = self.fresh("l");
+                ctx.locals.push((name.clone(), false));
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.locals.pop();
+                Ok(format!("{{ let {name}: Val = {val}; {body} }}"))
+            }
+            Opcode::Box => {
+                let val = self.emit_expr(pos, ctx)?;
+                let name = self.fresh("b");
+                ctx.locals.push((name.clone(), true));
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.locals.pop();
+                Ok(format!(
+                    "{{ let {name}: Rc<RefCell<Val>> = Rc::new(RefCell::new({val})); {body} }}"
+                ))
+            }
+            Opcode::Set => {
+                let d = match self.next_tok(pos)? {
+                    Token::Local(d) => d as usize,
+                    other => return Err(format!("expected @d after <SET>, got {other:?}")),
+                };
+                let val = self.emit_expr(pos, ctx)?;
+                let idx = ctx
+                    .locals
+                    .len()
+                    .checked_sub(1 + d)
+                    .ok_or_else(|| format!("local @{d} out of bounds in <SET>"))?;
+                let (name, is_boxed) = &ctx.locals[idx];
+                if !*is_boxed {
+                    return Err(format!("cannot <SET> immutable <LET> local @{d}"));
+                }
+                Ok(format!(
+                    "{{ let __v: Val = {val}; *{name}.borrow_mut() = __v.clone(); __v }}"
+                ))
+            }
+            Opcode::SetK => {
+                let mut binds = String::new();
+                let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let kid = match self.next_tok(pos)? {
+                    Token::Key(k) => k,
+                    other => return Err(format!("expected KeyId in <SET_K>, got {other:?}")),
+                };
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(wrap_binds(&binds, format!("rt_set_k({obj}, {kid}, {val})?")))
+            }
+            Opcode::SetI => {
+                let mut binds = String::new();
+                let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let idx = self.emit_expr(pos, ctx)?;
+                let vi = self.fresh("i");
+                let _ = write!(binds, "let {vi} = {idx}; ");
+                let val = self.emit_expr(pos, ctx)?;
+                let vv = self.fresh("v");
+                let _ = write!(binds, "let {vv} = {val}; ");
+                Ok(wrap_binds(&binds, format!("rt_set_i(rt, {col}, {vi}, {vv})?")))
+            }
+            Opcode::Seq => {
+                let n = self.expect_arity(pos)?;
+                if n == 0 {
+                    return Ok("Val::None".to_string());
+                }
+                // Peek whether any direct child of this SEQ is <DEFER>
+                let mut has_defer = false;
+                let mut scan = *pos;
+                for _ in 0..n {
+                    if matches!(self.tokens.get(scan), Some(Token::Op(Opcode::Defer))) {
+                        has_defer = true;
+                    }
+                    skip_node(self.tokens, &mut scan)?;
+                }
+
+                if has_defer {
+                    ctx.in_try_depth += 1;
+                }
+                let mut stmts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    stmts.push(self.emit_expr(pos, ctx)?);
+                }
+                if has_defer {
+                    ctx.in_try_depth -= 1;
+                }
+
+                let mut body = String::new();
+                for (i, st) in stmts.iter().enumerate() {
+                    if i + 1 < stmts.len() {
+                        let _ = write!(body, "let _ = {st}; ");
+                    } else {
+                        body.push_str(st);
+                    }
+                }
+
+                if has_defer {
+                    Ok(format!(
+                        "{{ let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ Ok({{ {body} }}) }})(); rt.run_defers(__db); __r? }}"
+                    ))
+                } else {
+                    Ok(format!("{{ {body} }}"))
+                }
+            }
+            Opcode::Fn => {
+                let arity = self.expect_arity(pos)?;
+                let clones = self.emit_clones_for_move(ctx);
+                let mut pnames = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    let pn = self.fresh("c");
+                    pnames.push(pn.clone());
+                    ctx.locals.push((pn, false));
+                }
+                let saved_try = ctx.in_try_depth;
+                let saved_pref = ctx.param_is_ref;
+                ctx.in_try_depth = 0;
+                ctx.param_is_ref = false;
+
+                let body_start = *pos;
+                let mut body_end = *pos;
+                skip_node(self.tokens, &mut body_end)?;
+                let needs_wrap = slice_contains_any(
+                    &self.tokens[body_start..body_end],
+                    &[Opcode::Ret, Opcode::Defer],
+                );
+
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.in_try_depth = saved_try;
+                ctx.param_is_ref = saved_pref;
+                for _ in 0..arity {
+                    ctx.locals.pop();
+                }
+
+                let mut arg_binds = String::new();
+                for (i, pn) in pnames.iter().enumerate() {
+                    let _ = write!(arg_binds, "let {pn}: Val = __args[{i}].clone(); ");
+                }
+
+                let inner = if needs_wrap {
+                    format!(
+                        "let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ Ok({body}) }})(); if rt.defers.len() > __db {{ rt.run_defers(__db); }} match __r {{ Ok(v) | Err(Sig::Ret(v)) => Ok(v), Err(e) => Err(e) }}"
+                    )
+                } else {
+                    format!("Ok({body})")
+                };
+
+                Ok(format!(
+                    "{{ {clones} Val::Closure(Rc::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if __args.len() != {arity} {{ return Err(Sig::Err(format!(\"closure expects {arity} args, got {{}}\", __args.len()))); }} {arg_binds} {inner} }})) }}"
+                ))
+            }
+            Opcode::Call => {
+                // Fast static call when target is a known FnId
+                if let Some(&Token::Fn(id)) = self.tokens.get(*pos) {
+                    *pos += 1;
+                    let n = self.expect_arity(pos)?;
+                    // Fast inline intrinsic `#2` (`str(x)`)
+                    if id == 2 && n == 1 {
+                        let mut binds = String::new();
+                        let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                        return Ok(wrap_binds(&binds, format!("rt_to_str(rt, {a})")));
+                    }
+                    if id < FIRST_USER_FN_ID {
+                        if n == 0 {
+                            return Ok(format!("rt_intrinsic(rt, {id}, &[])?"));
+                        }
+                        let mut binds = String::new();
+                        let mut names = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let expr = self.emit_expr(pos, ctx)?;
+                            let v = self.fresh("a");
+                            let _ = write!(binds, "let {v} = {expr}; ");
+                            names.push(v);
+                        }
+                        return Ok(format!(
+                            "{{ {binds}rt_intrinsic(rt, {id}, &[{}])? }}",
+                            names.join(", ")
+                        ));
+                    }
+                    if let Some(&expected) = self.fn_arities.get(&id)
+                        && expected as usize == n
+                    {
+                        if n == 0 {
+                            return Ok(format!("fn_{id}(rt)?"));
+                        }
+                        let mut binds = String::new();
+                        let mut refs = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            refs.push(self.emit_arg_ref(pos, ctx, &mut binds)?);
+                        }
+                        return Ok(wrap_binds(
+                            &binds,
+                            format!("fn_{id}(rt, {})?", refs.join(", ")),
+                        ));
+                    }
+                    let mut binds = String::new();
+                    let mut names = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let expr = self.emit_expr(pos, ctx)?;
+                        let v = self.fresh("a");
+                        let _ = write!(binds, "let {v} = {expr}; ");
+                        names.push(v);
+                    }
+                    return Ok(format!(
+                        "{{ {binds}dispatch_user(rt, {id}, &[{}])? }}",
+                        names.join(", ")
+                    ));
+                }
+                let target = self.emit_expr(pos, ctx)?;
+                let tv = self.fresh("t");
+                let n = self.expect_arity(pos)?;
+                let mut binds = format!("let {tv} = {target}; ");
+                let mut names = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let expr = self.emit_expr(pos, ctx)?;
+                    let v = self.fresh("a");
+                    let _ = write!(binds, "let {v} = {expr}; ");
+                    names.push(v);
+                }
+                Ok(format!(
+                    "{{ {binds}rt.call_val(&{tv}, &[{}])? }}",
+                    names.join(", ")
+                ))
+            }
+
+            // Control Flow & Errors
+            Opcode::If => {
+                let mut binds = String::new();
+                let cond = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let then_e = self.emit_expr(pos, ctx)?;
+                let else_e = self.emit_expr(pos, ctx)?;
+                Ok(wrap_binds(
+                    &binds,
+                    format!("if ({cond}).is_truthy() {{ {then_e} }} else {{ {else_e} }}"),
+                ))
+            }
+            Opcode::Match => {
+                let subj = self.emit_expr(pos, ctx)?;
+                let n = self.expect_arity(pos)?;
+                let mvar = self.fresh("m");
+                let mut code = format!("{{ let {mvar}: Val = {subj}; ");
+                let mut has_wildcard = false;
+                for i in 0..n {
+                    let pat_tok = self.next_tok(pos)?;
+                    let cond = match pat_tok {
+                        Token::Wildcard => {
+                            has_wildcard = true;
+                            None
+                        }
+                        Token::Op(Opcode::None) => Some(format!("matches!({mvar}, Val::None)")),
+                        Token::Op(Opcode::True) => Some(format!("matches!({mvar}, Val::Bool(true))")),
+                        Token::Op(Opcode::False) => Some(format!("matches!({mvar}, Val::Bool(false))")),
+                        Token::SmallInt(v) => Some(format!("{mvar}.structural_eq(&Val::Int({v}))")),
+                        Token::Op(Opcode::Num) => {
+                            let (nv, c) = decode_num_payload(&self.tokens[*pos..])?;
+                            *pos += c;
+                            match nv {
+                                NumValue::Int(v) => {
+                                    Some(format!("{mvar}.structural_eq(&Val::Int({v}_i64))"))
+                                }
+                                NumValue::Float(f) => {
+                                    Some(format!("{mvar}.structural_eq(&Val::Float({f:?}_f64))"))
+                                }
+                            }
+                        }
+                        Token::Str(sid) => {
+                            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
+                            Some(format!("rt_eq_str(&{mvar}, {lit:?})"))
+                        }
+                        Token::Type(tid) => Some(format!("rt_match_type(rt, &{mvar}, {tid})")),
+                        other => return Err(format!("unsupported pattern token {other:?} in <MATCH>")),
+                    };
+                    let arm_body = self.emit_expr(pos, ctx)?;
+                    match (i, cond) {
+                        (0, Some(c)) => {
+                            let _ = write!(code, "if {c} {{ {arm_body} }} ");
+                        }
+                        (0, None) => {
+                            let _ = write!(code, "{{ {arm_body} }} ");
+                        }
+                        (_, Some(c)) => {
+                            let _ = write!(code, "else if {c} {{ {arm_body} }} ");
+                        }
+                        (_, None) => {
+                            let _ = write!(code, "else {{ {arm_body} }} ");
+                        }
+                    }
+                    if has_wildcard {
+                        // Still skip any dead arms after wildcard to keep token cursor aligned
+                        for _ in (i + 1)..n {
+                            skip_node(self.tokens, pos)?;
+                            skip_node(self.tokens, pos)?;
+                        }
+                        break;
+                    }
+                }
+                if !has_wildcard {
+                    if n == 0 {
+                        code.push_str("Val::None");
+                    } else {
+                        code.push_str("else { Val::None }");
+                    }
+                }
+                code.push_str(" }");
+                Ok(code)
+            }
+            Opcode::For => {
+                let mut binds = String::new();
+                let iter_ref = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let body_start = *pos;
+                let mut body_end = *pos;
+                skip_node(self.tokens, &mut body_end)?;
+                let body_needs_sig = slice_contains_any(
+                    &self.tokens[body_start..body_end],
+                    &[Opcode::Try, Opcode::Defer],
+                );
+
+                let item_var = self.fresh("it");
+                let iter_vec = self.fresh("iter");
+                let saved_try = ctx.in_try_depth;
+                ctx.in_try_depth = usize::from(body_needs_sig);
+                ctx.locals.push((item_var.clone(), false));
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.locals.pop();
+                ctx.in_try_depth = saved_try;
+
+                if body_needs_sig {
+                    Ok(format!(
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                    ))
+                } else {
+                    Ok(format!(
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ let _ = {body}; }} Val::None }}"
+                    ))
+                }
+            }
+            Opcode::While => {
+                let cond = self.emit_expr(pos, ctx)?;
+                let body_start = *pos;
+                let mut body_end = *pos;
+                skip_node(self.tokens, &mut body_end)?;
+                let body_needs_sig = slice_contains_any(
+                    &self.tokens[body_start..body_end],
+                    &[Opcode::Try, Opcode::Defer],
+                );
+
+                let saved_try = ctx.in_try_depth;
+                ctx.in_try_depth = usize::from(body_needs_sig);
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.in_try_depth = saved_try;
+
+                if body_needs_sig {
+                    Ok(format!(
+                        "{{ while ({cond}).is_truthy() {{ match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                    ))
+                } else {
+                    Ok(format!(
+                        "{{ while ({cond}).is_truthy() {{ let _ = {body}; }} Val::None }}"
+                    ))
+                }
+            }
+            Opcode::Break => {
+                if ctx.in_try_depth > 0 {
+                    Ok("return Err(Sig::Break)".to_string())
+                } else {
+                    Ok("break".to_string())
+                }
+            }
+            Opcode::Cont => {
+                if ctx.in_try_depth > 0 {
+                    Ok("return Err(Sig::Cont)".to_string())
+                } else {
+                    Ok("continue".to_string())
+                }
+            }
+            Opcode::Ret => {
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(format!("return Err(Sig::Ret({val}))"))
+            }
+            Opcode::Try => {
+                ctx.in_try_depth += 1;
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.in_try_depth -= 1;
+
+                let err_var = self.fresh("err");
+                ctx.locals.push((err_var.clone(), false));
+                let handler = self.emit_expr(pos, ctx)?;
+                ctx.locals.pop();
+
+                Ok(format!(
+                    "{{ let __td = rt.defers.len(); match (|| -> Res {{ Ok({body}) }})() {{ Ok(v) => v, Err(Sig::Throw({err_var})) => {{ rt.run_defers(__td); {handler} }}, Err(Sig::Err(__msg)) => {{ rt.run_defers(__td); let {err_var} = Val::Str(Rc::from(__msg)); {handler} }}, Err(other) => return Err(other) }} }}"
+                ))
+            }
+            Opcode::Throw => {
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(format!("return Err(Sig::Throw({val}))"))
+            }
+            Opcode::Defer => {
+                let clones = self.emit_clones_for_move(ctx);
+                let saved_try = ctx.in_try_depth;
+                let saved_pref = ctx.param_is_ref;
+                ctx.in_try_depth = 0;
+                ctx.param_is_ref = false;
+                let body = self.emit_expr(pos, ctx)?;
+                ctx.in_try_depth = saved_try;
+                ctx.param_is_ref = saved_pref;
+                Ok(format!(
+                    "{{ {clones} rt.defers.push(Box::new(move |rt: &mut Rt| {{ let _ = (|| -> Res {{ Ok({body}) }})(); }})); Val::None }}"
+                ))
+            }
+
+            // Output & Strings
+            Opcode::StrCat => {
+                let n = self.expect_arity(pos)?;
+                let mut binds = String::new();
+                let mut names = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let expr = self.emit_expr(pos, ctx)?;
+                    let v = self.fresh("p");
+                    let _ = write!(binds, "let {v} = {expr}; ");
+                    names.push(v);
+                }
+                Ok(format!(
+                    "{{ {binds}rt_str_cat(rt, &[{}]) }}",
+                    names.join(", ")
+                ))
+            }
+            Opcode::Say => {
+                let e = self.emit_expr(pos, ctx)?;
+                let v = self.fresh("s");
+                Ok(format!("{{ let {v} = {e}; rt_say(rt, {v}) }}"))
+            }
+            Opcode::Out => {
+                let e = self.emit_expr(pos, ctx)?;
+                let v = self.fresh("o");
+                Ok(format!("{{ let {v} = {e}; rt_out(rt, {v}) }}"))
+            }
+
+            // Arithmetic
+            Opcode::Add => self.emit_bin_res("rt_add", pos, ctx),
+            Opcode::Sub => self.emit_bin_res("rt_sub", pos, ctx),
+            Opcode::Mul => self.emit_bin_res("rt_mul", pos, ctx),
+            Opcode::Div => self.emit_bin_res("rt_div", pos, ctx),
+            Opcode::Idiv => self.emit_bin_res("rt_idiv", pos, ctx),
+            Opcode::Mod => self.emit_bin_res("rt_mod", pos, ctx),
+            Opcode::Pow => self.emit_bin_res("rt_pow", pos, ctx),
+            Opcode::Neg => {
+                let mut binds = String::new();
+                let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_neg({a})?")))
+            }
+
+            // Comparisons
+            Opcode::Eq => self.emit_eq_op(false, pos, ctx),
+            Opcode::Neq => self.emit_eq_op(true, pos, ctx),
+            Opcode::Lt => self.emit_bin_res("rt_lt", pos, ctx),
+            Opcode::Lte => self.emit_bin_res("rt_lte", pos, ctx),
+            Opcode::Gt => self.emit_bin_res("rt_gt", pos, ctx),
+            Opcode::Gte => self.emit_bin_res("rt_gte", pos, ctx),
+
+            // Logic & Bitwise
+            Opcode::And => {
+                let a = self.emit_expr(pos, ctx)?;
+                let b = self.emit_expr(pos, ctx)?;
+                Ok(format!(
+                    "{{ let __a = {a}; if __a.is_truthy() {{ {b} }} else {{ __a }} }}"
+                ))
+            }
+            Opcode::Or => {
+                let a = self.emit_expr(pos, ctx)?;
+                let b = self.emit_expr(pos, ctx)?;
+                Ok(format!(
+                    "{{ let __a = {a}; if __a.is_truthy() {{ __a }} else {{ {b} }} }}"
+                ))
+            }
+            Opcode::Not => {
+                let mut binds = String::new();
+                let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("Val::Bool(!({a}).is_truthy())")))
+            }
+            Opcode::Band => self.emit_bin_res("rt_band", pos, ctx),
+            Opcode::Bor => self.emit_bin_res("rt_bor", pos, ctx),
+            Opcode::Bxor => self.emit_bin_res("rt_bxor", pos, ctx),
+            Opcode::Bnot => {
+                let mut binds = String::new();
+                let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_bnot({a})?")))
+            }
+            Opcode::Shl => self.emit_bin_res("rt_shl", pos, ctx),
+            Opcode::Shr => self.emit_bin_res("rt_shr", pos, ctx),
+
+            // Collections, Records & Optionals
+            Opcode::List => {
+                let n = self.expect_arity(pos)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(self.emit_expr(pos, ctx)?);
+                }
+                Ok(format!("Val::List(Rc::new(RefCell::new(vec![{}])))", items.join(", ")))
+            }
+            Opcode::Rec => {
+                let n = self.expect_arity(pos)?;
+                let mut pairs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let kid = match self.next_tok(pos)? {
+                        Token::Key(k) => k,
+                        other => return Err(format!("expected KeyId in <REC>, got {other:?}")),
+                    };
+                    let v = self.emit_expr(pos, ctx)?;
+                    pairs.push(format!("({kid}_u16, {v})"));
+                }
+                Ok(format!("Val::Rec(Rc::new(RefCell::new(vec![{}])))", pairs.join(", ")))
+            }
+            Opcode::Dict => {
+                let n = self.expect_arity(pos)?;
+                let mut pairs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let k = self.emit_expr(pos, ctx)?;
+                    let v = self.emit_expr(pos, ctx)?;
+                    pairs.push(format!("({k}, {v})"));
+                }
+                Ok(format!("rt_make_dict(&[{}])", pairs.join(", ")))
+            }
+            Opcode::Range => self.emit_bin_res("rt_range", pos, ctx),
+            Opcode::GetK => {
+                let mut binds = String::new();
+                let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let kid = match self.next_tok(pos)? {
+                    Token::Key(k) => k,
+                    other => return Err(format!("expected KeyId in <GET_K>, got {other:?}")),
+                };
+                Ok(wrap_binds(&binds, format!("rt_get_k({obj}, {kid})?")))
+            }
+            Opcode::OptGet => {
+                let mut binds = String::new();
+                let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let kid = match self.next_tok(pos)? {
+                    Token::Key(k) => k,
+                    other => return Err(format!("expected KeyId in <OPT_GET>, got {other:?}")),
+                };
+                Ok(wrap_binds(&binds, format!("rt_opt_get({obj}, {kid})")))
+            }
+            Opcode::GetI => {
+                // Peephole: `obj.field[idx]` -> `rt_get_k_i(rt, &obj, kid, &idx)?` (avoids intermediate Rc clone)
+                if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::GetK))) {
+                    *pos += 1;
+                    let mut binds = String::new();
+                    let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    let kid = match self.next_tok(pos)? {
+                        Token::Key(k) => k,
+                        other => return Err(format!("expected KeyId in <GET_K>, got {other:?}")),
+                    };
+                    let idx = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    return Ok(wrap_binds(
+                        &binds,
+                        format!("rt_get_k_i(rt, {obj}, {kid}, {idx})?"),
+                    ));
+                }
+                let mut binds = String::new();
+                let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let idx = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_get_i(rt, {col}, {idx})")))
+            }
+            Opcode::Coalesce => {
+                let a = self.emit_expr(pos, ctx)?;
+                let b = self.emit_expr(pos, ctx)?;
+                Ok(format!(
+                    "{{ let __a = {a}; if matches!(__a, Val::None) {{ {b} }} else {{ __a }} }}"
+                ))
+            }
+            Opcode::Len => {
+                let mut binds = String::new();
+                let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_len({col})?")))
+            }
+            Opcode::Has => {
+                let mut binds = String::new();
+                let item = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_has(rt, {item}, {col})")))
+            }
+            Opcode::Push => {
+                // Peephole: `obj.list.push val` -> `rt_push_k(&obj, kid, val)?` (avoids intermediate Rc clone)
+                if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::GetK))) {
+                    *pos += 1;
+                    let mut binds = String::new();
+                    let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    let kid = match self.next_tok(pos)? {
+                        Token::Key(k) => k,
+                        other => return Err(format!("expected KeyId in <GET_K>, got {other:?}")),
+                    };
+                    let val = self.emit_expr(pos, ctx)?;
+                    return Ok(wrap_binds(&binds, format!("rt_push_k({obj}, {kid}, {val})?")));
+                }
+                let mut binds = String::new();
+                let list = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(wrap_binds(&binds, format!("rt_push({list}, {val})?")))
+            }
+            Opcode::Slice => {
+                let mut binds = String::new();
+                let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let s = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let e = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                Ok(wrap_binds(&binds, format!("rt_slice({col}, {s}, {e})?")))
+            }
+            Opcode::Use | Opcode::Export | Opcode::Type | Opcode::Def => {
+                Err(format!("declaration opcode {op} not allowed inside expression"))
+            }
+        }
+    }
+
+    fn emit_eq_op(&mut self, negate: bool, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        let bang = if negate { "!" } else { "" };
+        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
+            *pos += 1;
+            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
+            let mut binds = String::new();
+            let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+            return Ok(wrap_binds(
+                &binds,
+                format!("Val::Bool({bang}rt_eq_str({rhs}, {lit:?}))"),
+            ));
+        }
+        let mut binds = String::new();
+        let lhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
+            *pos += 1;
+            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
+            return Ok(wrap_binds(
+                &binds,
+                format!("Val::Bool({bang}rt_eq_str({lhs}, {lit:?}))"),
+            ));
+        }
+        let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        Ok(wrap_binds(
+            &binds,
+            format!("Val::Bool({bang}({lhs}).structural_eq({rhs}))"),
+        ))
+    }
+
+    fn emit_bin_res(&mut self, helper: &str, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        let mut binds = String::new();
+        let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        let b = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        Ok(wrap_binds(&binds, format!("{helper}({a}, {b})?")))
+    }
+}
+
+fn slice_contains_any(tokens: &[Token], ops: &[Opcode]) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(t, Token::Op(op) if ops.contains(op)))
+}

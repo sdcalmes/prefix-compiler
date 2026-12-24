@@ -243,6 +243,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         plbc_path = Path(tmp) / "docdb.plbc"
+        aot_bin = Path(tmp) / "docdb_aot"
         pyc_path = Path(tmp) / "docdb.pyc"
         t_plang_c = time.perf_counter()
         subprocess.run(
@@ -252,6 +253,14 @@ def main() -> None:
             check=True,
         )
         plang_compile_ms = (time.perf_counter() - t_plang_c) * 1000.0
+        t_aot_c = time.perf_counter()
+        subprocess.run(
+            [str(compiler_bin), "build", str(plbc_path), "-o", str(aot_bin)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        aot_compile_ms = (time.perf_counter() - t_aot_c) * 1000.0
         py_compile.compile(str(py_path), cfile=str(pyc_path), doraise=True)
 
         # Compute exact masked bit budget via trace-mask
@@ -270,6 +279,7 @@ def main() -> None:
                 ir_bits += math.log2(max(1, allowed))
 
         plbc_bytes = plbc_path.stat().st_size
+        aot_bytes = aot_bin.stat().st_size
         pyc_bytes = pyc_path.stat().st_size
         rs_bin_bytes = rust_bin.stat().st_size if rust_bin.exists() else 0
 
@@ -285,6 +295,7 @@ def main() -> None:
 
         print("=== 1. CODE SIZE, TOKENS, ARTIFACT & INFORMATION BUDGET ===")
         print(f"  v0.1 Prefix IR:        {ir_tokens:>5} IR tok | {plbc_bytes:>7,} B (.plbc) | {ir_bits:>9,.0f} masked bits ({ir_bits/ir_tokens:.2f} b/tok) | compile {plang_compile_ms:.1f}ms")
+        print(f"  v0.1 AOT Native ELF:   {ir_tokens:>5} IR tok | {aot_bytes:>7,} B (ELF)   | build {aot_compile_ms/1000.0:.2f}s (from .plbc via rustc -O)")
         print(f"  v0.1 English DSL:      {len(plang_src.splitlines()):>5} lines  | {len(plang_src):>7,} B src   | ~{dsl_bpe:>5} BPE tok")
         print(f"  Python 3.12 stdlib:    {len(py_src.splitlines()):>5} lines  | {len(py_src):>7,} B src   | ~{py_bpe:>5} BPE tok | {pyc_bytes:>7,} B (.pyc) | {py_bits:>9,.0f} bits")
         print(f"  Rust (core, no JSON):  {len(rs_core_src.splitlines()):>5} lines  | {len(rs_core_src):>7,} B src   | ~{rs_core_bpe:>5} BPE tok | {rs_bin_bytes:>7,} B (ELF)  | {rs_core_bits:>9,.0f} bits")
@@ -307,6 +318,11 @@ def main() -> None:
             [str(compiler_bin), "run", str(plbc_path)],
             str(Path(tmp) / "db_plbc.json"),
         )
+        r_aot = bench_server(
+            "v0.1 AOT Native",
+            [str(aot_bin)],
+            str(Path(tmp) / "db_aot.json"),
+        )
         r_py = bench_server(
             "Python 3.12 stdlib",
             ["python3", str(py_path)],
@@ -322,7 +338,7 @@ def main() -> None:
             f"  {'Runtime':<24} | {'Start':>7} | {'RSS':>6} | {'Req/s':>7} | {'Ins p50':>7} | {'Get p50':>7} | {'Qry p50':>7} | {'Agg p50':>7} | {'All p95':>7}"
         )
         print("  " + "-" * 102)
-        for r in (r_rs, r_plbc, r_plang, r_py):
+        for r in (r_rs, r_aot, r_plbc, r_plang, r_py):
             print(
                 f"  {r['label']:<24} | {r['startup_ms']:>5.1f}ms | {r['rss_mb']:>4.1f}MB | {r['rps']:>7.0f} | "
                 f"{r['insert_p50']:>5.2f}ms | {r['get_p50']:>5.2f}ms | {r['query_p50']:>5.2f}ms | {r['agg_p50']:>5.2f}ms | {r['overall_p95']:>5.2f}ms"

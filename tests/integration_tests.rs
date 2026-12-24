@@ -1414,6 +1414,271 @@ fn main
     );
 }
 
+#[test]
+fn aot_matches_vm_on_all_core_features_and_stdlib() {
+    let src = r#"
+type User {id: int name: str}
+
+fn make_counter start
+  n = start
+  fn step ->
+    n += step
+    n
+
+fn test_defer_and_ret x
+  log = []
+  defer log.push "d1"
+  defer log.push "d2"
+  if x > 0
+    ret {val: x * 2 log}
+  {val: 0 log}
+
+fn classify v
+  match v
+    0 -> "zero"
+    "hi" -> "greeting"
+    User -> "user_schema"
+    int -> "some_int"
+    _ -> "other"
+
+fn main
+  c = make_counter 10
+  out c 5
+  out c 7
+
+  # Loops + break/continue inside and outside try
+  acc = 0
+  for i in 0..10
+    if i == 2
+      continue
+    if i == 6
+      break
+    acc += i
+  out acc
+
+  # Try inside loop + break from inside try
+  acc2 = 0
+  for i in 0..8
+    try
+      if i == 3
+        fail "skip3"
+      if i == 5
+        break
+      acc2 += i
+    catch e
+      acc2 += 100
+  out acc2
+
+  # Defer order on early return
+  r = test_defer_and_ret 21
+  out r.val
+  out r.log | join ","
+
+  # Match patterns
+  out classify 0
+  out classify "hi"
+  out classify {id: 1 name: "Ada"}
+  out classify 42
+  out classify true
+
+  # Pipes, collections, dicts, math, strings, json
+  nums = [5 2 8 2 1 9 4]
+  out nums | keep it > 2 | sort | uniq | map it * 10 | sum
+  d = dict{"a": 1 "b": 2}
+  d["c"] = 3
+  out len d
+  out "b" in d
+  out d | keys | sort | join "-"
+  parsed = json.parse "{\"ok\":true,\"items\":[10,20,30]}"
+  out parsed.ok
+  out parsed.items[1]
+  out repeat "ab" 3
+  out index "prefix-compiler" "comp"
+  out clamp 150 0 100
+  out sqrt 16
+  out [1 2 3] | rev | map str it | join ","
+  m = merge {a: 1 b: 2} {b: 20 c: 30}
+  out m.b
+  out m.c
+  out len (zip [1 2] ["x" "y"])
+  out len (enum ["a" "b" "c"])
+  say Done AOT parity!
+"#;
+
+    let module = compile(src).expect("compile AOT parity test");
+    verify_module(&module).expect("verify AOT parity test");
+
+    // 1. Run on Tier 2 VM for ground-truth stdout
+    let mut vm = Vm::new(module.clone()).expect("vm init");
+    vm.run_main().expect("vm run");
+
+    // 2. Build standalone native AOT binary and execute it
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_parity_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&module, &out_bin, None).expect("AOT build");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT binary");
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert!(
+        output.status.success(),
+        "AOT binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, vm.stdout, "AOT stdout must match VM stdout identically");
+}
+
+#[test]
+fn aot_compiles_multi_module_from_plbc() {
+    let module = prefix_compiler::compile_file(std::path::Path::new(
+        "examples/multi-module/main.plang",
+    ))
+    .expect("compile multi-module");
+    verify_module(&module).expect("verify multi-module");
+
+    // Round-trip through .plbc binary format before AOT compilation
+    let plbc_bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&plbc_bytes).expect("decode plbc");
+
+    let mut vm = Vm::new(decoded.clone()).expect("vm init");
+    vm.run_main().expect("vm run");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_multimod_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&decoded, &out_bin, None).expect("AOT build from plbc");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT multi-module binary");
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert!(
+        output.status.success(),
+        "AOT multi-module binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, vm.stdout);
+}
+
+#[test]
+fn aot_compiles_docdb_and_serves_live_http() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Reserve a free ephemeral port
+    let tmp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tmp_listener.local_addr().unwrap().port();
+    drop(tmp_listener);
+
+    let module = prefix_compiler::compile_file(std::path::Path::new(
+        "examples/docdb/docdb.plang",
+    ))
+    .expect("compile docdb.plang");
+    verify_module(&module).expect("verify docdb.plang");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_docdb_{}", std::process::id()));
+    let db_file = std::env::temp_dir().join(format!("prefix_aot_docdb_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&db_file);
+
+    prefix_compiler::build_native_binary(&module, &out_bin, None).expect("AOT build docdb");
+
+    let mut child = std::process::Command::new(&out_bin)
+        .env("PORT", port.to_string())
+        .env("DB_PATH", db_file.to_string_lossy().as_ref())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn AOT docdb binary");
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Wait up to 3 seconds for server socket to listen
+    let mut ready = false;
+    for _ in 0..60 {
+        if TcpStream::connect(addr).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "AOT docdb server failed to start listening on port {port}");
+
+    let http_req = |method: &str, path: &str, body: Option<&str>| -> (String, String) {
+        let mut s = TcpStream::connect(addr).expect("connect to AOT docdb");
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        };
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body_part) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head.lines().next().unwrap_or("").to_string();
+        (status, body_part.to_string())
+    };
+
+    // 1. Health
+    let (st, b) = http_req("GET", "/health", None);
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"status\":\"ok\""));
+
+    // 2. Insert 2 docs
+    let (st, b) = http_req("POST", "/col/users", Some(r#"{"data":{"name":"Ada","role":"eng","score":98}}"#));
+    assert_eq!(st, "HTTP/1.1 201 Created");
+    assert!(b.contains("\"id\":1"));
+
+    let (st, b) = http_req("POST", "/col/users", Some(r#"{"data":{"name":"Grace","role":"eng","score":92}}"#));
+    assert_eq!(st, "HTTP/1.1 201 Created");
+    assert!(b.contains("\"id\":2"));
+
+    // 3. Query with filter + sort
+    let (st, b) = http_req(
+        "POST",
+        "/col/users/query",
+        Some(r#"{"where":[{"field":"role","op":"eq","value":"eng"}],"sort_by":"score","order":"desc"}"#),
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"count\":2"));
+    assert!(b.find("Ada").unwrap() < b.find("Grace").unwrap());
+
+    // 4. Aggregate
+    let (st, b) = http_req(
+        "POST",
+        "/col/users/aggregate",
+        Some(r#"{"group_by":"role","metric":"score"}"#),
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"sum\":190"));
+    assert!(b.contains("\"avg\":95"));
+
+    // 5. Batch rollback on error
+    let (st, b) = http_req(
+        "POST",
+        "/admin/batch",
+        Some(r#"{"ops":[{"op":"insert","col":"users","data":{"name":"Ghost","role":"eng","score":1}},{"op":"delete","col":"users","id":999}]}"#),
+    );
+    assert_eq!(st, "HTTP/1.1 400 Bad Request");
+    assert!(b.contains("batch rolled back"));
+
+    let (st, b) = http_req("GET", "/col/users", None);
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"count\":2"));
+    assert!(!b.contains("Ghost"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&out_bin);
+    let _ = std::fs::remove_file(&db_file);
+}
+
 
 
 

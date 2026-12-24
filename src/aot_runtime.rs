@@ -1,0 +1,2333 @@
+#![allow(unused, dead_code, unused_variables, unused_mut, unused_parens, unreachable_code, clippy::all)]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const TYPE_INT: u16 = 0;
+const TYPE_FLT: u16 = 1;
+const TYPE_STR: u16 = 2;
+const TYPE_BOOL: u16 = 3;
+const TYPE_NONE: u16 = 4;
+const TYPE_ANY: u16 = 5;
+const TYPE_LIST: u16 = 6;
+const TYPE_REC: u16 = 7;
+const TYPE_DICT: u16 = 8;
+const TYPE_FN: u16 = 9;
+const FIRST_USER_TYPE_ID: u16 = 16;
+
+// =============================================================================
+// Fast Zero-Dependency FxHashMap & O(1) OrderedDict
+// =============================================================================
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let v = u64::from_ne_bytes(*c);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DictKey {
+    None,
+    Bool(bool),
+    Int(i64),
+    Str(Rc<str>),
+}
+
+impl DictKey {
+    fn from_val(v: &Val) -> Option<Self> {
+        match v {
+            Val::None => Some(DictKey::None),
+            Val::Bool(b) => Some(DictKey::Bool(*b)),
+            Val::Int(i) => Some(DictKey::Int(*i)),
+            Val::Str(s) => Some(DictKey::Str(Rc::clone(s))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct OrderedDict {
+    entries: Vec<(Val, Val)>,
+    str_index: FxHashMap<Rc<str>, usize>,
+    int_index: FxHashMap<i64, usize>,
+}
+
+impl OrderedDict {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            str_index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            int_index: FxHashMap::default(),
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    #[inline]
+    fn get(&self, key: &Val) -> Option<&Val> {
+        match key {
+            Val::Str(s) => self.str_index.get(s.as_ref()).map(|&i| &self.entries[i].1),
+            Val::Int(n) => self.int_index.get(n).map(|&i| &self.entries[i].1),
+            _ => self
+                .entries
+                .iter()
+                .find(|(k, _)| k.structural_eq(key))
+                .map(|(_, v)| v),
+        }
+    }
+    #[inline]
+    fn contains_key(&self, key: &Val) -> bool {
+        match key {
+            Val::Str(s) => self.str_index.contains_key(s.as_ref()),
+            Val::Int(n) => self.int_index.contains_key(n),
+            _ => self.entries.iter().any(|(k, _)| k.structural_eq(key)),
+        }
+    }
+    fn set(&mut self, key: Val, val: Val) {
+        match &key {
+            Val::Str(s) => {
+                if let Some(&idx) = self.str_index.get(s.as_ref()) {
+                    self.entries[idx].1 = val;
+                } else {
+                    let idx = self.entries.len();
+                    let k_clone = Rc::clone(s);
+                    self.entries.push((key, val));
+                    self.str_index.insert(k_clone, idx);
+                }
+            }
+            Val::Int(n) => {
+                let n = *n;
+                if let Some(&idx) = self.int_index.get(&n) {
+                    self.entries[idx].1 = val;
+                } else {
+                    let idx = self.entries.len();
+                    self.entries.push((key, val));
+                    self.int_index.insert(n, idx);
+                }
+            }
+            _ => {
+                if let Some((_, slot)) = self
+                    .entries
+                    .iter_mut()
+                    .find(|(k, _)| k.structural_eq(&key))
+                {
+                    *slot = val;
+                } else {
+                    self.entries.push((key, val));
+                }
+            }
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = &(Val, Val)> {
+        self.entries.iter()
+    }
+}
+
+// =============================================================================
+// Runtime Values, Control Signals & Execution Context
+// =============================================================================
+
+type ClosureFn = dyn Fn(&mut Rt, &[Val]) -> Res;
+
+#[derive(Clone)]
+enum Val {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Rc<str>),
+    List(Rc<RefCell<Vec<Val>>>),
+    Rec(Rc<RefCell<Vec<(u16, Val)>>>),
+    Dict(Rc<RefCell<OrderedDict>>),
+    Range(i64, i64),
+    FnRef(u16),
+    Closure(Rc<ClosureFn>),
+    TypeRef(u16),
+}
+
+enum Sig {
+    Throw(Val),
+    Err(String),
+    Ret(Val),
+    Break,
+    Cont,
+}
+
+type Res = Result<Val, Sig>;
+
+impl Val {
+    #[inline]
+    fn is_truthy(&self) -> bool {
+        match self {
+            Val::None => false,
+            Val::Bool(b) => *b,
+            Val::Int(i) => *i != 0,
+            Val::Float(f) => *f != 0.0 && !f.is_nan(),
+            Val::Str(s) => !s.is_empty(),
+            Val::List(l) => !l.borrow().is_empty(),
+            Val::Rec(r) => !r.borrow().is_empty(),
+            Val::Dict(d) => !d.borrow().is_empty(),
+            Val::Range(a, b) => a < b,
+            Val::FnRef(_) | Val::Closure(_) | Val::TypeRef(_) => true,
+        }
+    }
+
+    fn type_id(&self) -> u16 {
+        match self {
+            Val::Int(_) => TYPE_INT,
+            Val::Float(_) => TYPE_FLT,
+            Val::Str(_) => TYPE_STR,
+            Val::Bool(_) => TYPE_BOOL,
+            Val::None => TYPE_NONE,
+            Val::List(_) | Val::Range(_, _) => TYPE_LIST,
+            Val::Rec(_) => TYPE_REC,
+            Val::Dict(_) => TYPE_DICT,
+            Val::FnRef(_) | Val::Closure(_) => TYPE_FN,
+            Val::TypeRef(_) => TYPE_ANY,
+        }
+    }
+
+    fn deep_copy(&self) -> Val {
+        match self {
+            Val::List(l) => {
+                let cloned: Vec<Val> = l.borrow().iter().map(Val::deep_copy).collect();
+                Val::List(Rc::new(RefCell::new(cloned)))
+            }
+            Val::Rec(r) => {
+                let cloned: Vec<(u16, Val)> = r
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| (*k, v.deep_copy()))
+                    .collect();
+                Val::Rec(Rc::new(RefCell::new(cloned)))
+            }
+            Val::Dict(d) => {
+                let mut nd = OrderedDict::with_capacity(d.borrow().len());
+                for (k, v) in d.borrow().iter() {
+                    nd.set(k.deep_copy(), v.deep_copy());
+                }
+                Val::Dict(Rc::new(RefCell::new(nd)))
+            }
+            other => other.clone(),
+        }
+    }
+
+    #[inline]
+    fn structural_eq(&self, other: &Val) -> bool {
+        match (self, other) {
+            (Val::None, Val::None) => true,
+            (Val::Bool(a), Val::Bool(b)) => a == b,
+            (Val::Int(a), Val::Int(b)) => a == b,
+            (Val::Float(a), Val::Float(b)) => a == b,
+            (Val::Int(a), Val::Float(b)) => (*a as f64) == *b,
+            (Val::Float(a), Val::Int(b)) => *a == (*b as f64),
+            (Val::Str(a), Val::Str(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Val::Range(a1, b1), Val::Range(a2, b2)) => a1 == a2 && b1 == b2,
+            (Val::FnRef(a), Val::FnRef(b)) => a == b,
+            (Val::TypeRef(a), Val::TypeRef(b)) => a == b,
+            (Val::List(a), Val::List(b)) => {
+                let a = a.borrow();
+                let b = b.borrow();
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.structural_eq(y))
+            }
+            (Val::Rec(a), Val::Rec(b)) => {
+                let a = a.borrow();
+                let b = b.borrow();
+                if a.len() != b.len() {
+                    return false;
+                }
+                a.iter().all(|(k, v)| {
+                    b.iter()
+                        .find(|(k2, _)| k2 == k)
+                        .is_some_and(|(_, v2)| v.structural_eq(v2))
+                })
+            }
+            (Val::Dict(a), Val::Dict(b)) => {
+                let a = a.borrow();
+                let b = b.borrow();
+                if a.len() != b.len() {
+                    return false;
+                }
+                a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|v2| v.structural_eq(v2)))
+            }
+            _ => false,
+        }
+    }
+
+    fn format_rt(&self, rt: &Rt) -> String {
+        match self {
+            Val::None => "none".to_string(),
+            Val::Bool(b) => b.to_string(),
+            Val::Int(i) => i.to_string(),
+            Val::Float(f) => {
+                if f.fract() == 0.0 && f.is_finite() {
+                    format!("{f:.1}")
+                } else {
+                    format!("{f}")
+                }
+            }
+            Val::Str(s) => s.to_string(),
+            Val::List(l) => {
+                let parts: Vec<String> = l.borrow().iter().map(|v| format_repr(v, rt)).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Val::Rec(r) => {
+                let parts: Vec<String> = r
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| {
+                        let kn = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                        format!("{kn}: {}", format_repr(v, rt))
+                    })
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Val::Dict(d) => {
+                let parts: Vec<String> = d
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", format_repr(k, rt), format_repr(v, rt)))
+                    .collect();
+                format!("dict{{{}}}", parts.join(", "))
+            }
+            Val::Range(a, b) => format!("{a}..{b}"),
+            Val::FnRef(id) => format!("#{id}"),
+            Val::Closure(_) => "<fn>".to_string(),
+            Val::TypeRef(tid) => rt.type_name(*tid).to_string(),
+        }
+    }
+}
+
+fn format_repr(v: &Val, rt: &Rt) -> String {
+    match v {
+        Val::Str(s) => format!("{s:?}"),
+        other => other.format_rt(rt),
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    method: String,
+    path: String,
+    schema_type: Option<u16>,
+    handler: Val,
+}
+
+struct TypeSchema {
+    name: String,
+    fields: Vec<(u16, u16)>,
+}
+
+struct Rt {
+    strs: Vec<Rc<str>>,
+    keys: Vec<String>,
+    key_index: FxHashMap<String, u16>,
+    key_cache: [Option<(Rc<str>, u16)>; 4],
+    key_cache_next: usize,
+    types: Vec<TypeSchema>,
+    routes: Vec<Route>,
+    defers: Vec<Box<dyn FnOnce(&mut Rt)>>,
+    user_dispatch: fn(&mut Rt, u16, &[Val]) -> Res,
+}
+
+impl Rt {
+    fn new(
+        strs: &[&str],
+        keys: &[&str],
+        types: &[(&str, &[(u16, u16)])],
+        user_dispatch: fn(&mut Rt, u16, &[Val]) -> Res,
+    ) -> Self {
+        let mut key_index = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+        let mut key_vec = Vec::with_capacity(keys.len());
+        for (i, &k) in keys.iter().enumerate() {
+            key_vec.push(k.to_string());
+            key_index.insert(k.to_string(), i as u16);
+        }
+        Self {
+            strs: strs.iter().map(|&s| Rc::from(s)).collect(),
+            keys: key_vec,
+            key_index,
+            key_cache: [None, None, None, None],
+            key_cache_next: 0,
+            types: types
+                .iter()
+                .map(|(name, fields)| TypeSchema {
+                    name: (*name).to_string(),
+                    fields: fields.to_vec(),
+                })
+                .collect(),
+            routes: Vec::new(),
+            defers: Vec::new(),
+            user_dispatch,
+        }
+    }
+
+    #[inline]
+    fn intern_key(&mut self, k: &str) -> u16 {
+        if let Some(&id) = self.key_index.get(k) {
+            return id;
+        }
+        let id = self.keys.len() as u16;
+        self.keys.push(k.to_string());
+        self.key_index.insert(k.to_string(), id);
+        id
+    }
+
+    #[inline]
+    fn lookup_key_cached(&mut self, key: &Rc<str>) -> Option<u16> {
+        for slot in &self.key_cache {
+            if let Some((cached, kid)) = slot
+                && Rc::ptr_eq(cached, key)
+            {
+                return Some(*kid);
+            }
+        }
+        let kid = self.key_index.get(key.as_ref()).copied()?;
+        let idx = self.key_cache_next & 3;
+        self.key_cache[idx] = Some((Rc::clone(key), kid));
+        self.key_cache_next = idx + 1;
+        Some(kid)
+    }
+
+    #[inline]
+    fn str_lit(&self, sid: u16) -> Val {
+        Val::Str(Rc::clone(&self.strs[sid as usize]))
+    }
+
+    fn type_name(&self, tid: u16) -> &str {
+        match tid {
+            TYPE_INT => "int",
+            TYPE_FLT => "flt",
+            TYPE_STR => "str",
+            TYPE_BOOL => "bool",
+            TYPE_NONE => "none",
+            TYPE_ANY => "any",
+            TYPE_LIST => "list",
+            TYPE_REC => "rec",
+            TYPE_DICT => "dict",
+            TYPE_FN => "fn",
+            u if u >= FIRST_USER_TYPE_ID => self
+                .types
+                .get((u - FIRST_USER_TYPE_ID) as usize)
+                .map(|t| t.name.as_str())
+                .unwrap_or("type"),
+            _ => "type",
+        }
+    }
+
+    fn run_defers(&mut self, base: usize) {
+        while self.defers.len() > base {
+            if let Some(f) = self.defers.pop() {
+                f(self);
+            }
+        }
+    }
+
+    #[inline]
+    fn call_val(&mut self, target: &Val, args: &[Val]) -> Res {
+        match target {
+            Val::Closure(f) => f(self, args),
+            Val::FnRef(id) if *id < 128 => rt_intrinsic(self, *id, args),
+            Val::FnRef(id) => (self.user_dispatch)(self, *id, args),
+            other => Err(Sig::Err(format!(
+                "attempted to call non-callable value `{}`",
+                other.format_rt(self)
+            ))),
+        }
+    }
+
+    fn make_http_err(&mut self, status: i64, msg: &str) -> Val {
+        let k_status = self.intern_key("status");
+        let k_error = self.intern_key("error");
+        Val::Rec(Rc::new(RefCell::new(vec![
+            (k_status, Val::Int(status)),
+            (k_error, Val::Str(Rc::from(msg))),
+        ])))
+    }
+
+    fn dispatch_http(&mut self, method: &str, req_path: &str, json_body: Option<Val>) -> Val {
+        let routes = self.routes.clone();
+        for route in routes {
+            if !route.method.eq_ignore_ascii_case(method) {
+                continue;
+            }
+            let Some(raw_params) = match_route_path(&route.path, req_path) else {
+                continue;
+            };
+            let mut params_fields: Vec<(u16, Val)> = Vec::new();
+            for (k_name, raw_val, expected_ty) in raw_params {
+                let kid = self.intern_key(&k_name);
+                let parsed = match expected_ty.as_deref() {
+                    Some("int") => match raw_val.parse::<i64>() {
+                        Ok(i) => Val::Int(i),
+                        Err(_) => {
+                            return self
+                                .make_http_err(400, &format!("invalid int param `{k_name}`"));
+                        }
+                    },
+                    Some("flt" | "float") => match raw_val.parse::<f64>() {
+                        Ok(f) => Val::Float(f),
+                        Err(_) => {
+                            return self
+                                .make_http_err(400, &format!("invalid float param `{k_name}`"));
+                        }
+                    },
+                    _ => Val::Str(Rc::from(raw_val)),
+                };
+                params_fields.push((kid, parsed));
+            }
+
+            if let Some(tid) = route.schema_type
+                && tid >= FIRST_USER_TYPE_ID
+                && let Some(schema) = self.types.get((tid - FIRST_USER_TYPE_ID) as usize)
+            {
+                let fields_clone = schema.fields.clone();
+                let path_keys: HashSet<u16> = params_fields.iter().map(|(k, _)| *k).collect();
+                let body_required: Vec<(u16, u16)> = fields_clone
+                    .into_iter()
+                    .filter(|(k, _)| !path_keys.contains(k))
+                    .collect();
+                if !body_required.is_empty() {
+                    let Some(Val::Rec(body_rec)) = &json_body else {
+                        return self.make_http_err(422, "missing or invalid JSON object body");
+                    };
+                    let body_borrow = body_rec.borrow();
+                    for (req_k, req_t) in body_required {
+                        match body_borrow.iter().find(|(k, _)| *k == req_k) {
+                            None => {
+                                let kn = self
+                                    .keys
+                                    .get(req_k as usize)
+                                    .cloned()
+                                    .unwrap_or_else(|| "?".to_string());
+                                return self.make_http_err(
+                                    422,
+                                    &format!("missing required field `{kn}`"),
+                                );
+                            }
+                            Some((_, val)) => {
+                                if !rt_match_type(self, val, req_t) {
+                                    let kn = self
+                                        .keys
+                                        .get(req_k as usize)
+                                        .cloned()
+                                        .unwrap_or_else(|| "?".to_string());
+                                    return self.make_http_err(
+                                        422,
+                                        &format!("field `{kn}` failed schema validation"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let k_params = self.intern_key("params");
+            let k_json = self.intern_key("json");
+            let k_path = self.intern_key("path");
+            let req = Val::Rec(Rc::new(RefCell::new(vec![
+                (k_params, Val::Rec(Rc::new(RefCell::new(params_fields)))),
+                (k_json, json_body.unwrap_or(Val::None)),
+                (k_path, Val::Str(Rc::from(req_path))),
+            ])));
+            return match self.call_val(&route.handler, &[req]) {
+                Ok(v) | Err(Sig::Ret(v)) => v,
+                Err(Sig::Throw(v)) => {
+                    let msg = v.format_rt(self);
+                    self.make_http_err(500, &msg)
+                }
+                Err(Sig::Err(e)) => self.make_http_err(500, &e),
+                Err(_) => self.make_http_err(500, "unexpected control signal"),
+            };
+        }
+        self.make_http_err(404, "not found")
+    }
+
+    fn format_http_response(&self, val: &Val) -> (i64, String) {
+        if let Val::Rec(r) = val {
+            let fields = r.borrow();
+            let mut status: Option<i64> = None;
+            let mut body: Option<Val> = None;
+            let mut error: Option<Val> = None;
+            for (kid, v) in fields.iter() {
+                if let Some(name) = self.keys.get(*kid as usize) {
+                    match name.as_str() {
+                        "status" => {
+                            if let Val::Int(code) = v {
+                                status = Some(*code);
+                            }
+                        }
+                        "body" => body = Some(v.clone()),
+                        "error" => error = Some(v.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(code) = status {
+                if let Some(err) = error {
+                    let payload = format!("{{\"error\":{}}}", dump_json(&err, self));
+                    return (code, payload);
+                }
+                if let Some(b) = body {
+                    return (code, dump_json(&b, self));
+                }
+            }
+        }
+        (200, dump_json(val, self))
+    }
+
+    fn serve_http(&mut self, host: &str, port: u16) -> Result<(), String> {
+        let addr = format!("{host}:{port}");
+        let listener =
+            TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+        let io_workers = thread::available_parallelism()
+            .map(|n| n.get() * 4)
+            .unwrap_or(16)
+            .clamp(16, 64);
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shared_listener = Arc::new(Mutex::new(listener));
+        let (job_tx, job_rx) = mpsc::channel::<HttpJob>();
+
+        let mut workers = Vec::with_capacity(io_workers);
+        for _ in 0..io_workers {
+            let lst = Arc::clone(&shared_listener);
+            let sd = Arc::clone(&shutdown);
+            let tx = job_tx.clone();
+            workers.push(thread::spawn(move || {
+                let mut read_buf = Vec::<u8>::with_capacity(4096);
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<(i64, String)>(1);
+                loop {
+                    let stream = {
+                        let guard = lst.lock().unwrap();
+                        if sd.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match guard.accept() {
+                            Ok((s, _)) => s,
+                            Err(_) => {
+                                if sd.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    if sd.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    serve_io_connection(stream, &tx, &reply_tx, &reply_rx, &mut read_buf, &sd);
+                }
+            }));
+        }
+        drop(job_tx);
+
+        for job in job_rx {
+            let mut parse_err: Option<String> = None;
+            let json_body = match job.raw_body {
+                Some(ref s) if !s.trim().is_empty() => match parse_json(s, self) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        parse_err = Some(format!("invalid JSON body: {e}"));
+                        None
+                    }
+                },
+                _ => None,
+            };
+            let response_val = if let Some(err_msg) = parse_err {
+                self.make_http_err(400, &err_msg)
+            } else {
+                self.dispatch_http(&job.method, &job.path, json_body)
+            };
+            let resp = self.format_http_response(&response_val);
+            let _ = job.reply.send(resp);
+        }
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(local_addr);
+        for w in workers {
+            let _ = w.join();
+        }
+        Ok(())
+    }
+}
+
+struct HttpJob {
+    method: String,
+    path: String,
+    raw_body: Option<String>,
+    reply: mpsc::SyncSender<(i64, String)>,
+}
+
+fn serve_io_connection(
+    mut stream: TcpStream,
+    job_tx: &mpsc::Sender<HttpJob>,
+    reply_tx: &mpsc::SyncSender<(i64, String)>,
+    reply_rx: &mpsc::Receiver<(i64, String)>,
+    read_buf: &mut Vec<u8>,
+    shutdown: &AtomicBool,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    read_buf.clear();
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let mut idle_ticks = 0u32;
+        let header_end = loop {
+            if let Some(pos) = read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    read_buf.extend_from_slice(&tmp[..n]);
+                    idle_ticks = 0;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    idle_ticks += 1;
+                    if idle_ticks >= 100 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+
+        let head_str = String::from_utf8_lossy(&read_buf[..header_end]);
+        let mut lines = head_str.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let raw_target = parts.next().unwrap_or("/");
+        let version = parts.next().unwrap_or("HTTP/1.1");
+        let path = raw_target
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(raw_target)
+            .to_string();
+
+        let mut content_length: usize = 0;
+        let mut keep_alive = version.ends_with("1.1");
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim();
+                let vl = v.trim();
+                if kl.eq_ignore_ascii_case("content-length") {
+                    content_length = vl.parse().unwrap_or(0);
+                } else if kl.eq_ignore_ascii_case("connection") {
+                    if vl.eq_ignore_ascii_case("close") {
+                        keep_alive = false;
+                    } else if vl.eq_ignore_ascii_case("keep-alive") {
+                        keep_alive = true;
+                    }
+                }
+            }
+        }
+        drop(head_str);
+
+        let body_start = header_end + 4;
+        let total_req_len = body_start + content_length;
+        while read_buf.len() < total_req_len {
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+
+        let raw_body = if content_length > 0 {
+            Some(String::from_utf8_lossy(&read_buf[body_start..total_req_len]).into_owned())
+        } else {
+            None
+        };
+        read_buf.drain(..total_req_len);
+
+        if job_tx
+            .send(HttpJob {
+                method,
+                path,
+                raw_body,
+                reply: reply_tx.clone(),
+            })
+            .is_err()
+        {
+            break;
+        }
+        let Ok((status_code, json_payload)) = reply_rx.recv() else {
+            break;
+        };
+        let reason = http_status_reason(status_code);
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+        let wire = format!(
+            "HTTP/1.1 {status_code} {reason}\r\n\
+             Content-Type: application/json; charset=utf-8\r\n\
+             Content-Length: {}\r\n\
+             Connection: {conn_hdr}\r\n\
+             \r\n\
+             {json_payload}",
+            json_payload.len()
+        );
+        if stream.write_all(wire.as_bytes()).is_err() {
+            break;
+        }
+        if !keep_alive {
+            break;
+        }
+    }
+}
+
+// =============================================================================
+// Core Opcode Runtime Helpers (All #[inline] for LLVM Inlining)
+// =============================================================================
+
+#[inline]
+fn as_i64(v: &Val) -> Result<i64, Sig> {
+    match v {
+        Val::Int(i) => Ok(*i),
+        _ => Err(Sig::Err("expected integer operand".to_string())),
+    }
+}
+
+#[inline]
+fn as_f64(v: &Val) -> Result<f64, Sig> {
+    match v {
+        Val::Int(i) => Ok(*i as f64),
+        Val::Float(f) => Ok(*f),
+        _ => Err(Sig::Err("expected numeric operand".to_string())),
+    }
+}
+
+#[inline]
+fn as_str(v: Option<&Val>) -> Result<&str, Sig> {
+    match v {
+        Some(Val::Str(s)) => Ok(s.as_ref()),
+        _ => Err(Sig::Err("expected string argument".to_string())),
+    }
+}
+
+#[inline]
+fn rt_add(a: &Val, b: &Val) -> Res {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => Ok(Val::Int(x.wrapping_add(*y))),
+        (Val::Float(x), Val::Float(y)) => Ok(Val::Float(x + y)),
+        (Val::Int(x), Val::Float(y)) => Ok(Val::Float(*x as f64 + y)),
+        (Val::Float(x), Val::Int(y)) => Ok(Val::Float(x + *y as f64)),
+        _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+    }
+}
+
+#[inline]
+fn rt_sub(a: &Val, b: &Val) -> Res {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => Ok(Val::Int(x.wrapping_sub(*y))),
+        (Val::Float(x), Val::Float(y)) => Ok(Val::Float(x - y)),
+        (Val::Int(x), Val::Float(y)) => Ok(Val::Float(*x as f64 - y)),
+        (Val::Float(x), Val::Int(y)) => Ok(Val::Float(x - *y as f64)),
+        _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+    }
+}
+
+#[inline]
+fn rt_mul(a: &Val, b: &Val) -> Res {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => Ok(Val::Int(x.wrapping_mul(*y))),
+        (Val::Float(x), Val::Float(y)) => Ok(Val::Float(x * y)),
+        (Val::Int(x), Val::Float(y)) => Ok(Val::Float(*x as f64 * y)),
+        (Val::Float(x), Val::Int(y)) => Ok(Val::Float(x * *y as f64)),
+        _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+    }
+}
+
+#[inline]
+fn rt_div(a: &Val, b: &Val) -> Res {
+    let fa = as_f64(a)?;
+    let fb = as_f64(b)?;
+    if fb == 0.0 {
+        Err(Sig::Throw(Val::Str(Rc::from("division by zero"))))
+    } else {
+        Ok(Val::Float(fa / fb))
+    }
+}
+
+#[inline]
+fn rt_idiv(a: &Val, b: &Val) -> Res {
+    let ia = as_i64(a)?;
+    let ib = as_i64(b)?;
+    if ib == 0 {
+        Err(Sig::Throw(Val::Str(Rc::from("integer division by zero"))))
+    } else {
+        Ok(Val::Int(ia / ib))
+    }
+}
+
+#[inline]
+fn rt_mod(a: &Val, b: &Val) -> Res {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => {
+            if *y == 0 {
+                Err(Sig::Throw(Val::Str(Rc::from("modulo by zero"))))
+            } else {
+                Ok(Val::Int(x % y))
+            }
+        }
+        (Val::Float(x), Val::Float(y)) => Ok(Val::Float(x % y)),
+        (Val::Int(x), Val::Float(y)) => Ok(Val::Float(*x as f64 % y)),
+        (Val::Float(x), Val::Int(y)) => Ok(Val::Float(x % *y as f64)),
+        _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+    }
+}
+
+#[inline]
+fn rt_pow(a: &Val, b: &Val) -> Res {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) if *y >= 0 => Ok(Val::Int(x.pow(*y as u32))),
+        (a, b) => Ok(Val::Float(as_f64(a)?.powf(as_f64(b)?))),
+    }
+}
+
+#[inline]
+fn rt_neg(a: &Val) -> Res {
+    match a {
+        Val::Int(i) => Ok(Val::Int(-i)),
+        Val::Float(f) => Ok(Val::Float(-f)),
+        _ => Err(Sig::Err("<NEG> requires numeric operand".to_string())),
+    }
+}
+
+#[inline]
+fn compare_vals(a: &Val, b: &Val) -> Result<std::cmp::Ordering, Sig> {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => Ok(x.cmp(y)),
+        (Val::Float(x), Val::Float(y)) => x
+            .partial_cmp(y)
+            .ok_or_else(|| Sig::Err("cannot compare NaN".to_string())),
+        (Val::Int(x), Val::Float(y)) => (*x as f64)
+            .partial_cmp(y)
+            .ok_or_else(|| Sig::Err("cannot compare NaN".to_string())),
+        (Val::Float(x), Val::Int(y)) => x
+            .partial_cmp(&(*y as f64))
+            .ok_or_else(|| Sig::Err("cannot compare NaN".to_string())),
+        (Val::Str(x), Val::Str(y)) => Ok(x.cmp(y)),
+        (Val::Bool(x), Val::Bool(y)) => Ok(x.cmp(y)),
+        (Val::None, Val::None) => Ok(std::cmp::Ordering::Equal),
+        (Val::None, _) => Ok(std::cmp::Ordering::Less),
+        (_, Val::None) => Ok(std::cmp::Ordering::Greater),
+        _ => Err(Sig::Err("incomparable value types".to_string())),
+    }
+}
+
+#[inline]
+fn rt_lt(a: &Val, b: &Val) -> Res {
+    Ok(Val::Bool(compare_vals(a, b)?.is_lt()))
+}
+#[inline]
+fn rt_lte(a: &Val, b: &Val) -> Res {
+    Ok(Val::Bool(compare_vals(a, b)?.is_le()))
+}
+#[inline]
+fn rt_gt(a: &Val, b: &Val) -> Res {
+    Ok(Val::Bool(compare_vals(a, b)?.is_gt()))
+}
+#[inline]
+fn rt_gte(a: &Val, b: &Val) -> Res {
+    Ok(Val::Bool(compare_vals(a, b)?.is_ge()))
+}
+
+#[inline]
+fn rt_band(a: &Val, b: &Val) -> Res {
+    Ok(Val::Int(as_i64(a)? & as_i64(b)?))
+}
+#[inline]
+fn rt_bor(a: &Val, b: &Val) -> Res {
+    Ok(Val::Int(as_i64(a)? | as_i64(b)?))
+}
+#[inline]
+fn rt_bxor(a: &Val, b: &Val) -> Res {
+    Ok(Val::Int(as_i64(a)? ^ as_i64(b)?))
+}
+#[inline]
+fn rt_bnot(a: &Val) -> Res {
+    Ok(Val::Int(!as_i64(a)?))
+}
+#[inline]
+fn rt_shl(a: &Val, b: &Val) -> Res {
+    Ok(Val::Int(as_i64(a)?.wrapping_shl(as_i64(b)? as u32)))
+}
+#[inline]
+fn rt_shr(a: &Val, b: &Val) -> Res {
+    Ok(Val::Int(as_i64(a)?.wrapping_shr(as_i64(b)? as u32)))
+}
+
+#[inline]
+fn rt_range(a: &Val, b: &Val) -> Res {
+    Ok(Val::Range(as_i64(a)?, as_i64(b)?))
+}
+
+#[inline]
+fn rt_eq_str(v: &Val, s: &str) -> bool {
+    matches!(v, Val::Str(vs) if vs.as_ref() == s)
+}
+
+#[inline]
+fn rt_to_str(rt: &Rt, v: &Val) -> Val {
+    match v {
+        Val::Str(s) => Val::Str(Rc::clone(s)),
+        other => Val::Str(Rc::from(other.format_rt(rt))),
+    }
+}
+
+#[inline]
+fn rt_get_k(obj: &Val, kid: u16) -> Res {
+    match obj {
+        Val::Rec(r) => {
+            let v = r
+                .borrow()
+                .iter()
+                .find(|(k, _)| *k == kid)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Val::None);
+            Ok(v)
+        }
+        _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_opt_get(obj: &Val, kid: u16) -> Val {
+    match obj {
+        Val::Rec(r) => r
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == kid)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Val::None),
+        _ => Val::None,
+    }
+}
+
+#[inline]
+fn rt_set_k(obj: &Val, kid: u16, val: Val) -> Res {
+    match obj {
+        Val::Rec(r) => {
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                *slot = val.clone();
+            } else {
+                fields.push((kid, val.clone()));
+            }
+            Ok(val)
+        }
+        _ => Err(Sig::Err("<SET_K> target must be a record".to_string())),
+    }
+}
+
+#[inline]
+fn resolve_index(i: i64, len: usize) -> Option<usize> {
+    let idx = if i < 0 { len as i64 + i } else { i };
+    if idx >= 0 && (idx as usize) < len {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn clamp_slice_idx(i: i64, len: i64) -> usize {
+    let idx = if i < 0 { len + i } else { i };
+    idx.clamp(0, len) as usize
+}
+
+#[inline]
+fn rt_get_i(rt: &mut Rt, col: &Val, idx: &Val) -> Val {
+    match (col, idx) {
+        (Val::List(l), Val::Int(i)) => {
+            let items = l.borrow();
+            resolve_index(*i, items.len())
+                .map(|ui| items[ui].clone())
+                .unwrap_or(Val::None)
+        }
+        (Val::Str(s), Val::Int(i)) => {
+            let chars: Vec<char> = s.chars().collect();
+            resolve_index(*i, chars.len())
+                .map(|ui| Val::Str(Rc::from(chars[ui].to_string())))
+                .unwrap_or(Val::None)
+        }
+        (Val::Dict(d), key) => d.borrow().get(key).cloned().unwrap_or(Val::None),
+        (Val::Rec(r), Val::Str(key)) => rt
+            .lookup_key_cached(key)
+            .and_then(|kid| {
+                r.borrow()
+                    .iter()
+                    .find(|(k, _)| *k == kid)
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or(Val::None),
+        _ => Val::None,
+    }
+}
+
+#[inline]
+fn rt_get_k_i(rt: &mut Rt, obj: &Val, kid: u16, idx: &Val) -> Res {
+    match obj {
+        Val::Rec(r) => {
+            let fields = r.borrow();
+            if let Some((_, inner)) = fields.iter().find(|(k, _)| *k == kid) {
+                Ok(rt_get_i(rt, inner, idx))
+            } else {
+                Ok(Val::None)
+            }
+        }
+        _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_set_i(rt: &mut Rt, col: &Val, idx: Val, val: Val) -> Res {
+    match (col, idx) {
+        (Val::List(l), Val::Int(i)) => {
+            let mut items = l.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("list index {i} out of bounds")));
+            };
+            items[ui] = val.clone();
+            Ok(val)
+        }
+        (Val::Dict(d), key) => {
+            d.borrow_mut().set(key, val.clone());
+            Ok(val)
+        }
+        (Val::Rec(r), Val::Str(key)) => {
+            let kid = rt.intern_key(&key);
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                *slot = val.clone();
+            } else {
+                fields.push((kid, val.clone()));
+            }
+            Ok(val)
+        }
+        _ => Err(Sig::Err(
+            "<SET_I> target must be list[int], dict[key], or rec[str]".to_string(),
+        )),
+    }
+}
+
+#[inline]
+fn rt_len(col: &Val) -> Res {
+    let n = match col {
+        Val::List(l) => l.borrow().len() as i64,
+        Val::Str(s) => s.chars().count() as i64,
+        Val::Rec(r) => r.borrow().len() as i64,
+        Val::Dict(d) => d.borrow().len() as i64,
+        Val::Range(a, b) => (b - a).max(0),
+        _ => return Err(Sig::Err("<LEN> requires collection or string".to_string())),
+    };
+    Ok(Val::Int(n))
+}
+
+#[inline]
+fn rt_has(rt: &mut Rt, item: &Val, col: &Val) -> Val {
+    let found = match col {
+        Val::List(l) => l.borrow().iter().any(|x| x.structural_eq(item)),
+        Val::Dict(d) => d.borrow().contains_key(item),
+        Val::Rec(r) => match item {
+            Val::Str(key) => rt
+                .lookup_key_cached(key)
+                .is_some_and(|kid| r.borrow().iter().any(|(k, _)| *k == kid)),
+            _ => false,
+        },
+        Val::Str(s) => match item {
+            Val::Str(sub) => s.contains(sub.as_ref()),
+            _ => false,
+        },
+        Val::Range(a, b) => match item {
+            Val::Int(i) => i >= a && i < b,
+            _ => false,
+        },
+        _ => false,
+    };
+    Val::Bool(found)
+}
+
+#[inline]
+fn rt_push(list: &Val, val: Val) -> Res {
+    match list {
+        Val::List(l) => {
+            l.borrow_mut().push(val);
+            Ok(Val::None)
+        }
+        _ => Err(Sig::Err("<PUSH> requires list operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_push_k(obj: &Val, kid: u16, val: Val) -> Res {
+    match obj {
+        Val::Rec(r) => {
+            let fields = r.borrow();
+            match fields.iter().find(|(k, _)| *k == kid) {
+                Some((_, Val::List(l))) => {
+                    l.borrow_mut().push(val);
+                    Ok(Val::None)
+                }
+                _ => Err(Sig::Err("<PUSH> requires list operand".to_string())),
+            }
+        }
+        _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_slice(col: &Val, start_v: &Val, end_v: &Val) -> Res {
+    let start = as_i64(start_v)?;
+    let end = as_i64(end_v)?;
+    match col {
+        Val::List(l) => {
+            let items = l.borrow();
+            let len = items.len() as i64;
+            let s = clamp_slice_idx(start, len);
+            let e = clamp_slice_idx(end, len).max(s);
+            Ok(Val::List(Rc::new(RefCell::new(items[s..e].to_vec()))))
+        }
+        Val::Str(st) => {
+            let chars: Vec<char> = st.chars().collect();
+            let len = chars.len() as i64;
+            let s = clamp_slice_idx(start, len);
+            let e = clamp_slice_idx(end, len).max(s);
+            let sliced: String = chars[s..e].iter().collect();
+            Ok(Val::Str(Rc::from(sliced)))
+        }
+        _ => Err(Sig::Err("<SLICE> requires list or string".to_string())),
+    }
+}
+
+#[inline]
+fn rt_str_cat(rt: &Rt, parts: &[Val]) -> Val {
+    let mut out = String::new();
+    for v in parts {
+        match v {
+            Val::Str(s) => out.push_str(s),
+            _ => out.push_str(&v.format_rt(rt)),
+        }
+    }
+    Val::Str(Rc::from(out))
+}
+
+#[inline]
+fn rt_say(rt: &Rt, v: Val) -> Val {
+    println!("{}", v.format_rt(rt));
+    Val::None
+}
+
+#[inline]
+fn rt_out(rt: &Rt, v: Val) -> Val {
+    println!("{}", v.format_rt(rt));
+    v
+}
+
+#[inline]
+fn rt_make_dict(pairs: &[(Val, Val)]) -> Val {
+    let mut d = OrderedDict::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        d.set(k.clone(), v.clone());
+    }
+    Val::Dict(Rc::new(RefCell::new(d)))
+}
+
+enum IterIter {
+    Range(i64, i64),
+    List { list: Rc<RefCell<Vec<Val>>>, idx: usize },
+    Vec(std::vec::IntoIter<Val>),
+}
+
+impl Iterator for IterIter {
+    type Item = Val;
+    #[inline]
+    fn next(&mut self) -> Option<Val> {
+        match self {
+            IterIter::Range(cur, end) => {
+                if *cur < *end {
+                    let v = *cur;
+                    *cur += 1;
+                    Some(Val::Int(v))
+                } else {
+                    None
+                }
+            }
+            IterIter::List { list, idx } => {
+                let b = list.borrow();
+                if *idx < b.len() {
+                    let v = b[*idx].clone();
+                    *idx += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            IterIter::Vec(it) => it.next(),
+        }
+    }
+}
+
+#[inline]
+fn rt_iter(rt: &Rt, val: &Val) -> Result<IterIter, Sig> {
+    match val {
+        Val::Range(a, b) => Ok(IterIter::Range(*a, *b)),
+        Val::List(l) => Ok(IterIter::List {
+            list: Rc::clone(l),
+            idx: 0,
+        }),
+        Val::Str(s) => Ok(IterIter::Vec(
+            s.chars()
+                .map(|c| Val::Str(Rc::from(c.to_string())))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )),
+        Val::Dict(d) => Ok(IterIter::Vec(
+            d.borrow()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )),
+        Val::Rec(r) => Ok(IterIter::Vec(
+            r.borrow()
+                .iter()
+                .filter_map(|(k, _)| {
+                    rt.keys
+                        .get(*k as usize)
+                        .map(|s| Val::Str(Rc::from(s.as_str())))
+                })
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )),
+        _ => Err(Sig::Err("value is not iterable in <FOR>".to_string())),
+    }
+}
+
+fn rt_match_type(rt: &Rt, val: &Val, tid: u16) -> bool {
+    match tid {
+        TYPE_ANY => true,
+        TYPE_INT => matches!(val, Val::Int(_)),
+        TYPE_FLT => matches!(val, Val::Float(_) | Val::Int(_)),
+        TYPE_STR => matches!(val, Val::Str(_)),
+        TYPE_BOOL => matches!(val, Val::Bool(_)),
+        TYPE_NONE => matches!(val, Val::None),
+        TYPE_LIST => matches!(val, Val::List(_) | Val::Range(_, _)),
+        TYPE_REC => matches!(val, Val::Rec(_)),
+        TYPE_DICT => matches!(val, Val::Dict(_)),
+        TYPE_FN => matches!(val, Val::FnRef(_) | Val::Closure(_)),
+        u if u >= FIRST_USER_TYPE_ID => {
+            let Some(schema) = rt.types.get((u - FIRST_USER_TYPE_ID) as usize) else {
+                return false;
+            };
+            let Val::Rec(rec) = val else {
+                return false;
+            };
+            let fields = rec.borrow();
+            schema.fields.iter().all(|&(k, ft)| {
+                fields
+                    .iter()
+                    .find(|(fk, _)| *fk == k)
+                    .is_some_and(|(_, fv)| rt_match_type(rt, fv, ft))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn collect_iterable(v: Val) -> Result<Vec<Val>, Sig> {
+    match v {
+        Val::List(l) => match Rc::try_unwrap(l) {
+            Ok(cell) => Ok(cell.into_inner()),
+            Err(l) => Ok(l.borrow().clone()),
+        },
+        Val::Range(a, b) => Ok((a..b).map(Val::Int).collect()),
+        Val::Str(s) => Ok(s
+            .chars()
+            .map(|c| Val::Str(Rc::from(c.to_string())))
+            .collect()),
+        _ => Err(Sig::Err("expected list or range".to_string())),
+    }
+}
+
+fn sum_slice(items: &[Val]) -> Res {
+    let mut is_float = false;
+    let mut int_acc: i64 = 0;
+    let mut flt_acc: f64 = 0.0;
+    for item in items {
+        match item {
+            Val::Int(i) => {
+                if is_float {
+                    flt_acc += *i as f64;
+                } else {
+                    int_acc += *i;
+                }
+            }
+            Val::Float(f) => {
+                if !is_float {
+                    flt_acc = int_acc as f64;
+                    is_float = true;
+                }
+                flt_acc += *f;
+            }
+            _ => return Err(Sig::Err("sum requires numeric elements".to_string())),
+        }
+    }
+    Ok(if is_float {
+        Val::Float(flt_acc)
+    } else {
+        Val::Int(int_acc)
+    })
+}
+
+// =============================================================================
+// Standard Library Intrinsics (#0..=#99)
+// =============================================================================
+
+fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
+    match id {
+        0 => Ok(match args.first() {
+            Some(Val::Int(i)) => Val::Int(*i),
+            Some(Val::Float(f)) => Val::Int(*f as i64),
+            Some(Val::Bool(b)) => Val::Int(if *b { 1 } else { 0 }),
+            Some(Val::Str(s)) => s.trim().parse::<i64>().map(Val::Int).unwrap_or(Val::None),
+            _ => Val::None,
+        }),
+        1 => Ok(match args.first() {
+            Some(Val::Float(f)) => Val::Float(*f),
+            Some(Val::Int(i)) => Val::Float(*i as f64),
+            Some(Val::Str(s)) => s.trim().parse::<f64>().map(Val::Float).unwrap_or(Val::None),
+            _ => Val::None,
+        }),
+        2 => match args.first() {
+            Some(Val::Str(s)) => Ok(Val::Str(Rc::clone(s))),
+            Some(v) => Ok(Val::Str(Rc::from(v.format_rt(rt)))),
+            None => Ok(Val::Str(Rc::from("none"))),
+        },
+        3 => Ok(Val::Bool(args.first().is_some_and(Val::is_truthy))),
+        4 => Ok(Val::TypeRef(
+            args.first().map(Val::type_id).unwrap_or(TYPE_NONE),
+        )),
+        5 => match args.first() {
+            Some(Val::Int(i)) => Ok(Val::Int(i.abs())),
+            Some(Val::Float(f)) => Ok(Val::Float(f.abs())),
+            _ => Err(Sig::Err("abs expects a number".to_string())),
+        },
+        6 => {
+            if args.len() == 1
+                && let Val::List(l) = &args[0]
+            {
+                let items = l.borrow();
+                let mut best = items.first().cloned().unwrap_or(Val::None);
+                for x in items.iter().skip(1) {
+                    if compare_vals(x, &best)?.is_lt() {
+                        best = x.clone();
+                    }
+                }
+                return Ok(best);
+            }
+            let mut best = args.first().cloned().unwrap_or(Val::None);
+            for x in args.iter().skip(1) {
+                if compare_vals(x, &best)?.is_lt() {
+                    best = x.clone();
+                }
+            }
+            Ok(best)
+        }
+        7 => {
+            if args.len() == 1
+                && let Val::List(l) = &args[0]
+            {
+                let items = l.borrow();
+                let mut best = items.first().cloned().unwrap_or(Val::None);
+                for x in items.iter().skip(1) {
+                    if compare_vals(x, &best)?.is_gt() {
+                        best = x.clone();
+                    }
+                }
+                return Ok(best);
+            }
+            let mut best = args.first().cloned().unwrap_or(Val::None);
+            for x in args.iter().skip(1) {
+                if compare_vals(x, &best)?.is_gt() {
+                    best = x.clone();
+                }
+            }
+            Ok(best)
+        }
+        8 => Ok(Val::Int(as_f64(args.first().unwrap_or(&Val::Int(0)))?.round() as i64)),
+        9 => Ok(Val::Int(as_f64(args.first().unwrap_or(&Val::Int(0)))?.floor() as i64)),
+        10 => Ok(Val::Int(as_f64(args.first().unwrap_or(&Val::Int(0)))?.ceil() as i64)),
+        11 => Ok(Val::Float(as_f64(args.first().unwrap_or(&Val::Int(0)))?.sqrt())),
+        12 => {
+            let x = args.first().unwrap_or(&Val::Int(0));
+            let lo = args.get(1).unwrap_or(&Val::Int(0));
+            let hi = args.get(2).unwrap_or(&Val::Int(0));
+            if compare_vals(x, lo)?.is_lt() {
+                Ok(lo.clone())
+            } else if compare_vals(x, hi)?.is_gt() {
+                Ok(hi.clone())
+            } else {
+                Ok(x.clone())
+            }
+        }
+        // #16 keep
+        16 => {
+            let pred = args.get(1).cloned().unwrap_or(Val::None);
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut out = Vec::with_capacity(items.len() / 2);
+            for item in items {
+                if rt.call_val(&pred, std::slice::from_ref(&item))?.is_truthy() {
+                    out.push(item);
+                }
+            }
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #17 map
+        17 => {
+            let func = args.get(1).cloned().unwrap_or(Val::None);
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(rt.call_val(&func, &[item])?);
+            }
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #18 find
+        18 => {
+            let pred = args.get(1).cloned().unwrap_or(Val::None);
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            for item in items {
+                if rt.call_val(&pred, std::slice::from_ref(&item))?.is_truthy() {
+                    return Ok(item);
+                }
+            }
+            Ok(Val::None)
+        }
+        // #19 fold
+        19 => {
+            let func = args.get(2).cloned().unwrap_or(Val::None);
+            let mut acc = args.get(1).cloned().unwrap_or(Val::None);
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            for item in items {
+                acc = rt.call_val(&func, &[acc, item])?;
+            }
+            Ok(acc)
+        }
+        // #20 any
+        20 => {
+            let pred = args.get(1).cloned();
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            for item in items {
+                let ok = match &pred {
+                    Some(f) => rt.call_val(f, &[item])?.is_truthy(),
+                    None => item.is_truthy(),
+                };
+                if ok {
+                    return Ok(Val::Bool(true));
+                }
+            }
+            Ok(Val::Bool(false))
+        }
+        // #21 all
+        21 => {
+            let pred = args.get(1).cloned();
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            for item in items {
+                let ok = match &pred {
+                    Some(f) => rt.call_val(f, &[item])?.is_truthy(),
+                    None => item.is_truthy(),
+                };
+                if !ok {
+                    return Ok(Val::Bool(false));
+                }
+            }
+            Ok(Val::Bool(true))
+        }
+        // #22 sort
+        22 => {
+            let key_fn = args.get(1).cloned();
+            let mut items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            if let Some(kf) = key_fn {
+                let mut keyed: Vec<(Val, Val)> = Vec::with_capacity(items.len());
+                for item in items {
+                    let k = rt.call_val(&kf, std::slice::from_ref(&item))?;
+                    keyed.push((k, item));
+                }
+                keyed.sort_by(|(a, _), (b, _)| {
+                    compare_vals(a, b).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                items = keyed.into_iter().map(|(_, v)| v).collect();
+            } else {
+                items.sort_by(|a, b| compare_vals(a, b).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            Ok(Val::List(Rc::new(RefCell::new(items))))
+        }
+        // #23 group
+        23 => {
+            let key_fn = args.get(1).cloned().unwrap_or(Val::None);
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut groups = OrderedDict::new();
+            for item in items {
+                let k = rt.call_val(&key_fn, std::slice::from_ref(&item))?;
+                if let Some(Val::List(bucket)) = groups.get(&k) {
+                    bucket.borrow_mut().push(item);
+                } else {
+                    groups.set(k, Val::List(Rc::new(RefCell::new(vec![item]))));
+                }
+            }
+            Ok(Val::Dict(Rc::new(RefCell::new(groups))))
+        }
+        // #24 sum
+        24 => match args.first() {
+            Some(Val::List(l)) => sum_slice(&l.borrow()),
+            Some(Val::Range(a, b)) => {
+                let n = (*b - *a).max(0);
+                Ok(Val::Int(n * (*a + *b - 1) / 2))
+            }
+            _ => Err(Sig::Err("expected list or range".to_string())),
+        },
+        // #25 uniq
+        25 => {
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut seen: HashSet<DictKey> = HashSet::with_capacity(items.len());
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(dk) = DictKey::from_val(&item) {
+                    if seen.insert(dk) {
+                        out.push(item);
+                    }
+                } else if !out.iter().any(|x| x.structural_eq(&item)) {
+                    out.push(item);
+                }
+            }
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #26 take
+        26 => {
+            let n = as_i64(args.get(1).unwrap_or(&Val::Int(0)))?.max(0) as usize;
+            match args.first() {
+                Some(Val::List(l)) => {
+                    let items = l.borrow();
+                    let k = n.min(items.len());
+                    Ok(Val::List(Rc::new(RefCell::new(items[..k].to_vec()))))
+                }
+                Some(other) => {
+                    let items = collect_iterable(other.clone())?;
+                    Ok(Val::List(Rc::new(RefCell::new(
+                        items.into_iter().take(n).collect(),
+                    ))))
+                }
+                None => Err(Sig::Err("expected list or range".to_string())),
+            }
+        }
+        // #27 drop
+        27 => {
+            let n = as_i64(args.get(1).unwrap_or(&Val::Int(0)))?.max(0) as usize;
+            match args.first() {
+                Some(Val::List(l)) => {
+                    let items = l.borrow();
+                    let s = n.min(items.len());
+                    Ok(Val::List(Rc::new(RefCell::new(items[s..].to_vec()))))
+                }
+                Some(other) => {
+                    let items = collect_iterable(other.clone())?;
+                    Ok(Val::List(Rc::new(RefCell::new(
+                        items.into_iter().skip(n).collect(),
+                    ))))
+                }
+                None => Err(Sig::Err("expected list or range".to_string())),
+            }
+        }
+        // #28 concat
+        28 => {
+            let mut out = Vec::new();
+            if args.len() == 1 {
+                for item in collect_iterable(args[0].clone())? {
+                    match item {
+                        Val::List(l) => out.extend(l.borrow().iter().cloned()),
+                        Val::Range(a, b) => out.extend((a..b).map(Val::Int)),
+                        other => out.push(other),
+                    }
+                }
+            } else {
+                for arg in args {
+                    out.extend(collect_iterable(arg.clone())?);
+                }
+            }
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #29 rev
+        29 => match args.first().cloned().unwrap_or(Val::None) {
+            Val::Str(s) => {
+                let r: String = s.chars().rev().collect();
+                Ok(Val::Str(Rc::from(r)))
+            }
+            other => {
+                let mut items = collect_iterable(other)?;
+                items.reverse();
+                Ok(Val::List(Rc::new(RefCell::new(items))))
+            }
+        },
+        // #30 keys
+        30 => match args.first() {
+            Some(Val::Dict(d)) => Ok(Val::List(Rc::new(RefCell::new(
+                d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+            )))),
+            Some(Val::Rec(r)) => Ok(Val::List(Rc::new(RefCell::new(
+                r.borrow()
+                    .iter()
+                    .filter_map(|(k, _)| {
+                        rt.keys
+                            .get(*k as usize)
+                            .map(|s| Val::Str(Rc::from(s.as_str())))
+                    })
+                    .collect(),
+            )))),
+            _ => Err(Sig::Err("keys expects a dict or record".to_string())),
+        },
+        // #31 vals
+        31 => match args.first() {
+            Some(Val::Dict(d)) => Ok(Val::List(Rc::new(RefCell::new(
+                d.borrow().iter().map(|(_, v)| v.clone()).collect(),
+            )))),
+            Some(Val::Rec(r)) => Ok(Val::List(Rc::new(RefCell::new(
+                r.borrow().iter().map(|(_, v)| v.clone()).collect(),
+            )))),
+            _ => Err(Sig::Err("vals expects a dict or record".to_string())),
+        },
+        // #32 split
+        32 => {
+            let s = as_str(args.first())?;
+            let sep = as_str(args.get(1))?;
+            let parts: Vec<Val> = if sep.is_empty() {
+                s.split_whitespace().map(|p| Val::Str(Rc::from(p))).collect()
+            } else {
+                s.split(sep).map(|p| Val::Str(Rc::from(p))).collect()
+            };
+            Ok(Val::List(Rc::new(RefCell::new(parts))))
+        }
+        // #33 join
+        33 => {
+            let sep = as_str(args.get(1))?.to_string();
+            let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut out = String::new();
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                match v {
+                    Val::Str(s) => out.push_str(s),
+                    _ => out.push_str(&v.format_rt(rt)),
+                }
+            }
+            Ok(Val::Str(Rc::from(out)))
+        }
+        // #34..#39 strings
+        34 => Ok(Val::Str(Rc::from(as_str(args.first())?.trim()))),
+        35 => Ok(Val::Str(Rc::from(as_str(args.first())?.to_lowercase()))),
+        36 => Ok(Val::Str(Rc::from(as_str(args.first())?.to_uppercase()))),
+        37 => Ok(Val::Str(Rc::from(
+            as_str(args.first())?.replace(as_str(args.get(1))?, as_str(args.get(2))?),
+        ))),
+        38 => Ok(Val::Bool(as_str(args.first())?.starts_with(as_str(args.get(1))?))),
+        39 => Ok(Val::Bool(as_str(args.first())?.ends_with(as_str(args.get(1))?))),
+        // #40 index
+        40 => match (args.first(), args.get(1)) {
+            (Some(Val::Str(s)), Some(Val::Str(sub))) => {
+                if let Some(bi) = s.find(sub.as_ref()) {
+                    Ok(Val::Int(s[..bi].chars().count() as i64))
+                } else {
+                    Ok(Val::None)
+                }
+            }
+            (Some(Val::List(l)), Some(target)) => Ok(l
+                .borrow()
+                .iter()
+                .position(|x| x.structural_eq(target))
+                .map(|i| Val::Int(i as i64))
+                .unwrap_or(Val::None)),
+            _ => Ok(Val::None),
+        },
+        // #41 repeat
+        41 => {
+            let s = as_str(args.first())?;
+            let n = as_i64(args.get(1).unwrap_or(&Val::Int(0)))?.max(0) as usize;
+            Ok(Val::Str(Rc::from(s.repeat(n))))
+        }
+        // #48 http.app
+        48 => {
+            let k = rt.intern_key("routes");
+            Ok(Val::Rec(Rc::new(RefCell::new(vec![(
+                k,
+                Val::List(Rc::new(RefCell::new(Vec::new()))),
+            )]))))
+        }
+        // #49..#52 http routes
+        49..=52 => {
+            let method = match id {
+                49 => "GET",
+                50 => "POST",
+                51 => "PUT",
+                52 => "DELETE",
+                _ => unreachable!(),
+            };
+            let path = as_str(args.first())?.to_string();
+            let (schema_type, handler) = if args.len() >= 3 {
+                let st = match &args[1] {
+                    Val::TypeRef(tid) => Some(*tid),
+                    _ => None,
+                };
+                (st, args[2].clone())
+            } else {
+                (None, args.get(1).cloned().unwrap_or(Val::None))
+            };
+            rt.routes.push(Route {
+                method: method.to_string(),
+                path,
+                schema_type,
+                handler,
+            });
+            Ok(Val::None)
+        }
+        // #53 http.listen
+        53 => {
+            let (host, port) = match args {
+                [Val::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
+                [Val::Str(h), Val::Int(p)] => (h.to_string(), *p as u16),
+                [_, Val::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
+                [_, Val::Str(h), Val::Int(p)] => (h.to_string(), *p as u16),
+                _ => {
+                    return Err(Sig::Err(
+                        "http.listen expects (port) or (host, port)".to_string(),
+                    ));
+                }
+            };
+            rt.serve_http(&host, port)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?;
+            Ok(Val::None)
+        }
+        // #54 http.send
+        54 => {
+            let status = args.first().cloned().unwrap_or(Val::Int(200));
+            let body = args.get(1).cloned().unwrap_or(Val::None);
+            let ks = rt.intern_key("status");
+            let kb = rt.intern_key("body");
+            Ok(Val::Rec(Rc::new(RefCell::new(vec![
+                (ks, status),
+                (kb, body),
+            ]))))
+        }
+        // #55 http.err
+        55 => {
+            let status = args.first().cloned().unwrap_or(Val::Int(500));
+            let msg = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| Val::Str(Rc::from("error")));
+            let ks = rt.intern_key("status");
+            let ke = rt.intern_key("error");
+            Ok(Val::Rec(Rc::new(RefCell::new(vec![
+                (ks, status),
+                (ke, msg),
+            ]))))
+        }
+        56 => Err(Sig::Throw(Val::Str(Rc::from(
+            "http.fetch is unavailable in offline AOT mode",
+        )))),
+        // #64 json.parse
+        64 => {
+            let s = as_str(args.first())?.to_string();
+            Ok(parse_json(&s, rt).unwrap_or(Val::None))
+        }
+        // #65 json.dump
+        65 => {
+            let v = args.first().unwrap_or(&Val::None);
+            Ok(Val::Str(Rc::from(dump_json(v, rt))))
+        }
+        // #66 fs.read
+        66 => std::fs::read_to_string(as_str(args.first())?)
+            .map(|s| Val::Str(Rc::from(s)))
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+        // #67 fs.write
+        67 => std::fs::write(as_str(args.first())?, as_str(args.get(1))?)
+            .map(|()| Val::None)
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+        // #68 fs.exists
+        68 => Ok(Val::Bool(std::path::Path::new(as_str(args.first())?).exists())),
+        // #69 fs.list
+        69 => {
+            let entries = std::fs::read_dir(as_str(args.first())?)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))?;
+            let mut out = Vec::new();
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    out.push(Val::Str(Rc::from(name)));
+                }
+            }
+            out.sort_by(|a, b| compare_vals(a, b).unwrap_or(std::cmp::Ordering::Equal));
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #70 env.get
+        70 => Ok(std::env::var(as_str(args.first())?)
+            .map(|v| Val::Str(Rc::from(v)))
+            .unwrap_or(Val::None)),
+        // #71 env.args
+        71 => Ok(Val::List(Rc::new(RefCell::new(
+            std::env::args().map(|a| Val::Str(Rc::from(a))).collect(),
+        )))),
+        // #72 time.now
+        72 => Ok(Val::Int(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+        )),
+        // #73 time.sleep
+        73 => {
+            let ms = as_i64(args.first().unwrap_or(&Val::Int(0)))?.max(0) as u64;
+            thread::sleep(Duration::from_millis(ms));
+            Ok(Val::None)
+        }
+        // #74 time.fmt
+        74 => Ok(Val::Str(Rc::from(format!(
+            "{}ms",
+            as_i64(args.first().unwrap_or(&Val::Int(0)))?
+        )))),
+        // #80 task.all
+        80 => {
+            let tasks = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                results.push(rt.call_val(&task, &[])?);
+            }
+            Ok(Val::List(Rc::new(RefCell::new(results))))
+        }
+        // #81 task.race
+        81 => {
+            let tasks = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            if let Some(first) = tasks.into_iter().next() {
+                rt.call_val(&first, &[])
+            } else {
+                Ok(Val::None)
+            }
+        }
+        // #96 copy
+        96 => Ok(args.first().map(Val::deep_copy).unwrap_or(Val::None)),
+        // #97 merge
+        97 => match (args.first(), args.get(1)) {
+            (Some(Val::Rec(a)), Some(Val::Rec(b))) => {
+                let mut fields = a.borrow().clone();
+                for (k, v) in b.borrow().iter() {
+                    if let Some((_, slot)) = fields.iter_mut().find(|(fk, _)| fk == k) {
+                        *slot = v.clone();
+                    } else {
+                        fields.push((*k, v.clone()));
+                    }
+                }
+                Ok(Val::Rec(Rc::new(RefCell::new(fields))))
+            }
+            (Some(Val::Dict(a)), Some(Val::Dict(b))) => {
+                let mut nd = a.borrow().clone();
+                for (k, v) in b.borrow().iter() {
+                    nd.set(k.clone(), v.clone());
+                }
+                Ok(Val::Dict(Rc::new(RefCell::new(nd))))
+            }
+            _ => Err(Sig::Err("merge expects two records or two dicts".to_string())),
+        },
+        // #98 zip
+        98 => {
+            let xs = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let ys = collect_iterable(args.get(1).cloned().unwrap_or(Val::None))?;
+            let out: Vec<Val> = xs
+                .into_iter()
+                .zip(ys)
+                .map(|(a, b)| Val::List(Rc::new(RefCell::new(vec![a, b]))))
+                .collect();
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        // #99 enum
+        99 => {
+            let xs = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
+            let ki = rt.intern_key("i");
+            let kv = rt.intern_key("val");
+            let out: Vec<Val> = xs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| {
+                    Val::Rec(Rc::new(RefCell::new(vec![
+                        (ki, Val::Int(idx as i64)),
+                        (kv, v),
+                    ])))
+                })
+                .collect();
+            Ok(Val::List(Rc::new(RefCell::new(out))))
+        }
+        _ => Err(Sig::Err(format!("unimplemented intrinsic #{id}"))),
+    }
+}
+
+// =============================================================================
+// Route Matching & Fast O(N) Zero-Dependency JSON Parser / Serializer
+// =============================================================================
+
+fn match_route_path(
+    template: &str,
+    actual: &str,
+) -> Option<Vec<(String, String, Option<String>)>> {
+    let t_segs: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
+    let a_segs: Vec<&str> = actual.split('/').filter(|s| !s.is_empty()).collect();
+    if t_segs.len() != a_segs.len() {
+        return None;
+    }
+    let mut params = Vec::new();
+    for (ts, asg) in t_segs.iter().zip(a_segs.iter()) {
+        if let Some(rest) = ts.strip_prefix(':') {
+            let (name, ty) = match rest.split_once(':') {
+                Some((n, t)) => (n.to_string(), Some(t.to_string())),
+                None => (rest.to_string(), None),
+            };
+            params.push((name, (*asg).to_string(), ty));
+        } else if ts != asg {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+fn http_status_reason(code: i64) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn dump_json(val: &Val, rt: &Rt) -> String {
+    match val {
+        Val::None => "null".to_string(),
+        Val::Bool(b) => b.to_string(),
+        Val::Int(i) => i.to_string(),
+        Val::Float(f) => {
+            if f.is_finite() {
+                format!("{f}")
+            } else {
+                "null".to_string()
+            }
+        }
+        Val::Str(s) => escape_json_str(s),
+        Val::List(l) => {
+            let parts: Vec<String> = l.borrow().iter().map(|v| dump_json(v, rt)).collect();
+            format!("[{}]", parts.join(","))
+        }
+        Val::Rec(r) => {
+            let parts: Vec<String> = r
+                .borrow()
+                .iter()
+                .map(|(k, v)| {
+                    let kn = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                    format!("{}:{}", escape_json_str(kn), dump_json(v, rt))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Val::Dict(d) => {
+            let parts: Vec<String> = d
+                .borrow()
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        escape_json_str(&k.format_rt(rt)),
+                        dump_json(v, rt)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => escape_json_str(&other.format_rt(rt)),
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_json(src: &str, rt: &mut Rt) -> Result<Val, String> {
+    let mut p = JsonParser {
+        bytes: src.as_bytes(),
+        pos: 0,
+    };
+    let val = p.parse_val(rt)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing data in JSON".to_string());
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn parse_val(&mut self, rt: &mut Rt) -> Result<Val, String> {
+        self.skip_ws();
+        let &b = self.bytes.get(self.pos).ok_or("unexpected EOF in JSON")?;
+        match b {
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(Val::None)
+            }
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(Val::Bool(true))
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(Val::Bool(false))
+            }
+            b'"' => self.parse_str().map(|s| Val::Str(Rc::from(s))),
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(Val::List(Rc::new(RefCell::new(items))));
+                }
+                loop {
+                    items.push(self.parse_val(rt)?);
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or ']' in JSON array".to_string()),
+                    }
+                }
+                Ok(Val::List(Rc::new(RefCell::new(items))))
+            }
+            b'{' => {
+                self.pos += 1;
+                let mut fields = Vec::new();
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(Val::Rec(Rc::new(RefCell::new(fields))));
+                }
+                loop {
+                    self.skip_ws();
+                    let k = self.parse_str()?;
+                    let kid = rt.intern_key(&k);
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) != Some(&b':') {
+                        return Err("expected ':' in JSON object".to_string());
+                    }
+                    self.pos += 1;
+                    let v = self.parse_val(rt)?;
+                    fields.push((kid, v));
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b'}') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or '}' in JSON object".to_string()),
+                    }
+                }
+                Ok(Val::Rec(Rc::new(RefCell::new(fields))))
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                if b == b'-' {
+                    self.pos += 1;
+                }
+                let mut is_float = false;
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if c.is_ascii_digit() {
+                        self.pos += 1;
+                    } else if matches!(c, b'.' | b'e' | b'E' | b'+' | b'-') {
+                        is_float = true;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|e| e.to_string())?;
+                if is_float {
+                    raw.parse::<f64>().map(Val::Float).map_err(|e| e.to_string())
+                } else {
+                    raw.parse::<i64>().map(Val::Int).map_err(|e| e.to_string())
+                }
+            }
+            _ => Err(format!("unexpected JSON byte `{}`", b as char)),
+        }
+    }
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected '\"' in JSON string".to_string());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|e| e.to_string())?
+                    .to_string();
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\\' {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| e.to_string())?
+            .to_string();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos).ok_or("unterminated JSON escape")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        _ => out.push(esc as char),
+                    }
+                }
+                b if b < 0x80 => out.push(b as char),
+                _ => {
+                    let s0 = self.pos - 1;
+                    let width = if b & 0xE0 == 0xC0 {
+                        2
+                    } else if b & 0xF0 == 0xE0 {
+                        3
+                    } else {
+                        4
+                    };
+                    let end = (s0 + width).min(self.bytes.len());
+                    let s = std::str::from_utf8(&self.bytes[s0..end])
+                        .map_err(|e| e.to_string())?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+}

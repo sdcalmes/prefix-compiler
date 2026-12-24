@@ -198,6 +198,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         seed_path = Path(tmp) / "seed_10k.json"
         plbc_path = Path(tmp) / "docdb.plbc"
+        aot_bin = Path(tmp) / "docdb_aot"
         seed_db_file(seed_path, N_DOCS)
         seed_kb = seed_path.stat().st_size / 1024.0
         subprocess.run(
@@ -206,12 +207,23 @@ def main() -> None:
             text=True,
             check=True,
         )
+        t_aot = time.perf_counter()
+        subprocess.run(
+            [str(compiler_bin), "build", str(plbc_path), "-o", str(aot_bin)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        aot_build_s = time.perf_counter() - t_aot
+        aot_kb = aot_bin.stat().st_size / 1024.0
 
         print(
             f"=== LARGE-N BENCHMARK: {N_DOCS:,} docs ({seed_kb:,.0f} KB JSON) | "
             f"{CONCURRENT_CLIENTS} concurrent clients x {GETS_PER_CLIENT} GETs + {N_QUERIES} full-scan queries + {N_AGGS} aggregations ==="
         )
+        print(f"    (AOT build from .plbc: {aot_build_s:.2f}s -> {aot_kb:,.0f} KB standalone native binary)")
         r_rs = bench_large_n("Native Rust (--release)", [str(rust_bin)], seed_path)
+        r_aot = bench_large_n("v0.1 AOT Native", [str(aot_bin)], seed_path)
         r_plbc = bench_large_n("v0.1 PLBC Tier-2 VM", [str(compiler_bin), "run", str(plbc_path)], seed_path)
         r_py = bench_large_n("Python 3.12 stdlib", ["python3", str(py_path)], seed_path)
 
@@ -219,7 +231,7 @@ def main() -> None:
             f"\n  {'Runtime':<24} | {'10k Load':>8} | {'RSS':>6} | {'8-Cli Req/s':>11} | {'Get p50':>7} | {'Get p95':>7} | {'10k Qry':>8} | {'10k Agg':>8}"
         )
         print("  " + "-" * 102)
-        for r in (r_rs, r_plbc, r_py):
+        for r in (r_rs, r_aot, r_plbc, r_py):
             print(
                 f"  {r['label']:<24} | {r['boot_load_ms']:>6.1f}ms | {r['rss_mb']:>4.1f}MB | "
                 f"{r['conc_rps']:>11,.0f} | {r['get_p50']:>5.2f}ms | {r['get_p95']:>5.2f}ms | "

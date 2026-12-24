@@ -1,6 +1,7 @@
 //! v0.1 Compiler, Grammar-Constrained Prefix Decoder, and VM
 //! for the 64-opcode English DSL / Prefix AST Bytecode ISA.
 
+pub mod aot;
 pub mod ast;
 pub mod bytecode;
 pub mod compiler;
@@ -16,6 +17,7 @@ pub mod parser;
 pub mod vocab;
 pub mod vm;
 
+pub use aot::{build_native_binary, emit_rust};
 pub use compiler::{CompileError, CompileOptions, compile, compile_with_options};
 pub use decoder::{DecodeError, PrefixDecoder, TableBounds, verify_expr, verify_module};
 pub use decompiler::{DecompileError, decompile, decompile_expr};

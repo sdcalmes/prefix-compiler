@@ -1,6 +1,6 @@
 # Prefix Compiler (`v0.1`)
 
-A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary bytecode codec (`PLBC`), decompiler, Tier 2 bytecode VM, and Apple Silicon MLX QLoRA training toolkit for the **v0.1 dual-representation language ISA** (human-readable English DSL ↔ flat 64-opcode Prefix AST bytecode).
+A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary bytecode codec (`PLBC`), decompiler, Tier 2 bytecode VM, **Tier 3 AOT native compiler** (`rustc -O`), and Apple Silicon MLX QLoRA training toolkit for the **v0.1 dual-representation language ISA** (human-readable English DSL ↔ flat 64-opcode Prefix AST bytecode).
 
 ## Architecture
 
@@ -9,8 +9,10 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 - **Lossless Bidirectional Decompiler** ([`src/decompiler.rs`](src/decompiler.rs)): Converts Prefix IR / `.plbc` back into idiomatic re-sugared English DSL (`|`, `it`, `?.`, `+=`, `.push`) with exact token-for-token round-trip invariance.
 - **Multi-File Static Module Linker** ([`src/modules.rs`](src/modules.rs)): Resolves `use mod` / `use sub.mod` relative to `.plang` files, enforces `pub fn` / `pub type` visibility, deduplicates diamond imports, and detects circular dependencies.
 - **Tier 2 Flat Linear Bytecode VM** ([`src/bytecode.rs`](src/bytecode.rs), [`src/vm.rs`](src/vm.rs)):
-  - Precomputed jump offsets, direct intrinsic/user-function dispatch, persistent reusable VM stacks (zero heap allocation per call/closure), and zero-allocation O(1) `HashMap`-backed `OrderedDict`.
+  - Precomputed jump offsets, direct intrinsic/user-function dispatch, persistent reusable VM stacks (`Rc<str>`, `FxHashMap`-backed `OrderedDict`, 4-slot `Rc::ptr_eq` key cache), and hoisted pipe closures.
   - Multi-threaded HTTP/1.1 I/O worker pool with persistent `Connection: keep-alive` support feeding the lock-free VM thread.
+- **Tier 3 AOT Native Compiler** ([`src/aot.rs`](src/aot.rs), [`src/aot_runtime.rs`](src/aot_runtime.rs)):
+  - Lowers any verified `.plang` or `.plbc` module directly into standalone zero-dependency Rust (`#[inline]` `&Val` native functions, native loops/closures/pattern matching, fused `obj.field[idx]` & `obj.list.push` ops) and compiles via `rustc -O` into a compact, self-contained native executable (`~896 KB` ELF for MiniDocDB).
 - **Standard Library Intrinsics (`#0`–`#127`)** ([`src/intrinsics.rs`](src/intrinsics.rs)): Conversions & math (`int`..`ceil`, `sqrt`, `clamp`), collections/pipes (`keep`..`concat`, `rev`, `keys`, `vals`), strings (`split`..`ends`, `index`, `repeat`), `http`, `json`/`fs`/`env`/`time`, `task.all`/`task.race`, and value utilities (`copy`, `merge`, `zip`, `enum`). User functions always start at `#128`.
 
 ## Quick Start
@@ -19,17 +21,21 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 # Build release binary + C-ABI mask library + all examples
 cargo build --release --bins --examples --lib
 
-# Run all 23 integration tests & Clippy
+# Run all 26 integration tests & Clippy
 cargo test
 cargo clippy --all-targets -- -D warnings
 
-# Run a single-file or multi-module .plang program
+# Run a single-file or multi-module .plang program on the Tier 2 VM
 cargo run --release -- run examples/multi-module/main.plang
 
 # Compile to compact .plbc binary bytecode, verify grammar, and decompile back to DSL
 cargo run --release -- compile examples/web-server/server.plang -o server.plbc
 cargo run --release -- check examples/web-server/server.plang
 cargo run --release -- decompile server.plbc
+
+# Tier 3 AOT: compile .plang or .plbc into a standalone native executable (optional --emit-rs)
+cargo run --release -- build examples/docdb/docdb.plang -o docdb
+./docdb
 ```
 
 ## Examples & Benchmarks
@@ -37,7 +43,7 @@ cargo run --release -- decompile server.plbc
 | Example | Path | Highlights |
 |---|---|---|
 | REST Web Server | [`examples/web-server/server.plang`](examples/web-server/server.plang) | 6-endpoint CRUD API with `:id:int` & JSON schema validation (341 IR tokens) |
-| MiniDocDB | [`examples/docdb/docdb.plang`](examples/docdb/docdb.plang) | Persistent document DB with secondary indexes, query/sort/paginate, `group_by` aggregations, transactional batch rollback, and TTL expiration (1,842 IR tokens, 5.2 KB `.plbc`) |
+| MiniDocDB | [`examples/docdb/docdb.plang`](examples/docdb/docdb.plang) | Persistent document DB with secondary indexes, query/sort/paginate, `group_by` aggregations, transactional batch rollback, and TTL expiration (1,901 IR tokens, 5.3 KB `.plbc`, 896 KB AOT ELF) |
 | Multi-Module App | [`examples/multi-module/main.plang`](examples/multi-module/main.plang) | Diamond imports (`main` → `stats` → `math_ext`), `pub fn`/`pub type` visibility |
 | ISA Experiment | [`examples/experiment.rs`](examples/experiment.rs) | Token density, masked information bits, 10k guided vs. unconstrained validity, and mask latency |
 
@@ -51,11 +57,12 @@ python3 examples/docdb/benchmark_large_n.py
 
 | Runtime | 10k Cold Load | RSS | 8-Client Throughput | Get p50 | 10k Query | 10k Agg | Artifact Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **v0.1 PLBC Tier-2 VM** | **25.6 ms** | **11.3 MB** | **4,616 req/s** | **1.41 ms** | **10.2 ms** | 10.6 ms | **5.3 KB** (`.plbc`) |
-| Native Rust (`--release`) | 28.5 ms | 16.4 MB | 2,366 req/s | 3.15 ms | 1.3 ms | 1.3 ms | 697.0 KB (ELF) |
-| Python 3.12 stdlib | 94.1 ms | 25.3 MB | 1,779 req/s | 2.71 ms | 12.0 ms | 6.7 ms | 24.8 KB (`.pyc`) |
+| **v0.1 AOT Native** | **19.7 ms** | **10.6 MB** | **4,818 req/s** | **1.40 ms** | **3.0 ms** | **2.6 ms** | **896 KB** (ELF) |
+| **v0.1 PLBC Tier-2 VM** | 25.3 ms | 11.5 MB | 4,622 req/s | 1.43 ms | 10.5 ms | 10.7 ms | **5.3 KB** (`.plbc`) |
+| Hand-Written Rust (`--release`) | 27.5 ms | 16.4 MB | 2,492 req/s | 3.04 ms | 1.3 ms | 1.3 ms | 681 KB (ELF) |
+| Python 3.12 stdlib | 93.4 ms | 25.3 MB | 1,840 req/s | 2.75 ms | 12.4 ms | 6.2 ms | 24.8 KB (`.pyc`) |
 
-> On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust.
+> On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust — and compiles via `prefix-compiler build` into a standalone 896 KB native binary that outperforms Python across every metric (**4.7× faster load, 2.4× less RAM, 2.6× higher concurrent throughput, 4.1× faster 10k queries, and 2.4× faster 10k aggregations**).
 
 ## Fine-Tuning on Apple Silicon (`Qwen3.5-9B-4bit` via MLX)
 

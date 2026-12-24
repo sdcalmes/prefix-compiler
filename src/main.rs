@@ -1,25 +1,27 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Instant;
 
 use prefix_compiler::{
     CompileOptions, CompiledModule, PrefixDecoder, SidecarTables, TableBounds, VOCAB_SIZE, VocabMask,
-    Vm, compile, compile_file, compile_file_with_options, compile_with_options, decompile,
-    verify_expr, verify_module,
+    Vm, build_native_binary, compile, compile_file, compile_file_with_options, compile_with_options,
+    decompile, verify_expr, verify_module,
 };
 
 fn print_usage() {
     eprintln!(
-        "prefix-compiler v0.1 — English DSL <-> Prefix AST Bytecode compiler & VM\n\
+        "prefix-compiler v0.1 — English DSL <-> Prefix AST Bytecode compiler, VM & AOT\n\
          \n\
          USAGE:\n\
-           prefix-compiler compile   <file|-> [-o <out.plbc>] [--flat] [--bare]\n\
-           prefix-compiler disasm    <file.plbc>\n\
-           prefix-compiler decompile <file.plbc | file.plang | ->\n\
-           prefix-compiler check     <file|->\n\
-           prefix-compiler run       <file|->\n\
+           prefix-compiler compile    <file|-> [-o <out.plbc>] [--flat] [--bare]\n\
+           prefix-compiler build      <file.plang | file.plbc | -> [-o <out_bin>] [--emit-rs <out.rs>]\n\
+           prefix-compiler disasm     <file.plbc>\n\
+           prefix-compiler decompile  <file.plbc | file.plang | ->\n\
+           prefix-compiler check      <file|->\n\
+           prefix-compiler run        <file.plang | file.plbc | ->\n\
            prefix-compiler trace-mask <file|->\n\
            prefix-compiler info\n"
     );
@@ -112,6 +114,64 @@ fn main() {
             } else {
                 print!("{}", module.disassemble());
             }
+        }
+        "build" => {
+            let Some(input) = args.get(2) else {
+                print_usage();
+                process::exit(1);
+            };
+            let out_path: PathBuf = args
+                .windows(2)
+                .find(|w| w[0] == "-o")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| {
+                    if input == "-" {
+                        PathBuf::from("a.out")
+                    } else {
+                        Path::new(input)
+                            .file_stem()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("a.out"))
+                    }
+                });
+            let emit_rs: Option<PathBuf> = args
+                .windows(2)
+                .find(|w| w[0] == "--emit-rs")
+                .map(|w| PathBuf::from(&w[1]));
+
+            let t0 = Instant::now();
+            let module = if input.ends_with(".plbc") {
+                let bytes = fs::read(input).unwrap_or_else(|e| {
+                    eprintln!("failed to read `{input}`: {e}");
+                    process::exit(1);
+                });
+                CompiledModule::from_bytes(&bytes).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                })
+            } else {
+                compile_input_default(input).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                })
+            };
+            if let Err(e) = verify_module(&module) {
+                eprintln!("verification error: {e}");
+                process::exit(1);
+            }
+            if let Err(e) = build_native_binary(&module, &out_path, emit_rs.as_deref()) {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bin_size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "Built native binary `{}` ({:.1} KB, {} IR tokens, {:.0} ms)",
+                out_path.display(),
+                bin_size as f64 / 1024.0,
+                module.tokens.len(),
+                elapsed_ms
+            );
         }
         "disasm" => {
             let Some(path) = args.get(2) else {
