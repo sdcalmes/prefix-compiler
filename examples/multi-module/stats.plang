@@ -1,0 +1,16 @@
+# Statistics helper module demonstrating nested imports (`use math_ext`)
+use math_ext
+
+pub fn summarize label xs
+  bounds = {lo: 0 hi: 100}
+  clamped = xs | map math_ext.clamp_box(it, bounds)
+  total = clamped | sum
+  avg = total / len clamped
+  {
+    label
+    count: len(clamped)
+    total
+    avg
+    rms: math_ext.rms(clamped)
+    reversed: clamped | rev
+  }

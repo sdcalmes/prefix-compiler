@@ -1,0 +1,10 @@
+[package]
+name = "prefix-compiler"
+version = "0.1.0"
+edition = "2024"
+description = "v0.1 compiler, grammar-constrained decoder, and VM for the 64-opcode English DSL / prefix AST bytecode ISA"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]

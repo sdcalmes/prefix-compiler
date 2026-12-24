@@ -1,0 +1,1420 @@
+use prefix_compiler::ir::{decode_num_payload, encode_float, encode_int};
+use prefix_compiler::{
+    CompileOptions, CompiledModule, NumValue, Opcode, PrefixDecoder, SidecarTables, TableBounds,
+    Token, VOCAB_SIZE, Value, Vm, VocabId, VocabMask, compile, compile_and_run,
+    compile_with_options, decompile, decompile_expr, verify_expr, verify_module,
+};
+
+/// Build the exact pre-seeded sidecar tables from Section 4 of the v0.1 specification.
+fn spec_section4_tables() -> SidecarTables {
+    let mut t = SidecarTables::new();
+    // K:0="id", K:1="name", K:2="json", K:3="next_id", K:4="items"
+    assert_eq!(t.intern_key("id"), 0);
+    assert_eq!(t.intern_key("name"), 1);
+    assert_eq!(t.intern_key("json"), 2);
+    assert_eq!(t.intern_key("next_id"), 3);
+    assert_eq!(t.intern_key("items"), 4);
+    // S:0="missing name", S:1="Hello, world!"
+    assert_eq!(t.intern_str("missing name"), 0);
+    assert_eq!(t.intern_str("Hello, world!"), 1);
+    // #128=find_item, #129=post_item
+    assert_eq!(t.intern_fn("find_item"), 128);
+    assert_eq!(t.intern_fn("post_item"), 129);
+    t
+}
+
+#[test]
+fn spec_example_hello_world_exact_tokens() {
+    let src = "say Hello, world!\n";
+
+    // Bare expression mode: exact 2 tokens `<SAY> S:1`
+    let bare = compile_with_options(
+        src,
+        spec_section4_tables(),
+        CompileOptions {
+            emit_source_map: true,
+            bare_script_expr: true,
+        },
+    )
+    .expect("compile bare hello world");
+    assert_eq!(bare.tokens.len(), 2);
+    assert_eq!(bare.format_flat(), "<SAY> S:1");
+    verify_expr(&bare.tokens, &bare.tables).expect("verify bare hello world");
+
+    // Full module mode: implicit `<DEF> #main <ARITY:0> <SAY> S:0`
+    let (ret, stdout) = compile_and_run(src).expect("run hello world");
+    assert!(matches!(ret, Value::None));
+    assert_eq!(stdout, vec!["Hello, world!"]);
+}
+
+#[test]
+fn spec_example_find_item_exact_tokens_and_execution() {
+    let src = r#"
+fn find_item items id
+  items | find it.id == id
+"#;
+    let module = compile_with_options(src, spec_section4_tables(), CompileOptions::default())
+        .expect("compile find_item");
+    verify_module(&module).expect("verify find_item");
+
+    assert_eq!(
+        module.format_flat(),
+        "<DEF> #128 <ARITY:2> <CALL> #18 <ARITY:2> %0 <FN> <ARITY:1> <EQ> <GET_K> @0 K:0 %1"
+    );
+
+    // Execute end-to-end with a driver main
+    let full = r#"
+fn find_item items id
+  items | find it.id == id
+
+items = [{id: 1 name: "alpha"} {id: 2 name: "beta"}]
+found = find_item items 2
+missing = find_item items 99
+out found.name
+out missing
+"#;
+    let (_, stdout) = compile_and_run(full).expect("run find_item");
+    assert_eq!(stdout, vec!["beta", "none"]);
+}
+
+#[test]
+fn spec_example_post_item_exact_50_tokens_and_execution() {
+    let src = r#"
+fn post_item store req
+  name = req.json?.name
+  if not name
+    ret http.err 400 "missing name"
+  item = {id: store.next_id name}
+  store.next_id += 1
+  store.items.push item
+  http.send 201 item
+"#;
+    let module = compile_with_options(src, spec_section4_tables(), CompileOptions::default())
+        .expect("compile post_item");
+    verify_module(&module).expect("verify post_item");
+
+    let expected = concat!(
+        "<DEF> #129 <ARITY:2> ",
+        "<LET> <OPT_GET> <GET_K> %1 K:2 K:1 ",
+        "<SEQ> <ARITY:2> ",
+        "<IF> <NOT> @0 ",
+        "<RET> <CALL> #55 <ARITY:2> 400 S:0 ",
+        "<NONE> ",
+        "<LET> <REC> <ARITY:2> K:0 <GET_K> %0 K:3 K:1 @0 ",
+        "<SEQ> <ARITY:3> ",
+        "<SET_K> %0 K:3 <ADD> <GET_K> %0 K:3 1 ",
+        "<PUSH> <GET_K> %0 K:4 @0 ",
+        "<CALL> #54 <ARITY:2> 201 @0"
+    );
+    assert_eq!(module.tokens.len(), 50);
+    assert_eq!(module.format_flat(), expected);
+
+    // Execute both error path and happy path in VM
+    let full = r#"
+fn post_item store req
+  name = req.json?.name
+  if not name
+    ret http.err 400 "missing name"
+  item = {id: store.next_id name}
+  store.next_id += 1
+  store.items.push item
+  http.send 201 item
+
+store = {next_id: 1 items: []}
+r1 = post_item store {json: none}
+r2 = post_item store {json: {name: "widget"}}
+r3 = post_item store {json: {name: "gadget"}}
+out r1.status
+out r1.error
+out r2.status
+out r2.body.id
+out r2.body.name
+out r3.body.id
+out store.next_id
+out len store.items
+"#;
+    let (_, stdout) = compile_and_run(full).expect("run post_item");
+    assert_eq!(
+        stdout,
+        vec!["400", "missing name", "201", "1", "widget", "2", "3", "2"]
+    );
+}
+
+#[test]
+fn vocab_budget_and_l1_cache_mask_size() {
+    const {
+        assert!(Opcode::COUNT == 64);
+        assert!(VOCAB_SIZE <= 5000);
+        assert!(VocabMask::BYTE_SIZE < 1024);
+    }
+
+    // Every single opcode 0x00..=0x3F round-trips through u8, mnemonic, and VocabId
+    for byte in 0u8..64u8 {
+        let op = Opcode::from_u8(byte).expect("valid opcode");
+        assert_eq!(op.as_u8(), byte);
+        assert_eq!(Opcode::from_mnemonic(op.mnemonic()), Some(op));
+        let vid = VocabId::from_token(Token::Op(op)).expect("vocab id");
+        assert_eq!(vid.to_token(), Some(Token::Op(op)));
+    }
+}
+
+#[test]
+fn numeric_base1000_encoding_roundtrip() {
+    for &v in &[0i64, 1, 201, 404, 999] {
+        let toks = encode_int(v);
+        assert_eq!(toks, vec![Token::SmallInt(v as u16)]);
+    }
+    for &v in &[1000i64, 1024, -1, -5, -1024, 1_000_000_000, i64::MAX, i64::MIN] {
+        let toks = encode_int(v);
+        assert_eq!(toks[0], Token::Op(Opcode::Num));
+        let (decoded, consumed) = decode_num_payload(&toks[1..]).expect("decode int");
+        assert_eq!(consumed, toks.len() - 1);
+        assert_eq!(decoded, NumValue::Int(v));
+    }
+    for &f in &[0.0f64, 0.85, -0.5, std::f64::consts::PI, 1.5e20, -2.5e-12] {
+        let toks = encode_float(f);
+        assert_eq!(toks[0], Token::Op(Opcode::Num));
+        let (decoded, consumed) = decode_num_payload(&toks[1..]).expect("decode float");
+        assert_eq!(consumed, toks.len() - 1);
+        match decoded {
+            NumValue::Float(df) => assert!((df - f).abs() <= f.abs() * 1e-15 + 1e-300),
+            other => panic!("expected float, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn grammar_mask_rejects_invalid_streams() {
+    let tables = spec_section4_tables();
+    let bounds = TableBounds::from_tables(&tables);
+
+    // 1. Unbound param %2 inside arity-2 <DEF>
+    let mut dec = PrefixDecoder::new_module(bounds);
+    dec.feed(Token::Op(Opcode::Def)).unwrap();
+    dec.feed(Token::Fn(128)).unwrap();
+    dec.feed(Token::Arity(2)).unwrap();
+    assert!(dec.allowed_mask().is_token_allowed(Token::Param(0)));
+    assert!(dec.allowed_mask().is_token_allowed(Token::Param(1)));
+    assert!(!dec.allowed_mask().is_token_allowed(Token::Param(2)));
+    assert!(dec.feed(Token::Param(2)).is_err());
+
+    // 2. Unbound local @0 at depth 0
+    let mut dec = PrefixDecoder::new_expr(bounds, 0, 0);
+    assert!(!dec.allowed_mask().is_token_allowed(Token::Local(0)));
+    assert!(dec.feed(Token::Local(0)).is_err());
+
+    // 3. <BREAK> outside loop is masked out
+    let mut dec = PrefixDecoder::new_expr(bounds, 0, 0);
+    assert!(!dec.allowed_mask().is_token_allowed(Token::Op(Opcode::Break)));
+    assert!(dec.feed(Token::Op(Opcode::Break)).is_err());
+
+    // 4. <RET> outside function is masked out
+    let mut dec = PrefixDecoder::new_expr(bounds, 0, 0);
+    assert!(!dec.allowed_mask().is_token_allowed(Token::Op(Opcode::Ret)));
+    assert!(dec.feed(Token::Op(Opcode::Ret)).is_err());
+
+    // 5. <SET> at local_depth 0 is masked out; allowed inside <BOX>
+    let mut dec = PrefixDecoder::new_expr(bounds, 0, 0);
+    assert!(!dec.allowed_mask().is_token_allowed(Token::Op(Opcode::Set)));
+    dec.feed(Token::Op(Opcode::Box)).unwrap();
+    dec.feed(Token::SmallInt(0)).unwrap();
+    assert_eq!(dec.local_depth, 1);
+    assert!(dec.allowed_mask().is_token_allowed(Token::Op(Opcode::Set)));
+    dec.feed(Token::Op(Opcode::Set)).unwrap();
+    // Immediately after <SET>, ONLY @0 is valid!
+    assert_eq!(dec.allowed_mask().count_allowed(), 1);
+    assert!(dec.allowed_mask().is_token_allowed(Token::Local(0)));
+    dec.feed(Token::Local(0)).unwrap();
+    dec.feed(Token::SmallInt(42)).unwrap();
+    assert!(dec.is_complete());
+    dec.finish().unwrap();
+
+    // 6. Incomplete prefix AST rejected by finish()
+    let mut dec = PrefixDecoder::new_expr(bounds, 0, 0);
+    dec.feed(Token::Op(Opcode::Add)).unwrap();
+    dec.feed(Token::SmallInt(1)).unwrap();
+    assert!(!dec.is_complete());
+    assert!(dec.finish().is_err());
+}
+
+#[test]
+fn boxes_closures_and_mutation() {
+    let src = r#"
+fn make_counter start
+  n = start
+  fn step ->
+    n += step
+    n
+
+c = make_counter 10
+out c(5)
+out c(3)
+out c(-8)
+"#;
+    let module = compile(src).expect("compile counter");
+    verify_module(&module).expect("verify counter");
+    // Must contain <BOX> and <SET> because `n` is mutated by the closure
+    assert!(module.tokens.contains(&Token::Op(Opcode::Box)));
+    assert!(module.tokens.contains(&Token::Op(Opcode::Set)));
+
+    let mut vm = Vm::new(module).unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(vm.stdout, vec!["15", "18", "10"]);
+}
+
+#[test]
+fn multi_param_closure_de_bruijn_order() {
+    // Spec: `<FN> <ARITY:n> body` — params push onto @d stack (@0 = last param)
+    let src = r#"
+sub = fn a b -> a - b
+out sub(10, 3)
+"#;
+    let module = compile(src).expect("compile sub closure");
+    verify_module(&module).expect("verify sub closure");
+    // Inside `<FN> <ARITY:2>`, `a` is `@1` and `b` is `@0`, so `a - b` is `<SUB> @1 @0`
+    assert!(module.format_flat().contains("<FN> <ARITY:2> <SUB> @1 @0"));
+    let (_, stdout) = compile_and_run(src).expect("run sub closure");
+    assert_eq!(stdout, vec!["7"]);
+}
+
+#[test]
+fn control_flow_loops_match_try_defer() {
+    let src = r#"
+type User {id: int name: str}
+
+fn classify x
+  match x
+    0 -> "zero"
+    1 -> "one"
+    User -> "user_record"
+    str -> "some_string"
+    _ -> "other"
+
+fn test_defer
+  log = []
+  defer log.push "cleanup_1"
+  defer log.push "cleanup_2"
+  log.push "body"
+  log
+
+fn main
+  # while + break + continue + boxed local
+  i = 0
+  total = 0
+  while i < 10
+    i += 1
+    if i % 2 == 0
+      continue
+    if i > 7
+      break
+    total += i
+  out total
+
+  # for over range
+  rsum = 0
+  for k in 0..5
+    rsum += k
+  out rsum
+
+  # match
+  out classify 0
+  out classify 1
+  out classify {id: 7 name: "Ada"}
+  out classify "hi"
+  out classify true
+
+  # try / catch / fail
+  res = try
+    fail "boom"
+  catch e
+    "caught: $e"
+  out res
+
+  # defer runs LIFO on scope exit
+  out test_defer()
+"#;
+    let (_, stdout) = compile_and_run(src).expect("run control flow");
+    assert_eq!(
+        stdout,
+        vec![
+            "16", // 1 + 3 + 5 + 7
+            "10", // 0 + 1 + 2 + 3 + 4
+            "zero",
+            "one",
+            "user_record",
+            "some_string",
+            "other",
+            "caught: boom",
+            "[\"body\", \"cleanup_2\", \"cleanup_1\"]",
+        ]
+    );
+}
+
+#[test]
+fn arithmetic_comparison_logic_bitwise_collections_and_interp() {
+    let src = r#"
+# Arithmetic & numeric literals
+out 2 + 2
+out 10 - 3
+out 6 * 7
+out 5 / 2
+out 7 // 2
+out 10 % 3
+out 2 ** 10
+out -42
+out 1024 + 0.85
+
+# Comparisons
+out 3 < 4 and 4 <= 4 and 5 > 4 and 5 >= 5 and 2 != 3
+
+# Short-circuit logic & bitwise
+flag = 0
+bump = fn v ->
+  flag = v
+  true
+_ = false and bump(1)
+_ = true or bump(2)
+out flag
+out (6 band 3)
+out (6 bor 1)
+out (6 bxor 3)
+out (1 shl 4)
+out (32 shr 2)
+out (bnot 0)
+
+# Collections, dicts, slicing, membership, coalesce, optional get
+xs = [10 20 30 40]
+xs[1] = 25
+out xs[1]
+out xs[1..3]
+out 30 in xs
+out 99 in xs
+d = dict{"a": 1 "b": 2}
+d["c"] = 3
+out d["c"]
+out "b" in d
+out none ?? "fallback"
+out "ok" ?? "fallback"
+u = none
+out u?.name ?? "anon"
+
+# Interpolation & say
+who = "Ada"
+n = 3
+say $who has ${n + 1} items
+"#;
+    let (_, stdout) = compile_and_run(src).expect("run operators and collections");
+    assert_eq!(
+        stdout,
+        vec![
+            "4",
+            "7",
+            "42",
+            "2.5",
+            "3",
+            "1",
+            "1024",
+            "-42",
+            "1024.85",
+            "true",
+            "0",
+            "2",
+            "7",
+            "5",
+            "16",
+            "8",
+            "-1",
+            "25",
+            "[25, 30]",
+            "true",
+            "false",
+            "3",
+            "true",
+            "fallback",
+            "ok",
+            "anon",
+            "Ada has 4 items",
+        ]
+    );
+}
+
+#[test]
+fn strict_numeric_add_rejects_strings() {
+    let res = compile_and_run("out \"a\" + \"b\"\n");
+    assert!(res.is_err(), "<ADD> must reject string concatenation");
+}
+
+#[test]
+fn stdlib_intrinsics_pipes_and_json() {
+    let src = r#"
+nums = [5 1 4 1 3 2]
+out (nums | keep it > 1 | map it * 10 | sort | uniq | take 3 | sum)
+out (nums | drop 4)
+out (nums | any it == 4)
+out (nums | all it > 0)
+out (nums | fold 0 fn acc x -> acc + x)
+
+# Strings
+s = "  Hello, World  " | trim | lower | replace "world" "rust"
+out s
+out (s | starts "hello")
+out (s | ends "rust")
+out ("a,b,c" | split "," | join "-")
+
+# Conversions & Math
+out int("42")
+out int("not_a_number")
+out abs(-9)
+out min(3, 1, 2)
+out max(3, 1, 2)
+out floor(3.9)
+out ceil(3.1)
+
+# JSON round-trip
+obj = json.parse "{\"k\": [1, 2, 3], \"ok\": true}"
+out obj.ok
+out len obj.k
+out json.dump {a: 1 b: "x"}
+
+# Structured concurrency thunks
+tasks = [fn -> 10 + 1 fn -> 20 + 2]
+out task.all tasks
+
+# #28 concat (multi-arg, piped, and 1-level flatten)
+out concat [1 2] [3] [4 5]
+out ([1 2] | concat [3 4])
+out concat [[1 2] [3 4] [5]]
+"#;
+    let (_, stdout) = compile_and_run(src).expect("run stdlib intrinsics");
+    assert_eq!(
+        stdout,
+        vec![
+            "90", // [20, 30, 40] -> 90
+            "[3, 2]",
+            "true",
+            "true",
+            "16",
+            "hello, rust",
+            "true",
+            "true",
+            "a-b-c",
+            "42",
+            "none",
+            "9",
+            "1",
+            "3",
+            "3",
+            "4",
+            "true",
+            "3",
+            "{\"a\":1,\"b\":\"x\"}",
+            "[11, 22]",
+            "[1, 2, 3, 4, 5]",
+            "[1, 2, 3, 4]",
+            "[1, 2, 3, 4, 5]",
+        ]
+    );
+}
+
+#[test]
+fn declarative_http_routes_with_schema_validation() {
+    let src = r#"
+use http
+
+store = {next_id: 1 items: []}
+
+get "/items/:id:int" req
+  id = req.params.id
+  found = store.items | find it.id == id
+  if not found
+    ret http.err 404 "item not found"
+  http.send 200 found
+
+post "/items" {name: str} req
+  item = {id: store.next_id name: req.json.name}
+  store.next_id += 1
+  store.items.push item
+  http.send 201 item
+"#;
+    let module = compile(src).expect("compile routes");
+    verify_module(&module).expect("verify routes");
+
+    let mut vm = Vm::new(module).expect("load routes vm");
+    vm.run_main().expect("register routes");
+    assert_eq!(vm.routes.len(), 2);
+
+    // Malformed path param -> 400 before handler
+    let bad_id = vm.dispatch_http("GET", "/items/abc", None).unwrap();
+    assert!(bad_id.format_with_tables(&vm.module.tables).contains("status: 400"));
+
+    // Missing required body schema field -> 422 before handler
+    let bad_body = vm.dispatch_http("POST", "/items", None).unwrap();
+    assert!(bad_body.format_with_tables(&vm.module.tables).contains("status: 422"));
+
+    // Valid POST -> 201 {id: 1, name: "book"}
+    let k_name = vm.module.tables.intern_key("name");
+    let body = Value::Rec(std::rc::Rc::new(std::cell::RefCell::new(vec![(
+        k_name,
+        Value::Str("book".to_string()),
+    )])));
+    let created = vm.dispatch_http("POST", "/items", Some(body)).unwrap();
+    let created_s = created.format_with_tables(&vm.module.tables);
+    assert!(created_s.contains("status: 201"));
+    assert!(created_s.contains("name: \"book\""));
+
+    // Valid GET /items/1 -> 200
+    let fetched = vm.dispatch_http("GET", "/items/1", None).unwrap();
+    let fetched_s = fetched.format_with_tables(&vm.module.tables);
+    assert!(fetched_s.contains("status: 200"));
+    assert!(fetched_s.contains("name: \"book\""));
+
+    // Missing GET /items/99 -> 404
+    let not_found = vm.dispatch_http("GET", "/items/99", None).unwrap();
+    assert!(not_found.format_with_tables(&vm.module.tables).contains("status: 404"));
+}
+
+#[test]
+fn binary_bytecode_serialization_roundtrip() {
+    let src = r#"
+pub type Point {x: int y: int}
+
+pub fn dist2 p
+  p.x * p.x + p.y * p.y
+
+out dist2 {x: 3 y: 4}
+"#;
+    let module = compile(src).expect("compile");
+    verify_module(&module).expect("verify");
+
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode PLBC");
+    assert_eq!(module.tokens, decoded.tokens);
+    assert_eq!(module.tables, decoded.tables);
+    verify_module(&decoded).expect("verify decoded");
+
+    let mut vm = Vm::new(decoded).unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(vm.stdout, vec!["25"]);
+    assert_eq!(vm.exports.len(), 2);
+}
+
+#[test]
+fn all_64_opcodes_compiled_verified_and_executed() {
+    let src = r#"
+use math
+pub type Pair {a: int b: str}
+
+pub fn exercise p
+  if p == 0
+    ret 999
+  p + 1
+
+fn main
+  x = 1
+  x = 2
+  rec = {a: 10 b: "hi"}
+  rec.a = 11
+  xs = [1 2 3]
+  xs[0] = 5
+  xs.push 4
+  d = dict{"k": 7}
+  d["m"] = 8
+  f = fn a -> a + 1
+  _ = f(1)
+  _ = exercise(0)
+  _ = exercise(1)
+  if true
+    _ = 1
+  elif false
+    _ = 2
+  else
+    _ = 3
+  _ = match x
+    2 -> "two"
+    _ -> "other"
+  for i in 0..3
+    if i == 1
+      continue
+    if i == 2
+      break
+  w = 0
+  while w < 1
+    w += 1
+  _ = try
+    fail "err"
+  catch e
+    e
+  defer say deferred
+  _ = none
+  _ = true
+  _ = false
+  _ = 1024
+  _ = "hello $x"
+  say hello
+  out 1 + 2 - (1 * 2 / 2) + (5 // 2) % 2 ** 2 + (-x)
+  _ = 1 == 1 and 1 != 2 and 1 < 2 and 1 <= 2 and 2 > 1 and 2 >= 2 or false
+  _ = not false
+  _ = (6 band 3) bor (1 bxor (bnot 0))
+  _ = (1 shl 2) shr 1
+  _ = rec.a
+  _ = xs[0]
+  _ = none?.a ?? 42
+  _ = len xs
+  _ = 5 in xs
+  _ = xs[0..2]
+"#;
+    let module = compile(src).expect("compile all-64 program");
+    verify_module(&module).expect("verify all-64 program");
+
+    let mut seen = [false; 64];
+    for tok in &module.tokens {
+        if let Token::Op(op) = tok {
+            seen[op.as_u8() as usize] = true;
+        }
+    }
+    let missing: Vec<Opcode> = Opcode::ALL
+        .iter()
+        .copied()
+        .filter(|op| !seen[op.as_u8() as usize])
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing opcodes in compiled stream: {missing:?}"
+    );
+
+    // Binary round-trip and execute
+    let decoded = CompiledModule::from_bytes(&module.to_bytes()).expect("roundtrip PLBC");
+    verify_module(&decoded).expect("verify decoded all-64");
+    let mut vm = Vm::new(decoded).expect("init vm");
+    vm.run_main().expect("run all-64");
+    assert_eq!(vm.stdout.first().map(String::as_str), Some("hello"));
+    assert_eq!(vm.stdout.last().map(String::as_str), Some("deferred"));
+}
+
+#[test]
+fn live_web_server_example_http_roundtrip() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Load the actual example web server source, verify it compiles & passes grammar-mask checks
+    let full_src = std::fs::read_to_string("examples/web-server/server.plang")
+        .expect("read examples/web-server/server.plang");
+    let full_mod = compile(&full_src).expect("compile server.plang");
+    verify_module(&full_mod).expect("verify server.plang");
+
+    // Strip the blocking `http.listen port` call so we can bind port 0 deterministically in-test
+    let reg_src = full_src.replace("http.listen port", "");
+    let reg_mod = compile(&reg_src).expect("compile route registration");
+    verify_module(&reg_mod).expect("verify route registration");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut vm = Vm::new(reg_mod).expect("init server vm");
+        vm.max_http_requests = Some(8);
+        vm.run_main().expect("register routes");
+        vm.serve_http_on_listener(listener).expect("serve http");
+    });
+
+    let send_req = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect to server");
+        let with_close = raw.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1);
+        s.write_all(with_close.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. GET /health
+    let r1 = send_req("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r1.ends_with("{\"status\":\"ok\",\"count\":0}"));
+
+    // 2. POST /items (valid -> 201 Created)
+    let body = "{\"name\":\"build compiler\"}";
+    let r2 = send_req(&format!(
+        "POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    assert!(r2.starts_with("HTTP/1.1 201 Created\r\n"));
+    assert!(r2.ends_with("{\"id\":1,\"name\":\"build compiler\",\"done\":false}"));
+
+    // 3. POST /items (missing required field -> 422 Unprocessable Entity)
+    let bad = "{}";
+    let r3 = send_req(&format!(
+        "POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{bad}",
+        bad.len()
+    ));
+    assert!(r3.starts_with("HTTP/1.1 422 Unprocessable Entity\r\n"));
+
+    // 4. GET /items/1 (200 OK)
+    let r4 = send_req("GET /items/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r4.contains("\"name\":\"build compiler\""));
+
+    // 5. GET /items/notanint (400 Bad Request from :id:int validation)
+    let r5 = send_req("GET /items/notanint HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r5.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    // 6. PUT /items/1 (update done -> true)
+    let upd = "{\"done\":true}";
+    let r6 = send_req(&format!(
+        "PUT /items/1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{upd}",
+        upd.len()
+    ));
+    assert!(r6.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r6.ends_with("{\"id\":1,\"name\":\"build compiler\",\"done\":true}"));
+
+    // 7. DELETE /items/1 (200 OK)
+    let r7 = send_req("DELETE /items/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r7.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(r7.ends_with("{\"deleted\":1}"));
+
+    // 8. GET /items/1 after delete (404 Not Found)
+    let r8 = send_req("GET /items/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(r8.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+    server_thread.join().expect("server thread finished cleanly");
+}
+
+#[test]
+fn live_minidocdb_persistence_query_agg_tx_and_ttl() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let full_src =
+        std::fs::read_to_string("examples/docdb/docdb.plang").expect("read docdb.plang");
+    let full_mod = compile(&full_src).expect("compile docdb.plang");
+    verify_module(&full_mod).expect("verify docdb.plang");
+
+    // Verify PLBC binary round-trip on the full ~1,840-token database program
+    let plbc = full_mod.to_bytes();
+    let rt_mod = CompiledModule::from_bytes(&plbc).expect("decode docdb PLBC");
+    verify_module(&rt_mod).expect("verify decoded docdb PLBC");
+    assert_eq!(full_mod.tokens, rt_mod.tokens);
+
+    // Unique temporary DB file on disk to test persistence across VM restarts
+    let db_file = format!(
+        "/tmp/minidocdb_test_{}_{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let _ = std::fs::remove_file(&db_file);
+
+    // Prepare server source bound to our unique DB_PATH without blocking listen
+    let reg_src = full_src
+        .replace(
+            "env.get(\"DB_PATH\") ?? \"/tmp/minidocdb.json\"",
+            &format!("\"{db_file}\""),
+        )
+        .replace("http.listen port", "");
+    let reg_mod_1 = compile(&reg_src).expect("compile docdb phase 1");
+    let reg_mod_2 = reg_mod_1.clone();
+
+    let send_req = |addr: std::net::SocketAddr, raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).expect("connect to docdb");
+        let with_close = raw.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1);
+        s.write_all(with_close.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        (
+            head.lines().next().unwrap_or("").to_string(),
+            body.to_string(),
+        )
+    };
+    let post_json = |addr: std::net::SocketAddr, path: &str, body: &str| {
+        send_req(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let put_json = |addr: std::net::SocketAddr, path: &str, body: &str| {
+        send_req(
+            addr,
+            &format!(
+                "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    // ===== PHASE 1: Boot VM #1, run CRUD, query, aggregate, batch rollback/commit, TTL =====
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut vm = Vm::new(reg_mod_1).unwrap();
+        vm.max_http_requests = Some(13);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener1).unwrap();
+    });
+
+    // 1-3. Insert 3 users
+    let (st, b) = post_json(
+        addr1,
+        "/col/users",
+        r#"{"data":{"name":"Ada","role":"admin","score":98}}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 201 Created");
+    assert!(b.contains("\"id\":1"));
+
+    let (st, _) = post_json(
+        addr1,
+        "/col/users",
+        r#"{"data":{"name":"Linus","role":"eng","score":90}}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 201 Created");
+
+    let (st, _) = post_json(
+        addr1,
+        "/col/users",
+        r#"{"data":{"name":"Grace","role":"admin","score":94}}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 201 Created");
+
+    // 4. Schema validation rejection (missing `data` -> 422)
+    let (st, _) = post_json(addr1, "/col/users", r#"{"wrong":1}"#);
+    assert_eq!(st, "HTTP/1.1 422 Unprocessable Entity");
+
+    // 5. Update user #2
+    let (st, b) = put_json(
+        addr1,
+        "/col/users/2",
+        r#"{"data":{"name":"Linus","role":"eng","score":92}}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"score\":92"));
+
+    // 6. Rich Query: score >= 92, sorted desc, limit 2
+    let (st, b) = post_json(
+        addr1,
+        "/col/users/query",
+        r#"{"where":[{"field":"score","op":"gte","value":92}],"sort_by":"score","order":"desc","limit":2}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"total\":3"));
+    assert!(b.contains("\"count\":2"));
+    let ada_pos = b.find("\"Ada\"").expect("Ada in top 2");
+    let grace_pos = b.find("\"Grace\"").expect("Grace in top 2");
+    assert!(ada_pos < grace_pos, "expected Ada (98) before Grace (94)");
+
+    // 7. Aggregation: group_by role with metric score (admin: avg=96, eng: avg=92)
+    let (st, b) = post_json(
+        addr1,
+        "/col/users/aggregate",
+        r#"{"group_by":"role","metric":"score"}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(
+        b.contains("\"group\":\"admin\",\"count\":2,\"metric\":\"score\",\"sum\":192,\"min\":94,\"max\":98,\"avg\":96"),
+        "unexpected aggregate response: {b}"
+    );
+    assert!(
+        b.contains("\"group\":\"eng\",\"count\":1,\"metric\":\"score\",\"sum\":92,\"min\":92,\"max\":92,\"avg\":92"),
+        "unexpected aggregate response: {b}"
+    );
+
+    // 8. Transactional batch ROLLBACK (insert succeeds in-mem, then delete #999 fails -> full rollback!)
+    let (st, b) = post_json(
+        addr1,
+        "/admin/batch",
+        r#"{"ops":[{"op":"insert","col":"users","data":{"name":"Ghost","role":"eng","score":1}},{"op":"delete","col":"users","id":999}]}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 400 Bad Request");
+    assert!(b.contains("batch rolled back"));
+
+    // 9. Verify Ghost was rolled back (still only 3 users)
+    let (st, b) = send_req(addr1, "GET /col/users HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"count\":3"));
+    assert!(!b.contains("Ghost"));
+
+    // 10. Transactional batch COMMIT (insert into `logs` + delete user #2)
+    let (st, b) = post_json(
+        addr1,
+        "/admin/batch",
+        r#"{"ops":[{"op":"insert","col":"logs","data":{"msg":"migrated"}},{"op":"delete","col":"users","id":2}]}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"committed\":2"));
+
+    // 11. TTL Expiration: insert doc with 1ms TTL, wait, verify 404 + sweep
+    let (st, b) = post_json(
+        addr1,
+        "/col/cache",
+        r#"{"data":{"k":"temp"},"ttl_ms":1}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 201 Created");
+    assert!(b.contains("\"id\":5"));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    // 12. Expired doc returns 404
+    let (st, _) = send_req(addr1, "GET /col/cache/5 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, "HTTP/1.1 404 Not Found");
+
+    // 13. Sweep reclaims expired doc
+    let (st, b) = post_json(addr1, "/admin/sweep", "{}");
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"purged\":1"));
+    assert!(b.contains("\"remaining\":3"));
+
+    t1.join().expect("phase 1 server shutdown");
+
+    // ===== PHASE 2: Boot brand-new VM #2 from the persisted JSON file on disk! =====
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let t2 = std::thread::spawn(move || {
+        let mut vm = Vm::new(reg_mod_2).unwrap();
+        vm.max_http_requests = Some(3);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener2).unwrap();
+    });
+
+    // 1. Health shows 3 live docs across ["logs", "users"] survived restart
+    let (st, b) = send_req(addr2, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"live_docs\":3"));
+    assert!(b.contains("[\"logs\",\"users\"]"));
+
+    // 2. O(1) rebuilt secondary index finds user #1 (Ada)
+    let (st, b) = send_req(addr2, "GET /col/users/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(b.contains("\"name\":\"Ada\""));
+
+    // 3. Monotonic next_id survived restart (new insert gets id >= 6)
+    let (st, b) = post_json(
+        addr2,
+        "/col/logs",
+        r#"{"data":{"msg":"after_restart"}}"#,
+    );
+    assert_eq!(st, "HTTP/1.1 201 Created");
+    assert!(b.contains("\"id\":6"));
+
+    t2.join().expect("phase 2 server shutdown");
+    let _ = std::fs::remove_file(&db_file);
+}
+
+#[test]
+fn decompiler_resugars_spec_examples_and_roundtrips_token_for_token() {
+    // 1. Hello World (bare 2 tokens)
+    let bare = compile_with_options(
+        "say Hello, world!\n",
+        spec_section4_tables(),
+        CompileOptions {
+            emit_source_map: false,
+            bare_script_expr: true,
+        },
+    )
+    .unwrap();
+    let dsl_hello = decompile_expr(&bare.tokens, &bare.tables).unwrap();
+    assert_eq!(dsl_hello.trim(), "say Hello, world!");
+    let bare2 = compile_with_options(
+        &dsl_hello,
+        spec_section4_tables(),
+        CompileOptions {
+            emit_source_map: false,
+            bare_script_expr: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(bare.tokens, bare2.tokens);
+
+    // 2. find_item (re-sugars pipe + `it` and round-trips identically)
+    let find_src = "fn find_item items id\n  items | find it.id == id\n";
+    let m1 = compile_with_options(find_src, spec_section4_tables(), CompileOptions::default()).unwrap();
+    let dsl = decompile(&m1).unwrap();
+    assert!(
+        dsl.contains("p0 | find it.id == p1"),
+        "expected re-sugared pipe with `it`, got:\n{dsl}"
+    );
+    let m2 = compile_with_options(&dsl, spec_section4_tables(), CompileOptions::default()).unwrap();
+    assert_eq!(m1.tokens, m2.tokens);
+
+    // 3. post_item (re-sugars `?.`, `+=`, `.push`, and round-trips exact 50 tokens!)
+    let post_src = r#"
+fn post_item store req
+  name = req.json?.name
+  if not name
+    ret http.err 400 "missing name"
+  item = {id: store.next_id name}
+  store.next_id += 1
+  store.items.push item
+  http.send 201 item
+"#;
+    let p1 = compile_with_options(post_src, spec_section4_tables(), CompileOptions::default()).unwrap();
+    let post_dsl = decompile(&p1).unwrap();
+    assert!(
+        post_dsl.contains("p0.next_id += 1"),
+        "expected re-sugared `+=`, got:\n{post_dsl}"
+    );
+    assert!(
+        post_dsl.contains("p1.json?.name"),
+        "expected `?.` optional get, got:\n{post_dsl}"
+    );
+    let p2 = compile_with_options(&post_dsl, spec_section4_tables(), CompileOptions::default()).unwrap();
+    assert_eq!(p1.tokens.len(), 50);
+    assert_eq!(p1.tokens, p2.tokens);
+}
+
+#[test]
+fn decompiler_roundtrips_real_apps_and_complex_programs() {
+    // Round-trip both real-world example applications: server.plang (341 tokens) and docdb.plang (1,842 tokens)!
+    for path in [
+        "examples/web-server/server.plang",
+        "examples/docdb/docdb.plang",
+    ] {
+        let src = std::fs::read_to_string(path).unwrap();
+        let m1 = compile(&src).expect("compile original");
+        verify_module(&m1).expect("verify original");
+
+        let dsl = decompile(&m1).expect("decompile");
+        let m2 = compile(&dsl).unwrap_or_else(|e| {
+            panic!("re-compile failed on decompiled `{path}`: {e}\n--- DECOMPILED ---\n{dsl}")
+        });
+        verify_module(&m2).expect("verify recompiled");
+
+        // Exact token-for-token invariance (PLBC -> DSL -> PLBC)!
+        assert_eq!(
+            m1.tokens.len(),
+            m2.tokens.len(),
+            "token count drifted on `{path}`: {} vs {}\n--- DECOMPILED ---\n{dsl}",
+            m1.tokens.len(),
+            m2.tokens.len()
+        );
+        assert_eq!(
+            m1.tokens, m2.tokens,
+            "token stream mismatch after round-trip on `{path}`"
+        );
+    }
+
+    // Also verify behavioral + token round-trip on closures, <BOX>, match, try/catch, defer, loops, and concat
+    let complex = r#"
+pub type Item {id: int name: str}
+
+pub fn make_acc start
+  n = start
+  fn delta ->
+    n += delta
+    n
+
+fn qsort xs
+  if len xs <= 1
+    ret xs
+  p = xs[0]
+  rest = xs | drop 1
+  concat (qsort (rest | keep it < p)) [p] (qsort (rest | keep it >= p))
+
+fn main
+  acc = make_acc 10
+  out acc(5)
+  out acc(-3)
+  out qsort [4 1 7 2 5]
+  res = try
+    fail "oops"
+  catch e
+    "caught:$e"
+  out res
+  log = []
+  defer log.push "end"
+  log.push "start"
+  out log
+  out match {id: 1 name: "a"}
+    Item -> "is_item"
+    _ -> "other"
+"#;
+    let (v1, out1) = compile_and_run(complex).expect("run original");
+    let m1 = compile(complex).unwrap();
+    let dsl = decompile(&m1).unwrap();
+    let m2 = compile(&dsl).unwrap_or_else(|e| {
+        panic!("recompile complex failed: {e}\n{dsl}")
+    });
+    verify_module(&m2).unwrap();
+    assert_eq!(m1.tokens, m2.tokens);
+    let (v2, out2) = compile_and_run(&dsl).expect("run decompiled");
+    assert!(v1.structural_eq(&v2));
+    assert_eq!(out1, out2);
+}
+
+#[test]
+fn expanded_stdlib_intrinsics_and_decompiler_roundtrip() {
+    let src = r#"
+fn main
+  # #11 sqrt & #12 clamp
+  out sqrt 16
+  out clamp 15 0 10
+  out clamp(-3, 0, 10)
+  out clamp 5 0 10
+
+  # #29 rev (list and string)
+  out ([1 2 3 4] | rev)
+  out ("hello" | rev)
+
+  # #30 keys & #31 vals (record and dict)
+  r = {b: 2 a: 1}
+  out (r | keys)
+  out (r | vals)
+  d = dict{"x": 10 "y": 20}
+  out (d | keys)
+  out (d | vals)
+
+  # #40 index & #41 repeat
+  out ("hello world" | index "world")
+  out ("hello" | index "xyz")
+  out ("ab" | repeat 3)
+
+  # #96 copy (deep clone isolates mutation)
+  orig = {items: [1 2] meta: {v: 1}}
+  cloned = copy orig
+  cloned.items.push 99
+  cloned.meta.v = 42
+  out len orig.items
+  out orig.meta.v
+  out len cloned.items
+  out cloned.meta.v
+
+  # #97 merge (records and dicts)
+  m = merge {a: 1 b: 2} {b: 20 c: 30}
+  out m.a
+  out m.b
+  out m.c
+  dm = merge dict{"k": 1} dict{"k": 9 "z": 2}
+  out dm["k"]
+  out dm["z"]
+
+  # #98 zip & #99 enum
+  out ([1 2 3] | zip ["a" "b" "c"])
+  out (["x" "y"] | enum | map "${it.i}:${it.val}")
+"#;
+    let m1 = compile(src).expect("compile expanded stdlib");
+    verify_module(&m1).expect("verify expanded stdlib");
+    let dsl = decompile(&m1).expect("decompile expanded stdlib");
+    let m2 = compile(&dsl).expect("recompile expanded stdlib");
+    verify_module(&m2).expect("verify recompiled expanded stdlib");
+    assert_eq!(m1.tokens, m2.tokens);
+
+    let (_, stdout) = compile_and_run(src).expect("run expanded stdlib");
+    assert_eq!(
+        stdout,
+        vec![
+            "4.0",
+            "10",
+            "0",
+            "5",
+            "[4, 3, 2, 1]",
+            "olleh",
+            "[\"b\", \"a\"]",
+            "[2, 1]",
+            "[\"x\", \"y\"]",
+            "[10, 20]",
+            "6",
+            "none",
+            "ababab",
+            "2",
+            "1",
+            "3",
+            "42",
+            "1",
+            "20",
+            "30",
+            "9",
+            "2",
+            "[[1, \"a\"], [2, \"b\"], [3, \"c\"]]",
+            "[\"0:x\", \"1:y\"]",
+        ]
+    );
+}
+
+#[test]
+fn multi_file_use_module_resolution_visibility_and_cycles() {
+    use prefix_compiler::compile_file;
+
+    // 1. Real multi-module example (diamond import: main -> stats -> math_ext & main -> math_ext)
+    let module = compile_file("examples/multi-module/main.plang").expect("compile multi-module");
+    verify_module(&module).expect("verify multi-module");
+    let mut vm = Vm::new(module).expect("init multi-module vm");
+    vm.run_main().expect("run multi-module main");
+    assert_eq!(
+        vm.stdout,
+        vec![
+            "sensors",
+            "5",
+            "180",
+            "[30, 100, 40, 10, 0]",
+            "100",
+            "avg,count,label,reversed,rms,total",
+        ]
+    );
+
+    // 2. Private symbol access must fail at compile time
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "prefix_mod_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("secret.plang"),
+        "fn hidden x\n  x + 1\npub fn visible x\n  hidden x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("bad_caller.plang"),
+        "use secret\nout secret.hidden 5\n",
+    )
+    .unwrap();
+    let err = compile_file(tmp_dir.join("bad_caller.plang")).unwrap_err();
+    assert!(
+        err.message.contains("not exported") || err.message.contains("hidden"),
+        "expected visibility error, got: {err}"
+    );
+
+    // 3. Circular import detection (a -> b -> a)
+    std::fs::write(tmp_dir.join("cyc_a.plang"), "use cyc_b\npub fn fa\n  1\n").unwrap();
+    std::fs::write(tmp_dir.join("cyc_b.plang"), "use cyc_a\npub fn fb\n  2\n").unwrap();
+    let cyc_err = compile_file(tmp_dir.join("cyc_a.plang")).unwrap_err();
+    assert!(
+        cyc_err.message.contains("circular"),
+        "expected circular import error, got: {cyc_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn concurrent_http_keep_alive_and_parallel_clients() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let src = r#"
+use http
+
+state = {count: 0}
+
+post "/inc" req
+  state.count += 1
+  http.send 200 {count: state.count}
+
+get "/count" req
+  http.send 200 {count: state.count}
+"#;
+    let module = compile(src).expect("compile concurrent server");
+    verify_module(&module).expect("verify concurrent server");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+
+    // 8 parallel clients x 4 keep-alive requests each + 1 final GET /count = 33 requests
+    let server = std::thread::spawn(move || {
+        let mut vm = Vm::new(module).unwrap();
+        vm.max_http_requests = Some(33);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener).unwrap();
+    });
+
+    fn read_http_response(reader: &mut BufReader<TcpStream>) -> (String, String) {
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        (
+            status_line.trim().to_string(),
+            String::from_utf8(body).unwrap(),
+        )
+    }
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        handles.push(std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect client");
+            let cloned = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(cloned);
+            // Send 4 requests over a SINGLE persistent HTTP/1.1 keep-alive connection!
+            for i in 0..4 {
+                let conn = if i == 3 { "close" } else { "keep-alive" };
+                let req = format!(
+                    "POST /inc HTTP/1.1\r\nHost: localhost\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                let (status, body) = read_http_response(&mut reader);
+                assert_eq!(status, "HTTP/1.1 200 OK");
+                assert!(body.contains("\"count\":"));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("client finished cleanly");
+    }
+
+    // Verify exact atomic total = 32 across all 8 parallel clients
+    let mut final_s = TcpStream::connect(addr).unwrap();
+    final_s
+        .write_all(b"GET /count HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut final_resp = String::new();
+    final_s.read_to_string(&mut final_resp).unwrap();
+    assert!(
+        final_resp.ends_with("{\"count\":32}"),
+        "expected exact count 32, got:\n{final_resp}"
+    );
+
+    server.join().expect("concurrent server shutdown cleanly");
+}
+
+#[test]
+fn ordered_dict_o1_scaling_10k_entries() {
+    let src = r#"
+fn main
+  d = dict{}
+  i = 0
+  while i < 10000
+    d["k$i"] = i * 3
+    i += 1
+  total = 0
+  j = 0
+  while j < 10000
+    total += d["k$j"]
+    j += 1
+  out len d
+  out d["k0"]
+  out d["k9999"]
+  out total
+"#;
+    let t0 = std::time::Instant::now();
+    let (_, stdout) = compile_and_run(src).expect("run 10k dict scaling test");
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(stdout, vec!["10000", "0", "29997", "149985000"]);
+    // O(1) HashMap-backed OrderedDict must easily finish 20k ops well under 5s even in debug mode
+    assert!(
+        elapsed_ms < 5000,
+        "10k dict insert+lookup took too long: {elapsed_ms}ms"
+    );
+}
+
+
+
+
+

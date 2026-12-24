@@ -1,0 +1,14 @@
+# Multi-module entry point (`prefixc run examples/multi-module/main.plang`)
+# Demonstrates diamond imports: both main.plang and stats.plang import math_ext.plang
+use math_ext
+use stats
+
+fn main
+  raw = [-5 10 40 120 30]
+  report = stats.summarize "sensors" raw
+  out report.label
+  out report.count
+  out report.total
+  out report.reversed
+  out math_ext.clamp_box 250 {lo: 0 hi: 100}
+  out (report | keys | sort | join ",")

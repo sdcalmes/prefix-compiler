@@ -1,0 +1,60 @@
+# Simple JSON REST API web server written in the v0.1 English DSL.
+# Run with:
+#   cargo run -- run examples/web-server/server.plang
+# Inspect compiled prefix AST bytecode with:
+#   cargo run -- compile examples/web-server/server.plang
+
+use http
+
+type Item {id: int name: str done: bool}
+
+fn find_item items id
+  items | find it.id == id
+
+fn post_item store req
+  name = req.json?.name
+  if not name
+    ret http.err 400 "missing name"
+  item = {id: store.next_id name done: false}
+  store.next_id += 1
+  store.items.push item
+  http.send 201 item
+
+store = {next_id: 1 items: []}
+
+get "/" req
+  http.send 200 {service: "prefix-compiler-demo" endpoints: ["/health" "/items" "/items/:id"]}
+
+get "/health" req
+  http.send 200 {status: "ok" count: len store.items}
+
+get "/items" req
+  http.send 200 store.items
+
+get "/items/:id:int" req
+  item = find_item store.items req.params.id
+  if not item
+    ret http.err 404 "item not found"
+  http.send 200 item
+
+post "/items" {name: str} req
+  post_item store req
+
+put "/items/:id:int" {done: bool} req
+  item = find_item store.items req.params.id
+  if not item
+    ret http.err 404 "item not found"
+  item.done = req.json.done
+  http.send 200 item
+
+del "/items/:id:int" req
+  id = req.params.id
+  item = find_item store.items id
+  if not item
+    ret http.err 404 "item not found"
+  store.items = store.items | keep it.id != id
+  http.send 200 {deleted: id}
+
+port = int(env.get("PORT")) ?? 8080
+say Starting web server on http://127.0.0.1:$port
+http.listen port

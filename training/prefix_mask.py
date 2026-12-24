@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python ctypes binding to the Rust 520-byte constrained-decoding VocabMask.
+
+Loads `target/release/libprefix_compiler.{dylib,so}` and exposes `PrefixMaskDecoder`,
+which computes the exact legal next-token BitSet over the 4,120-token Prefix IR vocabulary
+at ~250 ns/token for Path 2 native-IR constrained decoding in MLX or PyTorch.
+
+Self-test:
+  cargo build --release
+  python3 training/prefix_mask.py
+"""
+
+from __future__ import annotations
+
+import ctypes
+import platform
+from pathlib import Path
+
+
+def _find_shared_lib() -> Path:
+    root = Path(__file__).resolve().parent.parent
+    ext = {"Darwin": "dylib", "Linux": "so", "Windows": "dll"}.get(platform.system(), "so")
+    prefix = "" if platform.system() == "Windows" else "lib"
+    name = f"{prefix}prefix_compiler.{ext}"
+    for profile in ("release", "debug"):
+        candidate = root / "target" / profile / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        f"Shared library `{name}` not found in target/{{release,debug}}/. Run `cargo build --release`."
+    )
+
+
+class PrefixMaskDecoder:
+    """Streaming grammar-constrained decoder over the 4,120-token v0.1 Prefix IR vocabulary."""
+
+    def __init__(
+        self,
+        num_user_fns: int = 16,
+        num_strs: int = 32,
+        num_keys: int = 32,
+        num_user_types: int = 8,
+        lib_path: Path | str | None = None,
+    ) -> None:
+        self._lib = ctypes.CDLL(str(lib_path or _find_shared_lib()))
+        self._lib.plang_vocab_size.restype = ctypes.c_uint32
+        self._lib.plang_mask_words.restype = ctypes.c_uint32
+        self._lib.plang_decoder_new.argtypes = [
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+        ]
+        self._lib.plang_decoder_new.restype = ctypes.c_void_p
+        self._lib.plang_decoder_free.argtypes = [ctypes.c_void_p]
+        self._lib.plang_decoder_allowed_mask.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        self._lib.plang_decoder_allowed_mask.restype = ctypes.c_uint32
+        self._lib.plang_decoder_feed.argtypes = [ctypes.c_void_p, ctypes.c_uint16]
+        self._lib.plang_decoder_feed.restype = ctypes.c_int32
+        self._lib.plang_decoder_is_complete.argtypes = [ctypes.c_void_p]
+        self._lib.plang_decoder_is_complete.restype = ctypes.c_int32
+
+        self.vocab_size: int = int(self._lib.plang_vocab_size())
+        self.mask_words: int = int(self._lib.plang_mask_words())
+        self._buf = (ctypes.c_uint64 * self.mask_words)()
+        self._ptr = self._lib.plang_decoder_new(
+            num_user_fns, num_strs, num_keys, num_user_types
+        )
+
+    def allowed_mask_words(self) -> tuple[list[int], int]:
+        """Returns (65 u64 BitSet words [520 bytes], allowed_token_count)."""
+        count = int(self._lib.plang_decoder_allowed_mask(self._ptr, self._buf))
+        return list(self._buf), count
+
+    def allowed_ids(self) -> list[int]:
+        """Returns sorted list of legal VocabIds (0..4120) at the current token position."""
+        words, _ = self.allowed_mask_words()
+        ids: list[int] = []
+        for wi, w in enumerate(words):
+            base = wi * 64
+            while w:
+                lsb = w & -w
+                bit = lsb.bit_length() - 1
+                ids.append(base + bit)
+                w ^= lsb
+        return ids
+
+    def allowed_bool_mask(self) -> list[bool]:
+        """Returns a length-4120 boolean mask ready for `mx.where(mask, logits, -1e9)` in MLX."""
+        mask = [False] * self.vocab_size
+        for vid in self.allowed_ids():
+            if vid < self.vocab_size:
+                mask[vid] = True
+        return mask
+
+    def feed(self, vocab_id: int) -> None:
+        rc = int(self._lib.plang_decoder_feed(self._ptr, vocab_id))
+        if rc != 0:
+            raise ValueError(f"VocabId {vocab_id} rejected by PrefixDecoder grammar mask")
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self._lib.plang_decoder_is_complete(self._ptr))
+
+    def close(self) -> None:
+        if getattr(self, "_ptr", None):
+            self._lib.plang_decoder_free(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+if __name__ == "__main__":
+    # Self-test: step through `<DEF> #128 <ARITY:2> <ADD> %0 %1` via C-ABI FFI
+    dec = PrefixMaskDecoder(num_user_fns=2, num_strs=2, num_keys=4, num_user_types=1)
+    assert dec.vocab_size == 4120
+    assert dec.mask_words == 65  # 65 * 8 = 520 bytes
+
+    # Token 0: only the 4 top-level decl opcodes (0..=3) are allowed
+    ids0 = dec.allowed_ids()
+    assert ids0 == [0, 1, 2, 3], f"unexpected top-level mask: {ids0}"
+    dec.feed(3)  # <DEF>
+
+    # Token 1: only user fn IDs #128, #129 (VocabIds 1288, 1289)
+    ids1 = dec.allowed_ids()
+    assert ids1 == [1288, 1289], f"unexpected fn mask: {ids1}"
+    dec.feed(1288)  # #128
+
+    # Token 2: arities 0..=31 (VocabIds 128..160)
+    dec.feed(128 + 2)  # <ARITY:2>
+
+    # Token 3: inside body, %0 (64) and %1 (65) are legal, %2 (66) is forbidden
+    mask3 = dec.allowed_bool_mask()
+    assert mask3[64] and mask3[65] and not mask3[66]
+
+    dec.feed(0x1D)  # <ADD>
+    dec.feed(64)    # %0
+    dec.feed(65)    # %1
+    assert dec.is_complete
+    dec.close()
+    print("prefix_mask.py FFI self-test PASSED (4120 vocab, 520-byte BitSet mask verified)")

@@ -1,0 +1,396 @@
+# MiniDocDB — Persistent Document Database, Query/Aggregation Engine & REST API
+# Written 100% in the v0.1 English DSL.
+#
+# Run:
+#   DB_PATH=/tmp/minidocdb.json PORT=8090 cargo run --release -- run examples/docdb/docdb.plang
+# Inspect compiled Prefix AST bytecode:
+#   cargo run --release -- compile examples/docdb/docdb.plang
+
+use http
+
+type Doc {id: int col: str data: rec created_at: int updated_at: int expires_at: int}
+
+# =============================================================================
+# Storage, Indexing & Persistence Engine
+# =============================================================================
+
+fn is_live doc now
+  doc.expires_at == 0 or doc.expires_at > now
+
+fn rebuild_indexes db
+  by_id = dict{}
+  by_col = dict{}
+  for d in db.docs
+    by_id[d.id] = d
+    bucket = by_col[d.col]
+    if not bucket
+      by_col[d.col] = [d]
+    else
+      bucket.push d
+  db.by_id = by_id
+  db.by_col = by_col
+  db
+
+fn load_db path
+  db = {
+    path
+    next_id: 1
+    ops: 0
+    started_at: time.now()
+    in_tx: false
+    docs: []
+    by_id: dict{}
+    by_col: dict{}
+  }
+  if fs.exists path
+    raw = try
+      fs.read path
+    catch _
+      none
+    if raw
+      snap = json.parse raw
+      if snap
+        db.next_id = snap?.next_id ?? 1
+        db.ops = snap?.ops ?? 0
+        db.docs = snap?.docs ?? []
+        rebuild_indexes db
+  db
+
+fn persist db
+  db.in_tx = true
+  defer db.in_tx = false
+  payload = json.dump {next_id: db.next_id ops: db.ops docs: db.docs}
+  fs.write db.path payload
+
+fn col_live_docs db col now
+  bucket = db.by_col[col] ?? []
+  bucket | keep (is_live it now)
+
+fn get_live_doc db col id now
+  doc = db.by_id[id]
+  if not doc
+    ret none
+  if doc.col != col
+    ret none
+  if not is_live doc now
+    ret none
+  doc
+
+fn insert_doc_mem db col data ttl_ms now
+  exp = if ttl_ms > 0 (now + ttl_ms) else 0
+  doc = {
+    id: db.next_id
+    col
+    data
+    created_at: now
+    updated_at: now
+    expires_at: exp
+  }
+  db.next_id += 1
+  db.ops += 1
+  db.docs.push doc
+  db.by_id[doc.id] = doc
+  bucket = db.by_col[col]
+  if not bucket
+    db.by_col[col] = [doc]
+  else
+    bucket.push doc
+  doc
+
+fn insert_doc db col data ttl_ms
+  doc = insert_doc_mem db col data ttl_ms (time.now())
+  persist db
+  doc
+
+fn update_doc_mem db col id data now
+  doc = get_live_doc db col id now
+  if not doc
+    ret none
+  doc.data = data
+  doc.updated_at = now
+  db.ops += 1
+  doc
+
+fn update_doc db col id data
+  doc = update_doc_mem db col id data (time.now())
+  if not doc
+    ret none
+  persist db
+  doc
+
+fn delete_doc_mem db col id now
+  doc = get_live_doc db col id now
+  if not doc
+    ret false
+  db.docs = db.docs | keep it.id != id
+  db.ops += 1
+  rebuild_indexes db
+  true
+
+fn delete_doc db col id
+  ok = delete_doc_mem db col id (time.now())
+  if not ok
+    ret false
+  persist db
+  true
+
+fn sweep_expired db
+  now = time.now()
+  before = len db.docs
+  db.docs = db.docs | keep (is_live it now)
+  purged = before - len db.docs
+  if purged > 0
+    rebuild_indexes db
+    persist db
+  {purged remaining: len db.docs}
+
+# =============================================================================
+# Dynamic Query Engine (Filter, Sort, Paginate)
+# =============================================================================
+
+fn read_field doc field
+  if field == "id"
+    ret doc.id
+  if field == "created_at"
+    ret doc.created_at
+  if field == "updated_at"
+    ret doc.updated_at
+  doc.data[field]
+
+fn eval_cond doc cond
+  field = cond?.field
+  op = cond?.op ?? "eq"
+  target = cond?.value
+  if not field
+    fail "filter condition missing `field`"
+  val = read_field doc field
+  match op
+    "eq" -> val == target
+    "neq" -> val != target
+    "gt" -> val != none and val > target
+    "gte" -> val != none and val >= target
+    "lt" -> val != none and val < target
+    "lte" -> val != none and val <= target
+    "contains" -> val != none and target in val
+    "exists" -> (field in doc.data) == target
+    _ -> fail "unsupported query operator: $op"
+
+fn matches_all doc conds
+  for c in conds
+    if not eval_cond doc c
+      ret false
+  true
+
+fn reverse_list xs
+  rev = []
+  i = len xs - 1
+  while i >= 0
+    rev.push xs[i]
+    i -= 1
+  rev
+
+fn run_query db col spec
+  now = time.now()
+  rows = col_live_docs db col now
+
+  # Apply `where` filter(s) — accepts either a list of conditions or a single condition record
+  where_spec = spec?.where
+  if where_spec
+    conds = match where_spec
+      list -> where_spec
+      rec -> [where_spec]
+      _ -> fail "`where` must be a condition record or list of conditions"
+    rows = rows | keep (matches_all it conds)
+
+  # Optional sorting (`sort_by` + `order: "asc" | "desc"`)
+  sort_field = spec?.sort_by
+  if sort_field
+    rows = rows | sort fn d -> read_field d sort_field
+    if (spec?.order ?? "asc") == "desc"
+      rows = reverse_list rows
+
+  total = len rows
+  offset = spec?.offset ?? 0
+  limit = spec?.limit ?? 100
+  page = rows | drop offset | take limit
+  {total count: len page offset limit items: page}
+
+# =============================================================================
+# Grouping & Metric Aggregation Engine
+# =============================================================================
+
+fn run_aggregate db col group_by metric
+  now = time.now()
+  rows = col_live_docs db col now
+  groups = rows | group fn d -> str(read_field(d, group_by))
+  results = []
+  for gkey in groups
+    members = groups[gkey]
+    entry = {group: gkey count: len members}
+    if metric
+      nums = members | map (read_field it metric) | keep it != none
+      if len nums > 0
+        s = nums | sum
+        entry = {
+          group: gkey
+          count: len members
+          metric
+          sum: s
+          min: min(nums)
+          max: max(nums)
+          avg: s / len nums
+        }
+    results.push entry
+  results | sort it.group
+
+# =============================================================================
+# Transactional Batch Engine (All-or-Nothing Rollback via try/catch + defer)
+# =============================================================================
+
+fn clone_doc d
+  data_copy = {}
+  for k in d.data
+    data_copy[k] = d.data[k]
+  {
+    id: d.id
+    col: d.col
+    data: data_copy
+    created_at: d.created_at
+    updated_at: d.updated_at
+    expires_at: d.expires_at
+  }
+
+fn run_batch db ops
+  # Snapshot state before entering transaction
+  snap_next_id = db.next_id
+  snap_ops = db.ops
+  snap_docs = db.docs | map (clone_doc it)
+  now = time.now()
+
+  try
+    results = []
+    for step in ops
+      kind = step?.op ?? ""
+      col = step?.col
+      if not col
+        fail "batch op missing `col`"
+      res = match kind
+        "insert" ->
+          data = step?.data
+          if not data
+            fail "insert op missing `data`"
+          ttl = step?.ttl_ms ?? 0
+          doc = insert_doc_mem db col data ttl now
+          {op: "insert" id: doc.id col}
+        "update" ->
+          id = step?.id
+          data = step?.data
+          if not id or not data
+            fail "update op requires `id` and `data`"
+          doc = update_doc_mem db col id data now
+          if not doc
+            fail "update target not found: $col/$id"
+          {op: "update" id: doc.id col}
+        "delete" ->
+          id = step?.id
+          if not id
+            fail "delete op missing `id`"
+          ok = delete_doc_mem db col id now
+          if not ok
+            fail "delete target not found: $col/$id"
+          {op: "delete" id col}
+        _ -> fail "unknown batch op: $kind"
+      results.push res
+    persist db
+    http.send 200 {committed: len results results}
+  catch e
+    # Full rollback on any fault
+    db.next_id = snap_next_id
+    db.ops = snap_ops
+    db.docs = snap_docs
+    rebuild_indexes db
+    http.err 400 "batch rolled back: $e"
+
+# =============================================================================
+# Bootstrap & Declarative HTTP/1.1 REST API (11 Endpoints)
+# =============================================================================
+
+db_path = env.get("DB_PATH") ?? "/tmp/minidocdb.json"
+db = load_db db_path
+
+get "/health" req
+  now = time.now()
+  live = db.docs | keep (is_live it now)
+  cols = []
+  for c in db.by_col
+    cols.push c
+  http.send 200 {
+    status: "ok"
+    db_path: db.path
+    live_docs: len live
+    collections: cols | sort
+    ops: db.ops
+    uptime_ms: now - db.started_at
+  }
+
+get "/collections" req
+  now = time.now()
+  summary = []
+  for c in db.by_col
+    live = col_live_docs db c now
+    summary.push {name: c count: len live}
+  http.send 200 (summary | sort it.name)
+
+get "/col/:col" req
+  docs = col_live_docs db req.params.col (time.now())
+  http.send 200 {col: req.params.col count: len docs items: docs}
+
+post "/col/:col" {data: rec} req
+  ttl = req.json?.ttl_ms ?? 0
+  doc = insert_doc db req.params.col req.json.data ttl
+  http.send 201 doc
+
+get "/col/:col/:id:int" req
+  doc = get_live_doc db req.params.col req.params.id (time.now())
+  if not doc
+    ret http.err 404 "document not found"
+  http.send 200 doc
+
+put "/col/:col/:id:int" {data: rec} req
+  doc = update_doc db req.params.col req.params.id req.json.data
+  if not doc
+    ret http.err 404 "document not found"
+  http.send 200 doc
+
+del "/col/:col/:id:int" req
+  ok = delete_doc db req.params.col req.params.id
+  if not ok
+    ret http.err 404 "document not found"
+  http.send 200 {deleted: req.params.id col: req.params.col}
+
+post "/col/:col/query" req
+  try
+    spec = req.json ?? {}
+    res = run_query db req.params.col spec
+    http.send 200 res
+  catch e
+    http.err 400 "$e"
+
+post "/col/:col/aggregate" {group_by: str} req
+  try
+    metric = req.json?.metric
+    res = run_aggregate db req.params.col req.json.group_by metric
+    http.send 200 {col: req.params.col group_by: req.json.group_by groups: res}
+  catch e
+    http.err 400 "$e"
+
+post "/admin/sweep" req
+  res = sweep_expired db
+  http.send 200 res
+
+post "/admin/batch" {ops: list} req
+  run_batch db req.json.ops
+
+port = int(env.get("PORT")) ?? 8090
+say MiniDocDB loaded ${len db.docs} docs from $db_path — listening on http://127.0.0.1:$port
+http.listen port

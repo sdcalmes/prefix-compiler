@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled bytecode & Python caches
+*.plbc
+__pycache__/
+*.py[cod]
+
+# Generated training datasets & LoRA adapter weights (regenerate via `gen_dataset`)
+training/data/
+training/adapters/
+
+# OS & editor files
+.DS_Store
+*.swp

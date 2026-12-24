@@ -1,0 +1,15 @@
+# Shared math utilities exported across modules
+
+pub type RangeBounds {lo: int hi: int}
+
+fn square x
+  x * x
+
+pub fn clamp_box x bounds
+  clamp x bounds.lo bounds.hi
+
+pub fn rms xs
+  if len xs == 0
+    ret 0.0
+  sq = xs | map square(it) | sum
+  sqrt (sq / len xs)

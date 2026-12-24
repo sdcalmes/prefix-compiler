@@ -1,0 +1,670 @@
+//! Grammar-constrained streaming prefix AST decoder and verifier.
+//!
+//! At every token position, `PrefixDecoder::allowed_mask()` computes the exact 520-byte
+//! `VocabMask` of legal next tokens given the current operand expectation and live
+//! `(param_arity, local_depth, loop_depth, in_fn)` bounds.
+
+use std::fmt;
+
+use crate::intrinsics::{BUILTIN_TYPES, FIRST_USER_TYPE_ID, STD_INTRINSICS};
+use crate::ir::{CompiledModule, NumFlag, SidecarTables, Token};
+use crate::opcode::Opcode;
+use crate::vocab::{
+    BASE_ARITY, BASE_KEY, BASE_LOCAL, BASE_PARAM, BASE_SMALL_INT, BASE_STR, BASE_TYPE,
+    BASE_USER_FN, MAX_ARITY, MAX_LOCALS, META_EXP_NEG, META_EXP_POS, META_FLOAT_NEG,
+    META_FLOAT_POS, META_INT_NEG, META_INT_POS, META_WILDCARD, VocabId, VocabMask,
+};
+
+/// Table cardinality limits used by the decoder to bound valid sidecar IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableBounds {
+    pub num_user_fns: u16,
+    pub num_strs: u16,
+    pub num_keys: u16,
+    pub num_user_types: u16,
+}
+
+impl TableBounds {
+    pub fn from_tables(tables: &SidecarTables) -> Self {
+        Self {
+            num_user_fns: tables.fns.len() as u16,
+            num_strs: tables.strs.len() as u16,
+            num_keys: tables.keys.len() as u16,
+            num_user_types: tables.types.len() as u16,
+        }
+    }
+
+    pub fn max_v01() -> Self {
+        Self {
+            num_user_fns: crate::vocab::MAX_USER_FNS,
+            num_strs: crate::vocab::MAX_STRS,
+            num_keys: crate::vocab::MAX_KEYS,
+            num_user_types: crate::vocab::MAX_TYPES - FIRST_USER_TYPE_ID,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError {
+    pub token_index: usize,
+    pub token: Option<Token>,
+    pub message: String,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.token {
+            Some(tok) => write!(
+                f,
+                "decode error at token #{} ({}): {}",
+                self.token_index, tok, self.message
+            ),
+            None => write!(
+                f,
+                "decode error at token #{}: {}",
+                self.token_index, self.message
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArityKind {
+    DefParams,
+    FnParams,
+    TypeFields,
+    SeqItems,
+    CallArgs,
+    MatchArms,
+    ListItems,
+    RecPairs,
+    DictPairs,
+    StrCatParts,
+    NumChunks { is_float: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    Saved {
+        param_arity: u8,
+        local_depth: u8,
+        loop_depth: u8,
+        in_fn: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackItem {
+    // Token expectations
+    TopLevelDecl,
+    Expr,
+    LocalRef,
+    KeyId,
+    TypeId,
+    UserTypeId,
+    UserFnId,
+    ExportSym,
+    Arity(ArityKind),
+    Pattern,
+    NumFlag,
+    SmallIntDigit,
+    ExpFlag,
+    // State-transition actions executed automatically when exposed on top of stack
+    PushDepth(u8),
+    PopDepth(u8),
+    EnterLoop,
+    ExitLoop,
+    RestoreFrame(FrameState),
+}
+
+/// Streaming grammar-constrained prefix AST decoder.
+#[derive(Debug, Clone)]
+pub struct PrefixDecoder {
+    bounds: TableBounds,
+    stack: Vec<StackItem>,
+    pub param_arity: u8,
+    pub local_depth: u8,
+    pub loop_depth: u8,
+    pub in_fn: bool,
+    pub token_index: usize,
+    module_mode: bool,
+}
+
+impl PrefixDecoder {
+    /// Create a decoder expecting a sequence of top-level declarations (`<USE>`, `<EXPORT>`, `<TYPE>`, `<DEF>`).
+    pub fn new_module(bounds: TableBounds) -> Self {
+        Self {
+            bounds,
+            stack: Vec::new(),
+            param_arity: 0,
+            local_depth: 0,
+            loop_depth: 0,
+            in_fn: false,
+            token_index: 0,
+            module_mode: true,
+        }
+    }
+
+    /// Create a decoder expecting a single expression (e.g., `<SAY> S:1`).
+    pub fn new_expr(bounds: TableBounds, param_arity: u8, local_depth: u8) -> Self {
+        Self {
+            bounds,
+            stack: vec![StackItem::Expr],
+            param_arity,
+            local_depth,
+            loop_depth: 0,
+            in_fn: false,
+            token_index: 0,
+            module_mode: false,
+        }
+    }
+
+    /// True if all pending operands have been satisfied (valid EOS point).
+    pub fn is_complete(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Drain any pending scope/frame state transitions on top of the stack.
+    fn drain_actions(&mut self) {
+        while let Some(&top) = self.stack.last() {
+            match top {
+                StackItem::PushDepth(n) => {
+                    self.stack.pop();
+                    self.local_depth = self.local_depth.saturating_add(n);
+                }
+                StackItem::PopDepth(n) => {
+                    self.stack.pop();
+                    self.local_depth = self.local_depth.saturating_sub(n);
+                }
+                StackItem::EnterLoop => {
+                    self.stack.pop();
+                    self.loop_depth = self.loop_depth.saturating_add(1);
+                }
+                StackItem::ExitLoop => {
+                    self.stack.pop();
+                    self.loop_depth = self.loop_depth.saturating_sub(1);
+                }
+                StackItem::RestoreFrame(FrameState::Saved {
+                    param_arity,
+                    local_depth,
+                    loop_depth,
+                    in_fn,
+                }) => {
+                    self.stack.pop();
+                    self.param_arity = param_arity;
+                    self.local_depth = local_depth;
+                    self.loop_depth = loop_depth;
+                    self.in_fn = in_fn;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Compute the exact 520-byte `VocabMask` of legal next tokens at the current position.
+    pub fn allowed_mask(&self) -> VocabMask {
+        let mut mask = VocabMask::empty();
+        let next = match self.stack.last() {
+            Some(&item) => item,
+            None if self.module_mode => StackItem::TopLevelDecl,
+            None => return mask,
+        };
+
+        match next {
+            StackItem::TopLevelDecl => {
+                mask.allow_token(Token::Op(Opcode::Use));
+                mask.allow_token(Token::Op(Opcode::Export));
+                mask.allow_token(Token::Op(Opcode::Type));
+                mask.allow_token(Token::Op(Opcode::Def));
+            }
+            StackItem::Expr => {
+                self.allow_expr_tokens(&mut mask);
+            }
+            StackItem::LocalRef => {
+                mask.allow_range(BASE_LOCAL, self.local_depth.min(MAX_LOCALS) as u16);
+            }
+            StackItem::KeyId => {
+                mask.allow_range(BASE_KEY, self.bounds.num_keys);
+            }
+            StackItem::TypeId => {
+                for &(id, _) in BUILTIN_TYPES {
+                    mask.allow(VocabId(BASE_TYPE + id));
+                }
+                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+            }
+            StackItem::UserTypeId => {
+                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+            }
+            StackItem::UserFnId => {
+                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
+            }
+            StackItem::ExportSym => {
+                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
+                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+            }
+            StackItem::Arity(kind) => {
+                let (min_a, max_a) = match kind {
+                    ArityKind::NumChunks { .. } => (1u8, 7u8),
+                    ArityKind::SeqItems | ArityKind::MatchArms | ArityKind::StrCatParts => {
+                        (1u8, MAX_ARITY)
+                    }
+                    ArityKind::FnParams => {
+                        let room = MAX_LOCALS.saturating_sub(self.local_depth);
+                        (0u8, room.min(MAX_ARITY))
+                    }
+                    _ => (0u8, MAX_ARITY),
+                };
+                if min_a <= max_a {
+                    mask.allow_range(BASE_ARITY + min_a as u16, (max_a - min_a + 1) as u16);
+                }
+            }
+            StackItem::Pattern => {
+                mask.allow(VocabId(META_WILDCARD));
+                mask.allow_range(BASE_SMALL_INT, 1000);
+                mask.allow_range(BASE_STR, self.bounds.num_strs);
+                for &(id, _) in BUILTIN_TYPES {
+                    mask.allow(VocabId(BASE_TYPE + id));
+                }
+                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+                mask.allow_token(Token::Op(Opcode::None));
+                mask.allow_token(Token::Op(Opcode::True));
+                mask.allow_token(Token::Op(Opcode::False));
+                mask.allow_token(Token::Op(Opcode::Num));
+            }
+            StackItem::NumFlag => {
+                mask.allow(VocabId(META_INT_POS));
+                mask.allow(VocabId(META_INT_NEG));
+                mask.allow(VocabId(META_FLOAT_POS));
+                mask.allow(VocabId(META_FLOAT_NEG));
+            }
+            StackItem::SmallIntDigit => {
+                mask.allow_range(BASE_SMALL_INT, 1000);
+            }
+            StackItem::ExpFlag => {
+                mask.allow(VocabId(META_EXP_POS));
+                mask.allow(VocabId(META_EXP_NEG));
+            }
+            StackItem::PushDepth(_)
+            | StackItem::PopDepth(_)
+            | StackItem::EnterLoop
+            | StackItem::ExitLoop
+            | StackItem::RestoreFrame(_) => {}
+        }
+
+        mask
+    }
+
+    fn allow_expr_tokens(&self, mask: &mut VocabMask) {
+        // Bound params and locals
+        mask.allow_range(BASE_PARAM, self.param_arity as u16);
+        mask.allow_range(BASE_LOCAL, self.local_depth.min(MAX_LOCALS) as u16);
+
+        // Atoms: small ints, std/user functions, strings, first-class types
+        mask.allow_range(BASE_SMALL_INT, 1000);
+        for &(id, _) in STD_INTRINSICS {
+            mask.allow_token(Token::Fn(id));
+        }
+        mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
+        mask.allow_range(BASE_STR, self.bounds.num_strs);
+        for &(id, _) in BUILTIN_TYPES {
+            mask.allow(VocabId(BASE_TYPE + id));
+        }
+        mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+
+        // Expression opcodes
+        for op in Opcode::ALL {
+            if op.is_top_level() {
+                continue;
+            }
+            match op {
+                Opcode::Break | Opcode::Cont if self.loop_depth == 0 => continue,
+                Opcode::Ret if !self.in_fn => continue,
+                Opcode::Set if self.local_depth == 0 => continue,
+                Opcode::Let | Opcode::Box | Opcode::For | Opcode::Try
+                    if self.local_depth >= MAX_LOCALS =>
+                {
+                    continue;
+                }
+                Opcode::GetK | Opcode::OptGet | Opcode::SetK if self.bounds.num_keys == 0 => {
+                    continue;
+                }
+                _ => mask.allow_token(Token::Op(op)),
+            }
+        }
+    }
+
+    /// Feed a single token into the decoder, checking it against `allowed_mask()` and advancing state.
+    pub fn feed(&mut self, tok: Token) -> Result<(), DecodeError> {
+        let mask = self.allowed_mask();
+        if !mask.is_token_allowed(tok) {
+            return Err(DecodeError {
+                token_index: self.token_index,
+                token: Some(tok),
+                message: format!(
+                    "token {tok} violates grammar mask (expecting {:?}, arity={}, depth={}, loop_depth={}, in_fn={})",
+                    self.stack.last(),
+                    self.param_arity,
+                    self.local_depth,
+                    self.loop_depth,
+                    self.in_fn
+                ),
+            });
+        }
+
+        let expected = match self.stack.pop() {
+            Some(item) => item,
+            None if self.module_mode => StackItem::TopLevelDecl,
+            None => {
+                return Err(DecodeError {
+                    token_index: self.token_index,
+                    token: Some(tok),
+                    message: "unexpected trailing token after complete AST".to_string(),
+                });
+            }
+        };
+
+        self.token_index += 1;
+
+        match expected {
+            StackItem::TopLevelDecl => match tok {
+                Token::Op(Opcode::Use) => {
+                    self.stack.push(StackItem::UserFnId);
+                }
+                Token::Op(Opcode::Export) => {
+                    self.stack.push(StackItem::ExportSym);
+                }
+                Token::Op(Opcode::Type) => {
+                    self.stack.push(StackItem::Arity(ArityKind::TypeFields));
+                    self.stack.push(StackItem::UserTypeId);
+                }
+                Token::Op(Opcode::Def) => {
+                    self.stack.push(StackItem::Arity(ArityKind::DefParams));
+                    self.stack.push(StackItem::UserFnId);
+                }
+                _ => unreachable!("mask guarantees top-level opcode"),
+            },
+            StackItem::Expr => self.advance_expr(tok),
+            StackItem::LocalRef
+            | StackItem::KeyId
+            | StackItem::TypeId
+            | StackItem::UserTypeId
+            | StackItem::UserFnId
+            | StackItem::ExportSym
+            | StackItem::SmallIntDigit => {}
+            StackItem::ExpFlag => {
+                self.stack.push(StackItem::SmallIntDigit);
+            }
+            StackItem::NumFlag => {
+                let is_float = matches!(
+                    tok,
+                    Token::NumFlag(NumFlag::FloatPos | NumFlag::FloatNeg)
+                );
+                self.stack
+                    .push(StackItem::Arity(ArityKind::NumChunks { is_float }));
+            }
+            StackItem::Pattern => {
+                if tok == Token::Op(Opcode::Num) {
+                    self.stack.push(StackItem::NumFlag);
+                }
+            }
+            StackItem::Arity(kind) => {
+                let Token::Arity(n) = tok else {
+                    unreachable!("mask guarantees Arity token");
+                };
+                match kind {
+                    ArityKind::DefParams => {
+                        let saved = FrameState::Saved {
+                            param_arity: self.param_arity,
+                            local_depth: self.local_depth,
+                            loop_depth: self.loop_depth,
+                            in_fn: self.in_fn,
+                        };
+                        self.param_arity = n;
+                        self.local_depth = 0;
+                        self.loop_depth = 0;
+                        self.in_fn = true;
+                        self.stack.push(StackItem::RestoreFrame(saved));
+                        self.stack.push(StackItem::Expr);
+                    }
+                    ArityKind::FnParams => {
+                        let saved = FrameState::Saved {
+                            param_arity: self.param_arity,
+                            local_depth: self.local_depth,
+                            loop_depth: self.loop_depth,
+                            in_fn: self.in_fn,
+                        };
+                        // Closures preserve enclosing <DEF>'s param_arity and add n params to @d stack
+                        self.local_depth = self.local_depth.saturating_add(n);
+                        self.loop_depth = 0;
+                        self.in_fn = true;
+                        self.stack.push(StackItem::RestoreFrame(saved));
+                        self.stack.push(StackItem::Expr);
+                    }
+                    ArityKind::TypeFields => {
+                        for _ in 0..n {
+                            self.stack.push(StackItem::TypeId);
+                            self.stack.push(StackItem::KeyId);
+                        }
+                    }
+                    ArityKind::SeqItems
+                    | ArityKind::CallArgs
+                    | ArityKind::ListItems
+                    | ArityKind::StrCatParts => {
+                        for _ in 0..n {
+                            self.stack.push(StackItem::Expr);
+                        }
+                    }
+                    ArityKind::RecPairs => {
+                        for _ in 0..n {
+                            self.stack.push(StackItem::Expr);
+                            self.stack.push(StackItem::KeyId);
+                        }
+                    }
+                    ArityKind::DictPairs => {
+                        for _ in 0..n {
+                            self.stack.push(StackItem::Expr);
+                            self.stack.push(StackItem::Expr);
+                        }
+                    }
+                    ArityKind::MatchArms => {
+                        for _ in 0..n {
+                            self.stack.push(StackItem::Expr);
+                            self.stack.push(StackItem::Pattern);
+                        }
+                    }
+                    ArityKind::NumChunks { is_float } => {
+                        if is_float {
+                            self.stack.push(StackItem::ExpFlag);
+                        }
+                        for _ in 0..n {
+                            self.stack.push(StackItem::SmallIntDigit);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("actions are drained before feed"),
+        }
+
+        self.drain_actions();
+        Ok(())
+    }
+
+    fn advance_expr(&mut self, tok: Token) {
+        let Token::Op(op) = tok else {
+            return; // Atom: Param, Local, SmallInt, Fn, Str, Type
+        };
+
+        match op {
+            // 0-operand ops
+            Opcode::None | Opcode::True | Opcode::False | Opcode::Break | Opcode::Cont => {}
+            // 1-expr ops
+            Opcode::Ret
+            | Opcode::Throw
+            | Opcode::Defer
+            | Opcode::Say
+            | Opcode::Out
+            | Opcode::Neg
+            | Opcode::Not
+            | Opcode::Bnot
+            | Opcode::Len => {
+                self.stack.push(StackItem::Expr);
+            }
+            // <NUM>
+            Opcode::Num => {
+                self.stack.push(StackItem::NumFlag);
+            }
+            // <FN> <ARITY:n> body
+            Opcode::Fn => {
+                self.stack.push(StackItem::Arity(ArityKind::FnParams));
+            }
+            // <LET> / <BOX> val body (val at depth, body at depth + 1)
+            Opcode::Let | Opcode::Box => {
+                self.stack.push(StackItem::PopDepth(1));
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::PushDepth(1));
+                self.stack.push(StackItem::Expr);
+            }
+            // <SET> @d val
+            Opcode::Set => {
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::LocalRef);
+            }
+            // <SET_K> obj K:id val
+            Opcode::SetK => {
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::KeyId);
+                self.stack.push(StackItem::Expr);
+            }
+            // <SET_I> / <IF> / <SLICE>: 3 exprs
+            Opcode::SetI | Opcode::If | Opcode::Slice => {
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::Expr);
+            }
+            // <SEQ> <ARITY:n> e0..
+            Opcode::Seq => {
+                self.stack.push(StackItem::Arity(ArityKind::SeqItems));
+            }
+            // <CALL> target <ARITY:n> args..
+            Opcode::Call => {
+                self.stack.push(StackItem::Arity(ArityKind::CallArgs));
+                self.stack.push(StackItem::Expr);
+            }
+            // <MATCH> val <ARITY:n> (pat body)*n
+            Opcode::Match => {
+                self.stack.push(StackItem::Arity(ArityKind::MatchArms));
+                self.stack.push(StackItem::Expr);
+            }
+            // <FOR> iter body (body at depth + 1, loop_depth + 1)
+            Opcode::For => {
+                self.stack.push(StackItem::ExitLoop);
+                self.stack.push(StackItem::PopDepth(1));
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::EnterLoop);
+                self.stack.push(StackItem::PushDepth(1));
+                self.stack.push(StackItem::Expr);
+            }
+            // <WHILE> cond body (body at loop_depth + 1)
+            Opcode::While => {
+                self.stack.push(StackItem::ExitLoop);
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::EnterLoop);
+                self.stack.push(StackItem::Expr);
+            }
+            // <TRY> body handler (handler at depth + 1)
+            Opcode::Try => {
+                self.stack.push(StackItem::PopDepth(1));
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::PushDepth(1));
+                self.stack.push(StackItem::Expr);
+            }
+            // <STR_CAT> / <LIST>
+            Opcode::StrCat => {
+                self.stack.push(StackItem::Arity(ArityKind::StrCatParts));
+            }
+            Opcode::List => {
+                self.stack.push(StackItem::Arity(ArityKind::ListItems));
+            }
+            // <REC> <ARITY:n> K:0 e0 ...
+            Opcode::Rec => {
+                self.stack.push(StackItem::Arity(ArityKind::RecPairs));
+            }
+            // <DICT> <ARITY:n> k0 v0 ...
+            Opcode::Dict => {
+                self.stack.push(StackItem::Arity(ArityKind::DictPairs));
+            }
+            // <GET_K> / <OPT_GET> obj K:id
+            Opcode::GetK | Opcode::OptGet => {
+                self.stack.push(StackItem::KeyId);
+                self.stack.push(StackItem::Expr);
+            }
+            // Binary expr ops
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Idiv
+            | Opcode::Mod
+            | Opcode::Pow
+            | Opcode::Eq
+            | Opcode::Neq
+            | Opcode::Lt
+            | Opcode::Lte
+            | Opcode::Gt
+            | Opcode::Gte
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Band
+            | Opcode::Bor
+            | Opcode::Bxor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::Range
+            | Opcode::GetI
+            | Opcode::Coalesce
+            | Opcode::Has
+            | Opcode::Push => {
+                self.stack.push(StackItem::Expr);
+                self.stack.push(StackItem::Expr);
+            }
+            Opcode::Use | Opcode::Export | Opcode::Type | Opcode::Def => {
+                unreachable!("top-level ops excluded from Expr mask");
+            }
+        }
+    }
+
+    /// Finish decoding and verify that no required operands are missing.
+    pub fn finish(self) -> Result<(), DecodeError> {
+        if self.stack.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError {
+                token_index: self.token_index,
+                token: None,
+                message: format!("incomplete prefix AST: {} pending operands", self.stack.len()),
+            })
+        }
+    }
+}
+
+/// Verify an entire compiled module token-by-token against the grammar mask.
+pub fn verify_module(module: &CompiledModule) -> Result<(), DecodeError> {
+    let bounds = TableBounds::from_tables(&module.tables);
+    let mut decoder = PrefixDecoder::new_module(bounds);
+    for &tok in &module.tokens {
+        decoder.feed(tok)?;
+    }
+    decoder.finish()
+}
+
+/// Verify a bare expression token stream against the grammar mask.
+pub fn verify_expr(tokens: &[Token], tables: &SidecarTables) -> Result<(), DecodeError> {
+    let bounds = TableBounds::from_tables(tables);
+    let mut decoder = PrefixDecoder::new_expr(bounds, 0, 0);
+    for &tok in tokens {
+        decoder.feed(tok)?;
+    }
+    decoder.finish()
+}
