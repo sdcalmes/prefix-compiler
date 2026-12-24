@@ -181,33 +181,32 @@ fn matches_all doc conds
       ret false
   true
 
-fn reverse_list xs
-  rev = []
-  i = len xs - 1
-  while i >= 0
-    rev.push xs[i]
-    i -= 1
-  rev
-
 fn run_query db col spec
   now = time.now()
-  rows = col_live_docs db col now
+  bucket = db.by_col[col] ?? []
 
-  # Apply `where` filter(s) — accepts either a list of conditions or a single condition record
+  # Single-pass live check + `where` filter (accepts a list or single condition record)
   where_spec = spec?.where
+  rows = []
   if where_spec
     conds = match where_spec
       list -> where_spec
       rec -> [where_spec]
       _ -> fail "`where` must be a condition record or list of conditions"
-    rows = rows | keep (matches_all it conds)
+    for d in bucket
+      if (d.expires_at == 0 or d.expires_at > now) and matches_all d conds
+        rows.push d
+  else
+    for d in bucket
+      if d.expires_at == 0 or d.expires_at > now
+        rows.push d
 
   # Optional sorting (`sort_by` + `order: "asc" | "desc"`)
   sort_field = spec?.sort_by
   if sort_field
     rows = rows | sort fn d -> read_field d sort_field
     if (spec?.order ?? "asc") == "desc"
-      rows = reverse_list rows
+      rows = rows | rev
 
   total = len rows
   offset = spec?.offset ?? 0
@@ -216,31 +215,42 @@ fn run_query db col spec
   {total count: len page offset limit items: page}
 
 # =============================================================================
-# Grouping & Metric Aggregation Engine
+# Grouping & Metric Aggregation Engine (Zero-Closure Single-Pass + Native Math)
 # =============================================================================
 
 fn run_aggregate db col group_by metric
   now = time.now()
-  rows = col_live_docs db col now
-  groups = rows | group fn d -> str(read_field(d, group_by))
+  bucket = db.by_col[col] ?? []
+  groups = dict{}
+  for d in bucket
+    if d.expires_at != 0 and d.expires_at <= now
+      continue
+    gkey = str(read_field(d, group_by))
+    existing = groups[gkey]
+    g = existing ?? {count: 0 nums: []}
+    if not existing
+      groups[gkey] = g
+    g.count += 1
+    if metric
+      v = read_field d metric
+      if v != none
+        g.nums.push v
   results = []
   for gkey in groups
-    members = groups[gkey]
-    entry = {group: gkey count: len members}
-    if metric
-      nums = members | map (read_field it metric) | keep it != none
-      if len nums > 0
-        s = nums | sum
-        entry = {
-          group: gkey
-          count: len members
-          metric
-          sum: s
-          min: min(nums)
-          max: max(nums)
-          avg: s / len nums
-        }
-    results.push entry
+    g = groups[gkey]
+    if metric and len g.nums > 0
+      s = g.nums | sum
+      results.push {
+        group: gkey
+        count: g.count
+        metric
+        sum: s
+        min: min(g.nums)
+        max: max(g.nums)
+        avg: s / len g.nums
+      }
+    else
+      results.push {group: gkey count: g.count}
   results | sort it.group
 
 # =============================================================================

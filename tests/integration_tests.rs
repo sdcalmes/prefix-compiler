@@ -555,7 +555,7 @@ post "/items" {name: str} req
     let k_name = vm.module.tables.intern_key("name");
     let body = Value::Rec(std::rc::Rc::new(std::cell::RefCell::new(vec![(
         k_name,
-        Value::Str("book".to_string()),
+        Value::str_val("book"),
     )])));
     let created = vm.dispatch_http("POST", "/items", Some(body)).unwrap();
     let created_s = created.format_with_tables(&vm.module.tables);

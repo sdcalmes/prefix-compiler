@@ -51,11 +51,11 @@ python3 examples/docdb/benchmark_large_n.py
 
 | Runtime | 10k Cold Load | RSS | 8-Client Throughput | Get p50 | 10k Query | 10k Agg | Artifact Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **v0.1 PLBC Tier-2 VM** | **26.0 ms** | **11.7 MB** | **4,577 req/s** | **1.45 ms** | 14.7 ms | 14.9 ms | **5.2 KB** (`.plbc`) |
-| Native Rust (`--release`) | 27.1 ms | 16.4 MB | 2,505 req/s | 3.01 ms | 1.3 ms | 1.4 ms | 695.7 KB (ELF) |
-| Python 3.12 stdlib | 93.6 ms | 25.3 MB | 1,462 req/s | 2.34 ms | 11.9 ms | 6.3 ms | 24.8 KB (`.pyc`) |
+| **v0.1 PLBC Tier-2 VM** | **25.6 ms** | **11.3 MB** | **4,616 req/s** | **1.41 ms** | **10.2 ms** | 10.6 ms | **5.3 KB** (`.plbc`) |
+| Native Rust (`--release`) | 28.5 ms | 16.4 MB | 2,366 req/s | 3.15 ms | 1.3 ms | 1.3 ms | 697.0 KB (ELF) |
+| Python 3.12 stdlib | 94.1 ms | 25.3 MB | 1,779 req/s | 2.71 ms | 12.0 ms | 6.7 ms | 24.8 KB (`.pyc`) |
 
-> On the 1,842-token MiniDocDB codebase, v0.1 Prefix IR uses **3.31× fewer tokens than Python** (~6,090 BPE) and **4.95× fewer tokens than core Rust** (~9,111 BPE), with **9.73× fewer constrained information bits** than core Rust.
+> On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust.
 
 ## Fine-Tuning on Apple Silicon (`Qwen3.5-9B-4bit` via MLX)
 

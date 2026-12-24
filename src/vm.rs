@@ -29,7 +29,7 @@ enum DictKey {
     None,
     Bool(bool),
     Int(i64),
-    Str(String),
+    Str(Rc<str>),
 }
 
 impl DictKey {
@@ -38,18 +38,56 @@ impl DictKey {
             Value::None => Some(DictKey::None),
             Value::Bool(b) => Some(DictKey::Bool(*b)),
             Value::Int(i) => Some(DictKey::Int(*i)),
-            Value::Str(s) => Some(DictKey::Str(s.clone())),
+            Value::Str(s) => Some(DictKey::Str(Rc::clone(s))),
             _ => None,
         }
     }
 }
 
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic FxHash for internal VM dictionaries (zero external dependencies).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let v = u64::from_ne_bytes(*c);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 /// Insertion-ordered dictionary with zero-allocation O(1) lookups for `str` and `int` keys.
 #[derive(Debug, Clone, Default)]
 pub struct OrderedDict {
     entries: Vec<(Value, Value)>,
-    str_index: HashMap<String, usize>,
-    int_index: HashMap<i64, usize>,
+    str_index: FxHashMap<Rc<str>, usize>,
+    int_index: FxHashMap<i64, usize>,
 }
 
 impl OrderedDict {
@@ -60,8 +98,8 @@ impl OrderedDict {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity(cap),
-            str_index: HashMap::with_capacity(cap),
-            int_index: HashMap::new(),
+            str_index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            int_index: FxHashMap::default(),
         }
     }
 
@@ -78,7 +116,7 @@ impl OrderedDict {
     #[inline]
     pub fn get(&self, key: &Value) -> Option<&Value> {
         match key {
-            Value::Str(s) => self.str_index.get(s.as_str()).map(|&i| &self.entries[i].1),
+            Value::Str(s) => self.str_index.get(s.as_ref()).map(|&i| &self.entries[i].1),
             Value::Int(n) => self.int_index.get(n).map(|&i| &self.entries[i].1),
             _ => self
                 .entries
@@ -91,7 +129,7 @@ impl OrderedDict {
     #[inline]
     pub fn contains_key(&self, key: &Value) -> bool {
         match key {
-            Value::Str(s) => self.str_index.contains_key(s.as_str()),
+            Value::Str(s) => self.str_index.contains_key(s.as_ref()),
             Value::Int(n) => self.int_index.contains_key(n),
             _ => self.entries.iter().any(|(k, _)| k.structural_eq(key)),
         }
@@ -100,11 +138,11 @@ impl OrderedDict {
     pub fn set(&mut self, key: Value, val: Value) {
         match &key {
             Value::Str(s) => {
-                if let Some(&idx) = self.str_index.get(s.as_str()) {
+                if let Some(&idx) = self.str_index.get(s.as_ref()) {
                     self.entries[idx].1 = val;
                 } else {
                     let idx = self.entries.len();
-                    let k_clone = s.clone();
+                    let k_clone = Rc::clone(s);
                     self.entries.push((key, val));
                     self.str_index.insert(k_clone, idx);
                 }
@@ -146,7 +184,7 @@ impl OrderedDict {
 pub struct ClosureObj {
     pub chunk_id: u32,
     pub arity: u8,
-    pub captured_params: Rc<Vec<Value>>,
+    pub captured_params: Rc<[Value]>,
     pub captured_locals: Vec<Slot>,
 }
 
@@ -172,7 +210,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(Rc<str>),
     List(Rc<RefCell<Vec<Value>>>),
     Rec(Rc<RefCell<Vec<(u16, Value)>>>),
     Dict(Rc<RefCell<OrderedDict>>),
@@ -183,6 +221,10 @@ pub enum Value {
 }
 
 impl Value {
+    #[inline]
+    pub fn str_val(s: &str) -> Self {
+        Value::Str(Rc::from(s))
+    }
     #[inline]
     pub fn is_truthy(&self) -> bool {
         match self {
@@ -247,7 +289,7 @@ impl Value {
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
-            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Range(a1, b1), Value::Range(a2, b2)) => a1 == a2 && b1 == b2,
             (Value::FnRef(a), Value::FnRef(b)) => a == b,
             (Value::TypeRef(a), Value::TypeRef(b)) => a == b,
@@ -293,7 +335,7 @@ impl Value {
                     format!("{f}")
                 }
             }
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => s.to_string(),
             Value::List(l) => {
                 let parts: Vec<String> = l
                     .borrow()
@@ -375,12 +417,13 @@ type EvalResult = Result<Value, Signal>;
 #[derive(Debug, Clone)]
 struct DeferEntry {
     chunk_id: u32,
-    params: Rc<Vec<Value>>,
+    params: Rc<[Value]>,
     locals: Vec<Slot>,
 }
 
 enum IterState {
     Range(i64, i64),
+    List { list: Rc<RefCell<Vec<Value>>>, idx: usize },
     Vec { items: Vec<Value>, idx: usize },
 }
 
@@ -393,6 +436,16 @@ impl IterState {
                     let v = *cur;
                     *cur += 1;
                     Some(Value::Int(v))
+                } else {
+                    None
+                }
+            }
+            IterState::List { list, idx } => {
+                let borrow = list.borrow();
+                if *idx < borrow.len() {
+                    let v = borrow[*idx].clone();
+                    *idx += 1;
+                    Some(v)
                 } else {
                     None
                 }
@@ -431,13 +484,19 @@ pub struct Vm {
     pub max_http_requests: Option<usize>,
     pub routes: Vec<RegisteredRoute>,
     defers: Vec<DeferEntry>,
+    // Pre-interned Rc<str> literal pool (zero heap alloc on Inst::PushStr)
+    str_pool: Vec<Rc<str>>,
+    // 4-slot pointer-equality inline cache for dynamic `rec[field_str]` lookups
+    key_cache: [Option<(Rc<str>, u16)>; 4],
+    key_cache_next: usize,
     // Persistent reusable execution stacks (zero heap allocation per call/closure)
     val_stack: Vec<Value>,
+    param_stack: Vec<Value>,
     local_stack: Vec<Slot>,
     iter_stack: Vec<IterState>,
     try_stack: Vec<(usize, usize, usize, usize, usize)>,
     defer_scopes: Vec<usize>,
-    empty_params: Rc<Vec<Value>>,
+    empty_rc_vals: Rc<[Value]>,
 }
 
 impl Vm {
@@ -445,6 +504,12 @@ impl Vm {
         let program = lower_module(&module).map_err(VmError::Runtime)?;
         let exports = program.exports.clone();
         let imports = program.imports.clone();
+        let str_pool: Vec<Rc<str>> = module
+            .tables
+            .strs
+            .iter()
+            .map(|s| Rc::from(s.as_str()))
+            .collect();
         Ok(Self {
             module,
             program: Rc::new(program),
@@ -455,13 +520,33 @@ impl Vm {
             max_http_requests: None,
             routes: Vec::new(),
             defers: Vec::new(),
+            str_pool,
+            key_cache: [None, None, None, None],
+            key_cache_next: 0,
             val_stack: Vec::with_capacity(128),
+            param_stack: Vec::with_capacity(64),
             local_stack: Vec::with_capacity(64),
             iter_stack: Vec::with_capacity(16),
             try_stack: Vec::with_capacity(8),
             defer_scopes: Vec::with_capacity(16),
-            empty_params: Rc::new(Vec::new()),
+            empty_rc_vals: Rc::from(&[][..]),
         })
+    }
+
+    #[inline]
+    fn lookup_key_cached(&mut self, key: &Rc<str>) -> Option<u16> {
+        for slot in &self.key_cache {
+            if let Some((cached, kid)) = slot
+                && Rc::ptr_eq(cached, key)
+            {
+                return Some(*kid);
+            }
+        }
+        let kid = self.module.tables.lookup_key(key)?;
+        let idx = self.key_cache_next & 3;
+        self.key_cache[idx] = Some((Rc::clone(key), kid));
+        self.key_cache_next = idx + 1;
+        Some(kid)
     }
 
     /// Run `#main` if defined, or execute the module as a bare expression.
@@ -472,9 +557,9 @@ impl Vm {
             return self.call_by_id(main_id, vec![]);
         }
         if let Some(bare_id) = self.program.bare_chunk {
-            let params = Rc::clone(&self.empty_params);
+            let param_base = self.param_stack.len();
             let local_base = self.local_stack.len();
-            let res = self.exec_chunk(bare_id, params, local_base);
+            let res = self.exec_chunk(bare_id, param_base, 0, local_base);
             return self.finish_signal(res);
         }
         Ok(Value::None)
@@ -535,7 +620,7 @@ impl Vm {
                             ));
                         }
                     },
-                    _ => Value::Str(raw_val),
+                    _ => Value::Str(Rc::from(raw_val)),
                 };
                 params_fields.push((kid, parsed));
             }
@@ -597,9 +682,9 @@ impl Vm {
             let req = Value::Rec(Rc::new(RefCell::new(vec![
                 (k_params, Value::Rec(Rc::new(RefCell::new(params_fields)))),
                 (k_json, json_body.unwrap_or(Value::None)),
-                (k_path, Value::Str(req_path.to_string())),
+                (k_path, Value::Str(Rc::from(req_path))),
             ])));
-            let res = self.call_value(route.handler, vec![req]);
+            let res = self.call_unary(&route.handler, req);
             return self.finish_signal(res);
         }
         Ok(self.make_http_err(404, "not found"))
@@ -610,7 +695,7 @@ impl Vm {
         let k_error = self.module.tables.intern_key("error");
         Value::Rec(Rc::new(RefCell::new(vec![
             (k_status, Value::Int(status)),
-            (k_error, Value::Str(msg.to_string())),
+            (k_error, Value::Str(Rc::from(msg))),
         ])))
     }
 
@@ -763,29 +848,22 @@ impl Vm {
     fn run_defers_from(&mut self, base: usize) {
         while self.defers.len() > base {
             let entry = self.defers.pop().unwrap();
+            let param_base = self.param_stack.len();
+            let param_len = entry.params.len();
+            self.param_stack.extend_from_slice(&entry.params);
             let local_base = self.local_stack.len();
             self.local_stack.extend(entry.locals);
-            let _ = self.exec_chunk(entry.chunk_id, entry.params, local_base);
+            let _ = self.exec_chunk(entry.chunk_id, param_base, param_len, local_base);
         }
     }
 
     #[inline]
-    fn call_user_chunk(&mut self, chunk_id: u32, args: Vec<Value>) -> EvalResult {
-        let expected_arity = self.program.chunks[chunk_id as usize].arity;
-        if args.len() != expected_arity as usize {
-            return Err(Signal::Error(format!(
-                "function expects {} args, got {}",
-                expected_arity,
-                args.len()
-            )));
-        }
-        let params = if args.is_empty() {
-            Rc::clone(&self.empty_params)
+    fn snapshot_params(&self, param_base: usize, param_len: usize) -> Rc<[Value]> {
+        if param_len == 0 {
+            Rc::clone(&self.empty_rc_vals)
         } else {
-            Rc::new(args)
-        };
-        let local_base = self.local_stack.len();
-        self.exec_chunk(chunk_id, params, local_base)
+            Rc::from(&self.param_stack[param_base..param_base + param_len])
+        }
     }
 
     /// Zero-Vec fast path for 1-argument callbacks (`keep`, `map`, `find`, `sort`, `group`, `any`, `all`).
@@ -799,17 +877,37 @@ impl Vm {
                         cl.arity
                     )));
                 }
+                let param_base = self.param_stack.len();
+                let param_len = cl.captured_params.len();
+                if param_len > 0 {
+                    self.param_stack.extend_from_slice(&cl.captured_params);
+                }
                 let local_base = self.local_stack.len();
-                self.local_stack.extend_from_slice(&cl.captured_locals);
+                if !cl.captured_locals.is_empty() {
+                    self.local_stack.extend_from_slice(&cl.captured_locals);
+                }
                 self.local_stack.push(Slot::Val(arg));
-                self.exec_chunk(cl.chunk_id, Rc::clone(&cl.captured_params), local_base)
+                self.exec_chunk(cl.chunk_id, param_base, param_len, local_base)
             }
-            Value::FnRef(id) if *id < 128 => self.call_intrinsic(*id, vec![arg]),
+            Value::FnRef(id) if *id < 128 => {
+                let arg_base = self.val_stack.len();
+                self.val_stack.push(arg);
+                self.call_intrinsic_stack(*id, arg_base, 1)
+            }
             Value::FnRef(id) => {
                 let Some(&chunk_id) = self.program.fn_chunks.get(id) else {
                     return Err(Signal::Error(format!("undefined function #{id}")));
                 };
-                self.call_user_chunk(chunk_id, vec![arg])
+                let expected_arity = self.program.chunks[chunk_id as usize].arity;
+                if expected_arity != 1 {
+                    return Err(Signal::Error(format!(
+                        "function expects {expected_arity} args, got 1"
+                    )));
+                }
+                let param_base = self.param_stack.len();
+                self.param_stack.push(arg);
+                let local_base = self.local_stack.len();
+                self.exec_chunk(chunk_id, param_base, 1, local_base)
             }
             other => Err(Signal::Error(format!(
                 "attempted to call non-callable value `{}`",
@@ -820,12 +918,29 @@ impl Vm {
 
     fn call_value(&mut self, target: Value, args: Vec<Value>) -> EvalResult {
         match target {
-            Value::FnRef(id) if id < 128 => self.call_intrinsic(id, args),
+            Value::FnRef(id) if id < 128 => {
+                let arg_base = self.val_stack.len();
+                let arg_len = args.len();
+                self.val_stack.extend(args);
+                self.call_intrinsic_stack(id, arg_base, arg_len)
+            }
             Value::FnRef(id) => {
                 let Some(&chunk_id) = self.program.fn_chunks.get(&id) else {
                     return Err(Signal::Error(format!("undefined function #{id}")));
                 };
-                self.call_user_chunk(chunk_id, args)
+                let expected_arity = self.program.chunks[chunk_id as usize].arity;
+                if args.len() != expected_arity as usize {
+                    return Err(Signal::Error(format!(
+                        "function expects {} args, got {}",
+                        expected_arity,
+                        args.len()
+                    )));
+                }
+                let param_base = self.param_stack.len();
+                let param_len = args.len();
+                self.param_stack.extend(args);
+                let local_base = self.local_stack.len();
+                self.exec_chunk(chunk_id, param_base, param_len, local_base)
             }
             Value::Closure(cl) => {
                 if args.len() != cl.arity as usize {
@@ -835,12 +950,19 @@ impl Vm {
                         args.len()
                     )));
                 }
+                let param_base = self.param_stack.len();
+                let param_len = cl.captured_params.len();
+                if param_len > 0 {
+                    self.param_stack.extend_from_slice(&cl.captured_params);
+                }
                 let local_base = self.local_stack.len();
-                self.local_stack.extend_from_slice(&cl.captured_locals);
+                if !cl.captured_locals.is_empty() {
+                    self.local_stack.extend_from_slice(&cl.captured_locals);
+                }
                 for a in args {
                     self.local_stack.push(Slot::Val(a));
                 }
-                self.exec_chunk(cl.chunk_id, Rc::clone(&cl.captured_params), local_base)
+                self.exec_chunk(cl.chunk_id, param_base, param_len, local_base)
             }
             other => Err(Signal::Error(format!(
                 "attempted to call non-callable value `{}`",
@@ -853,13 +975,29 @@ impl Vm {
     // Tier 2 Flat Linear Bytecode Execution Loop (persistent reusable stacks)
     // =========================================================================
 
+    #[inline]
     fn exec_chunk(
         &mut self,
         chunk_id: u32,
-        params: Rc<Vec<Value>>,
+        param_base: usize,
+        param_len: usize,
         local_base: usize,
     ) -> EvalResult {
         let prog = Rc::clone(&self.program);
+        self.exec_chunk_with(&prog, chunk_id, param_base, param_len, local_base, local_base, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_chunk_with(
+        &mut self,
+        prog: &BytecodeProgram,
+        chunk_id: u32,
+        param_base: usize,
+        param_len: usize,
+        local_base: usize,
+        local_restore: usize,
+        restore_params: bool,
+    ) -> EvalResult {
         let chunk = &prog.chunks[chunk_id as usize];
         let code = &chunk.code;
 
@@ -877,7 +1015,7 @@ impl Vm {
                     let (handler_ip, s_len, l_len, i_len, d_len) = self.try_stack.pop().unwrap();
                     let caught = match sig {
                         Signal::Throw(v) => v,
-                        Signal::Error(msg) => Value::Str(msg),
+                        Signal::Error(msg) => Value::Str(Rc::from(msg)),
                     };
                     self.val_stack.truncate(s_len);
                     self.local_stack.truncate(l_len);
@@ -893,11 +1031,16 @@ impl Vm {
                     continue;
                 } else {
                     self.val_stack.truncate(stack_base);
-                    self.local_stack.truncate(local_base);
+                    if restore_params {
+                        self.param_stack.truncate(param_base);
+                    }
+                    self.local_stack.truncate(local_restore);
                     self.iter_stack.truncate(iter_base);
                     self.try_stack.truncate(try_base);
                     self.defer_scopes.truncate(defer_scope_base);
-                    self.run_defers_from(fn_defer_base);
+                    if self.defers.len() > fn_defer_base {
+                        self.run_defers_from(fn_defer_base);
+                    }
                     return Err(sig);
                 }
             }};
@@ -913,21 +1056,24 @@ impl Vm {
                 Inst::PushFloat(f) => self.val_stack.push(Value::Float(*f)),
                 Inst::PushStr(sid) => {
                     let s = self
-                        .module
-                        .tables
-                        .strs
+                        .str_pool
                         .get(*sid as usize)
-                        .cloned()
-                        .unwrap_or_default();
+                        .map(Rc::clone)
+                        .unwrap_or_else(|| Rc::from(""));
                     self.val_stack.push(Value::Str(s));
                 }
                 Inst::PushFn(id) => self.val_stack.push(Value::FnRef(*id)),
                 Inst::PushType(id) => self.val_stack.push(Value::TypeRef(*id)),
 
-                Inst::LoadParam(i) => match params.get(*i as usize) {
-                    Some(v) => self.val_stack.push(v.clone()),
-                    None => unwind_or_err!(Signal::Error(format!("param %{i} out of bounds"))),
-                },
+                Inst::LoadParam(i) => {
+                    let idx = *i as usize;
+                    if idx < param_len {
+                        self.val_stack
+                            .push(self.param_stack[param_base + idx].clone());
+                    } else {
+                        unwind_or_err!(Signal::Error(format!("param %{i} out of bounds")));
+                    }
+                }
                 Inst::LoadLocal(d) => {
                     let idx = self.local_stack.len().wrapping_sub(1 + *d as usize);
                     if idx >= local_base {
@@ -975,46 +1121,145 @@ impl Vm {
                 }
 
                 Inst::MakeClosure(cid, arity) => {
+                    let captured_params = self.snapshot_params(param_base, param_len);
                     self.val_stack.push(Value::Closure(Rc::new(ClosureObj {
                         chunk_id: *cid,
                         arity: *arity,
-                        captured_params: Rc::clone(&params),
+                        captured_params,
                         captured_locals: self.local_stack[local_base..].to_vec(),
                     })));
                 }
                 Inst::CallIntrinsic(id, n) => {
-                    let start = self.val_stack.len() - *n as usize;
-                    let args: Vec<Value> = self.val_stack.drain(start..).collect();
-                    match self.call_intrinsic(*id, args) {
+                    let arg_len = *n as usize;
+                    let arg_base = self.val_stack.len() - arg_len;
+                    match self.call_intrinsic_stack(*id, arg_base, arg_len) {
                         Ok(v) => self.val_stack.push(v),
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
                 Inst::CallUserFn(cid, n) => {
-                    let start = self.val_stack.len() - *n as usize;
-                    let args: Vec<Value> = self.val_stack.drain(start..).collect();
-                    match self.call_user_chunk(*cid, args) {
+                    let n = *n as usize;
+                    let expected_arity = prog.chunks[*cid as usize].arity as usize;
+                    if n != expected_arity {
+                        unwind_or_err!(Signal::Error(format!(
+                            "function expects {expected_arity} args, got {n}"
+                        )));
+                    }
+                    let start = self.val_stack.len() - n;
+                    let callee_param_base = self.param_stack.len();
+                    self.param_stack.extend(self.val_stack.drain(start..));
+                    let callee_local_base = self.local_stack.len();
+                    match self.exec_chunk_with(
+                        prog,
+                        *cid,
+                        callee_param_base,
+                        n,
+                        callee_local_base,
+                        callee_local_base,
+                        true,
+                    ) {
                         Ok(v) => self.val_stack.push(v),
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
                 Inst::Call(n) => {
-                    let start = self.val_stack.len() - *n as usize;
-                    let args: Vec<Value> = self.val_stack.drain(start..).collect();
-                    let target = self.val_stack.pop().unwrap();
-                    match self.call_value(target, args) {
+                    let n = *n as usize;
+                    let start = self.val_stack.len() - n;
+                    let target = self.val_stack[start - 1].clone();
+                    let res = match target {
+                        Value::FnRef(id) if id < 128 => {
+                            let r = self.call_intrinsic_stack(id, start, n);
+                            self.val_stack.pop(); // pop target
+                            r
+                        }
+                        Value::FnRef(id) => {
+                            if let Some(&cid) = prog.fn_chunks.get(&id) {
+                                let expected = prog.chunks[cid as usize].arity as usize;
+                                if n != expected {
+                                    self.val_stack.truncate(start - 1);
+                                    Err(Signal::Error(format!(
+                                        "function expects {expected} args, got {n}"
+                                    )))
+                                } else {
+                                    let pbase = self.param_stack.len();
+                                    self.param_stack.extend(self.val_stack.drain(start..));
+                                    self.val_stack.pop(); // pop target
+                                    let lbase = self.local_stack.len();
+                                    self.exec_chunk_with(prog, cid, pbase, n, lbase, lbase, true)
+                                }
+                            } else {
+                                self.val_stack.truncate(start - 1);
+                                Err(Signal::Error(format!("undefined function #{id}")))
+                            }
+                        }
+                        Value::Closure(cl) => {
+                            if n != cl.arity as usize {
+                                self.val_stack.truncate(start - 1);
+                                Err(Signal::Error(format!(
+                                    "closure expects {} args, got {n}",
+                                    cl.arity
+                                )))
+                            } else {
+                                let pbase = self.param_stack.len();
+                                let plen = cl.captured_params.len();
+                                if plen > 0 {
+                                    self.param_stack.extend_from_slice(&cl.captured_params);
+                                }
+                                let lbase = self.local_stack.len();
+                                if !cl.captured_locals.is_empty() {
+                                    self.local_stack.extend_from_slice(&cl.captured_locals);
+                                }
+                                for a in self.val_stack.drain(start..) {
+                                    self.local_stack.push(Slot::Val(a));
+                                }
+                                self.val_stack.pop(); // pop target
+                                self.exec_chunk_with(
+                                    prog,
+                                    cl.chunk_id,
+                                    pbase,
+                                    plen,
+                                    lbase,
+                                    lbase,
+                                    true,
+                                )
+                            }
+                        }
+                        other => {
+                            self.val_stack.truncate(start - 1);
+                            Err(Signal::Error(format!(
+                                "attempted to call non-callable value `{}`",
+                                other.format_with_tables(&self.module.tables)
+                            )))
+                        }
+                    };
+                    match res {
                         Ok(v) => self.val_stack.push(v),
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
                 Inst::Ret => {
                     let ret_val = self.val_stack.pop().unwrap_or(Value::None);
-                    self.val_stack.truncate(stack_base);
-                    self.local_stack.truncate(local_base);
-                    self.iter_stack.truncate(iter_base);
-                    self.try_stack.truncate(try_base);
-                    self.defer_scopes.truncate(defer_scope_base);
-                    self.run_defers_from(fn_defer_base);
+                    if self.val_stack.len() != stack_base {
+                        self.val_stack.truncate(stack_base);
+                    }
+                    if restore_params && self.param_stack.len() != param_base {
+                        self.param_stack.truncate(param_base);
+                    }
+                    if self.local_stack.len() != local_restore {
+                        self.local_stack.truncate(local_restore);
+                    }
+                    if self.iter_stack.len() != iter_base {
+                        self.iter_stack.truncate(iter_base);
+                    }
+                    if self.try_stack.len() != try_base {
+                        self.try_stack.truncate(try_base);
+                    }
+                    if self.defer_scopes.len() != defer_scope_base {
+                        self.defer_scopes.truncate(defer_scope_base);
+                    }
+                    if self.defers.len() > fn_defer_base {
+                        self.run_defers_from(fn_defer_base);
+                    }
                     return Ok(ret_val);
                 }
 
@@ -1052,13 +1297,11 @@ impl Vm {
                         Pat::Float(f) => val.structural_eq(&Value::Float(*f)),
                         Pat::Str(sid) => {
                             let s = self
-                                .module
-                                .tables
-                                .strs
+                                .str_pool
                                 .get(*sid as usize)
-                                .map(String::as_str)
+                                .map(Rc::as_ref)
                                 .unwrap_or("");
-                            matches!(val, Value::Str(vs) if vs == s)
+                            matches!(val, Value::Str(vs) if vs.as_ref() == s)
                         }
                         Pat::Type(tid) => value_matches_type(val, *tid, &self.module.tables),
                     };
@@ -1071,12 +1314,12 @@ impl Vm {
                     let iter_val = self.val_stack.pop().unwrap();
                     let state = match iter_val {
                         Value::Range(a, b) => IterState::Range(a, b),
-                        Value::List(l) => IterState::Vec {
-                            items: l.borrow().clone(),
-                            idx: 0,
-                        },
+                        Value::List(l) => IterState::List { list: l, idx: 0 },
                         Value::Str(s) => IterState::Vec {
-                            items: s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                            items: s
+                                .chars()
+                                .map(|c| Value::Str(Rc::from(c.to_string())))
+                                .collect(),
                             idx: 0,
                         },
                         Value::Dict(d) => IterState::Vec {
@@ -1092,7 +1335,7 @@ impl Vm {
                                         .tables
                                         .keys
                                         .get(*k as usize)
-                                        .map(|s| Value::Str(s.clone()))
+                                        .map(|s| Value::Str(Rc::from(s.as_str())))
                                 })
                                 .collect(),
                             idx: 0,
@@ -1132,9 +1375,10 @@ impl Vm {
                     unwind_or_err!(Signal::Throw(v));
                 }
                 Inst::PushDefer(cid) => {
+                    let captured_params = self.snapshot_params(param_base, param_len);
                     self.defers.push(DeferEntry {
                         chunk_id: *cid,
-                        params: Rc::clone(&params),
+                        params: captured_params,
                         locals: self.local_stack[local_base..].to_vec(),
                     });
                 }
@@ -1195,7 +1439,7 @@ impl Vm {
                         let fa = as_f64(&a)?;
                         let fb = as_f64(&b)?;
                         if fb == 0.0 {
-                            Err(Signal::Throw(Value::Str("division by zero".to_string())))
+                            Err(Signal::Throw(Value::Str(Rc::from("division by zero"))))
                         } else {
                             Ok(Value::Float(fa / fb))
                         }
@@ -1212,9 +1456,9 @@ impl Vm {
                         let ia = as_i64(&a)?;
                         let ib = as_i64(&b)?;
                         if ib == 0 {
-                            Err(Signal::Throw(Value::Str(
-                                "integer division by zero".to_string(),
-                            )))
+                            Err(Signal::Throw(Value::Str(Rc::from(
+                                "integer division by zero",
+                            ))))
                         } else {
                             Ok(Value::Int(ia / ib))
                         }
@@ -1232,7 +1476,7 @@ impl Vm {
                         b,
                         |x, y| {
                             if y == 0 {
-                                Err(Signal::Throw(Value::Str("modulo by zero".to_string())))
+                                Err(Signal::Throw(Value::Str(Rc::from("modulo by zero"))))
                             } else {
                                 Ok(Value::Int(x % y))
                             }
@@ -1460,16 +1704,14 @@ impl Vm {
                         (Value::Str(s), Value::Int(i)) => {
                             let chars: Vec<char> = s.chars().collect();
                             resolve_index(i, chars.len())
-                                .map(|ui| Value::Str(chars[ui].to_string()))
+                                .map(|ui| Value::Str(Rc::from(chars[ui].to_string())))
                                 .unwrap_or(Value::None)
                         }
                         (Value::Dict(d), key) => {
                             d.borrow().get(&key).cloned().unwrap_or(Value::None)
                         }
                         (Value::Rec(r), Value::Str(key)) => self
-                            .module
-                            .tables
-                            .lookup_key(&key)
+                            .lookup_key_cached(&key)
                             .and_then(|kid| {
                                 r.borrow()
                                     .iter()
@@ -1544,7 +1786,7 @@ impl Vm {
                             _ => false,
                         },
                         Value::Str(s) => match item {
-                            Value::Str(sub) => s.contains(&sub),
+                            Value::Str(sub) => s.contains(sub.as_ref()),
                             _ => false,
                         },
                         Value::Range(a, b) => match item {
@@ -1590,8 +1832,8 @@ impl Vm {
                             let len = chars.len() as i64;
                             let s = clamp_slice_idx(start, len);
                             let e = clamp_slice_idx(end, len).max(s);
-                            self.val_stack
-                                .push(Value::Str(chars[s..e].iter().collect()));
+                            let sliced: String = chars[s..e].iter().collect();
+                            self.val_stack.push(Value::Str(Rc::from(sliced)));
                         }
                         _ => unwind_or_err!(Signal::Error(
                             "<SLICE> requires list or string".to_string()
@@ -1602,9 +1844,12 @@ impl Vm {
                     let start = self.val_stack.len() - *n as usize;
                     let mut out = String::new();
                     for v in self.val_stack.drain(start..) {
-                        out.push_str(&v.format_with_tables(&self.module.tables));
+                        match &v {
+                            Value::Str(s) => out.push_str(s),
+                            _ => out.push_str(&v.format_with_tables(&self.module.tables)),
+                        }
                     }
-                    self.val_stack.push(Value::Str(out));
+                    self.val_stack.push(Value::Str(Rc::from(out)));
                 }
                 Inst::Say => {
                     let v = self.val_stack.pop().unwrap();
@@ -1632,205 +1877,230 @@ impl Vm {
     // Standard Library Intrinsics (#0..=#99)
     // =========================================================================
 
-    fn call_intrinsic(&mut self, id: u16, args: Vec<Value>) -> EvalResult {
-        match id {
-            // #0 int
-            0 => {
-                let v = args.first().cloned().unwrap_or(Value::None);
-                Ok(match v {
-                    Value::Int(i) => Value::Int(i),
-                    Value::Float(f) => Value::Int(f as i64),
-                    Value::Bool(b) => Value::Int(if b { 1 } else { 0 }),
-                    Value::Str(s) => s.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::None),
-                    _ => Value::None,
-                })
+    /// Run a unary callback across `items`, hoisting closure capture setup and
+    /// `Rc::clone(&self.program)` ONCE outside the loop (eliminates per-item capture copies).
+    #[inline]
+    fn for_each_unary_hoisted<T, F>(
+        &mut self,
+        target: &Value,
+        items: Vec<Value>,
+        mut on_item: F,
+    ) -> Result<Option<T>, Signal>
+    where
+        F: FnMut(Value, Value) -> Option<T>,
+    {
+        if let Value::Closure(cl) = target {
+            if cl.arity != 1 {
+                return Err(Signal::Error(format!(
+                    "closure expects {} args, got 1",
+                    cl.arity
+                )));
             }
-            // #1 float
-            1 => {
-                let v = args.first().cloned().unwrap_or(Value::None);
-                Ok(match v {
-                    Value::Float(f) => Value::Float(f),
-                    Value::Int(i) => Value::Float(i as f64),
-                    Value::Str(s) => s.trim().parse::<f64>().map(Value::Float).unwrap_or(Value::None),
-                    _ => Value::None,
-                })
+            let prog = Rc::clone(&self.program);
+            let param_base = self.param_stack.len();
+            let param_len = cl.captured_params.len();
+            if param_len > 0 {
+                self.param_stack.extend_from_slice(&cl.captured_params);
             }
-            // #2 str
-            2 => {
-                let v = args.first().cloned().unwrap_or(Value::None);
-                Ok(Value::Str(v.format_with_tables(&self.module.tables)))
+            let local_base = self.local_stack.len();
+            if !cl.captured_locals.is_empty() {
+                self.local_stack.extend_from_slice(&cl.captured_locals);
             }
-            // #3 bool
-            3 => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
-            // #4 type
-            4 => {
-                let v = args.first().cloned().unwrap_or(Value::None);
-                Ok(Value::TypeRef(v.type_id()))
-            }
-            // #5 abs
-            5 => match args.first() {
-                Some(Value::Int(i)) => Ok(Value::Int(i.abs())),
-                Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
-                _ => Err(Signal::Error("abs expects a number".to_string())),
-            },
-            // #6 min
-            6 => {
-                if args.len() == 1
-                    && let Value::List(l) = &args[0]
-                {
-                    let items = l.borrow();
-                    let mut best = items.first().cloned().unwrap_or(Value::None);
-                    for x in items.iter().skip(1) {
-                        if compare_values(x, &best)?.is_lt() {
-                            best = x.clone();
-                        }
-                    }
-                    return Ok(best);
-                }
-                let mut iter = args.into_iter();
-                let mut best = iter.next().unwrap_or(Value::None);
-                for x in iter {
-                    if compare_values(&x, &best)?.is_lt() {
-                        best = x;
-                    }
-                }
-                Ok(best)
-            }
-            // #7 max
-            7 => {
-                if args.len() == 1
-                    && let Value::List(l) = &args[0]
-                {
-                    let items = l.borrow();
-                    let mut best = items.first().cloned().unwrap_or(Value::None);
-                    for x in items.iter().skip(1) {
-                        if compare_values(x, &best)?.is_gt() {
-                            best = x.clone();
-                        }
-                    }
-                    return Ok(best);
-                }
-                let mut iter = args.into_iter();
-                let mut best = iter.next().unwrap_or(Value::None);
-                for x in iter {
-                    if compare_values(&x, &best)?.is_gt() {
-                        best = x;
-                    }
-                }
-                Ok(best)
-            }
-            // #8 round
-            8 => Ok(Value::Int(
-                as_f64(args.first().unwrap_or(&Value::Int(0)))?.round() as i64,
-            )),
-            // #9 floor
-            9 => Ok(Value::Int(
-                as_f64(args.first().unwrap_or(&Value::Int(0)))?.floor() as i64,
-            )),
-            // #10 ceil
-            10 => Ok(Value::Int(
-                as_f64(args.first().unwrap_or(&Value::Int(0)))?.ceil() as i64,
-            )),
-            // #11 sqrt
-            11 => Ok(Value::Float(
-                as_f64(args.first().unwrap_or(&Value::Int(0)))?.sqrt(),
-            )),
-            // #12 clamp(x, lo, hi)
-            12 => {
-                let x = args.first().cloned().unwrap_or(Value::Int(0));
-                let lo = args.get(1).cloned().unwrap_or(Value::Int(0));
-                let hi = args.get(2).cloned().unwrap_or(Value::Int(0));
-                if compare_values(&x, &lo)?.is_lt() {
-                    Ok(lo)
-                } else if compare_values(&x, &hi)?.is_gt() {
-                    Ok(hi)
-                } else {
-                    Ok(x)
-                }
-            }
+            let local_restore = self.local_stack.len();
+            let cid = cl.chunk_id;
 
+            let mut out = Ok(None);
+            for item in items {
+                self.local_stack.push(Slot::Val(item.clone()));
+                match self.exec_chunk_with(
+                    &prog,
+                    cid,
+                    param_base,
+                    param_len,
+                    local_base,
+                    local_restore,
+                    false,
+                ) {
+                    Ok(res) => {
+                        if let Some(early) = on_item(item, res) {
+                            out = Ok(Some(early));
+                            break;
+                        }
+                    }
+                    Err(sig) => {
+                        out = Err(sig);
+                        break;
+                    }
+                }
+            }
+            self.param_stack.truncate(param_base);
+            self.local_stack.truncate(local_base);
+            return out;
+        }
+        for item in items {
+            let res = self.call_unary(target, item.clone())?;
+            if let Some(early) = on_item(item, res) {
+                return Ok(Some(early));
+            }
+        }
+        Ok(None)
+    }
+
+    fn call_intrinsic_stack(&mut self, id: u16, arg_base: usize, arg_len: usize) -> EvalResult {
+        // Higher-order / reentrant intrinsics pop their arguments off `self.val_stack`
+        // BEFORE invoking callbacks so nested calls see a clean stack top.
+        match id {
             // #16 keep (filter)
             16 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let pred = args.get(1).cloned().unwrap_or(Value::None);
-                let mut out = Vec::new();
-                for item in items {
-                    if self.call_unary(&pred, item.clone())?.is_truthy() {
+                let pred = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
+                let mut out = Vec::with_capacity(items.len() / 2);
+                self.for_each_unary_hoisted(&pred, items, |item, res| -> Option<()> {
+                    if res.is_truthy() {
                         out.push(item);
                     }
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                    None
+                })?;
+                return Ok(Value::List(Rc::new(RefCell::new(out))));
             }
             // #17 map
             17 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let func = args.get(1).cloned().unwrap_or(Value::None);
+                let func = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.call_unary(&func, item)?);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                self.for_each_unary_hoisted(&func, items, |_item, res| -> Option<()> {
+                    out.push(res);
+                    None
+                })?;
+                return Ok(Value::List(Rc::new(RefCell::new(out))));
             }
             // #18 find
             18 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let pred = args.get(1).cloned().unwrap_or(Value::None);
-                for item in items {
-                    if self.call_unary(&pred, item.clone())?.is_truthy() {
-                        return Ok(item);
-                    }
-                }
-                Ok(Value::None)
+                let pred = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
+                let found = self.for_each_unary_hoisted(&pred, items, |item, res| {
+                    if res.is_truthy() { Some(item) } else { None }
+                })?;
+                return Ok(found.unwrap_or(Value::None));
             }
             // #19 fold
             19 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let mut acc = args.get(1).cloned().unwrap_or(Value::None);
-                let func = args.get(2).cloned().unwrap_or(Value::None);
+                let func = if arg_len >= 3 {
+                    self.val_stack[arg_base + 2].clone()
+                } else {
+                    Value::None
+                };
+                let mut acc = if arg_len >= 2 {
+                    std::mem::replace(&mut self.val_stack[arg_base + 1], Value::None)
+                } else {
+                    Value::None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
                 for item in items {
                     acc = self.call_value(func.clone(), vec![acc, item])?;
                 }
-                Ok(acc)
+                return Ok(acc);
             }
             // #20 any
             20 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let pred = args.get(1).cloned();
-                for item in items {
-                    let ok = match &pred {
-                        Some(f) => self.call_unary(f, item)?.is_truthy(),
-                        None => item.is_truthy(),
-                    };
-                    if ok {
-                        return Ok(Value::Bool(true));
-                    }
+                let pred = if arg_len >= 2 {
+                    Some(self.val_stack[arg_base + 1].clone())
+                } else {
+                    None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
+                if let Some(f) = pred {
+                    let hit = self.for_each_unary_hoisted(&f, items, |_item, res| {
+                        if res.is_truthy() { Some(true) } else { None }
+                    })?;
+                    return Ok(Value::Bool(hit.unwrap_or(false)));
                 }
-                Ok(Value::Bool(false))
+                return Ok(Value::Bool(items.iter().any(Value::is_truthy)));
             }
             // #21 all
             21 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let pred = args.get(1).cloned();
-                for item in items {
-                    let ok = match &pred {
-                        Some(f) => self.call_unary(f, item)?.is_truthy(),
-                        None => item.is_truthy(),
-                    };
-                    if !ok {
-                        return Ok(Value::Bool(false));
-                    }
+                let pred = if arg_len >= 2 {
+                    Some(self.val_stack[arg_base + 1].clone())
+                } else {
+                    None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
+                if let Some(f) = pred {
+                    let miss = self.for_each_unary_hoisted(&f, items, |_item, res| {
+                        if !res.is_truthy() { Some(false) } else { None }
+                    })?;
+                    return Ok(Value::Bool(miss.unwrap_or(true)));
                 }
-                Ok(Value::Bool(true))
+                return Ok(Value::Bool(items.iter().all(Value::is_truthy)));
             }
             // #22 sort
             22 => {
-                let mut items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                if let Some(key_fn) = args.get(1).cloned() {
+                let key_fn = if arg_len >= 2 {
+                    Some(self.val_stack[arg_base + 1].clone())
+                } else {
+                    None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let mut items = collect_iterable(col)?;
+                if let Some(kf) = key_fn {
                     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
-                    for item in items {
-                        let k = self.call_unary(&key_fn, item.clone())?;
+                    self.for_each_unary_hoisted(&kf, items, |item, k| -> Option<()> {
                         keyed.push((k, item));
-                    }
+                        None
+                    })?;
                     keyed.sort_by(|(a, _), (b, _)| {
                         compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
                     });
@@ -1840,220 +2110,521 @@ impl Vm {
                         compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
                     });
                 }
-                Ok(Value::List(Rc::new(RefCell::new(items))))
+                return Ok(Value::List(Rc::new(RefCell::new(items))));
             }
-            // #23 group (O(1) per item via OrderedDict!)
+            // #23 group (O(1) per item via FxHashMap OrderedDict + hoisted closure!)
             23 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let key_fn = args.get(1).cloned().unwrap_or(Value::None);
+                let key_fn = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::None
+                };
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let items = collect_iterable(col)?;
                 let mut groups = OrderedDict::new();
-                for item in items {
-                    let k = self.call_unary(&key_fn, item.clone())?;
+                self.for_each_unary_hoisted(&key_fn, items, |item, k| -> Option<()> {
                     if let Some(Value::List(bucket)) = groups.get(&k) {
                         bucket.borrow_mut().push(item);
                     } else {
                         groups.set(k, Value::List(Rc::new(RefCell::new(vec![item]))));
                     }
-                }
-                Ok(Value::Dict(Rc::new(RefCell::new(groups))))
+                    None
+                })?;
+                return Ok(Value::Dict(Rc::new(RefCell::new(groups))));
             }
-            // #24 sum
-            24 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let mut is_float = false;
-                let mut int_acc: i64 = 0;
-                let mut flt_acc: f64 = 0.0;
-                for item in items {
-                    match item {
-                        Value::Int(i) => {
-                            if is_float {
-                                flt_acc += i as f64;
-                            } else {
-                                int_acc += i;
-                            }
+            // #53 http.listen (reentrant via HTTP handler dispatch)
+            53 => {
+                let (host, port) = {
+                    let args = &self.val_stack[arg_base..arg_base + arg_len];
+                    match args {
+                        [Value::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
+                        [Value::Str(h), Value::Int(p)] => (h.to_string(), *p as u16),
+                        [_, Value::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
+                        [_, Value::Str(h), Value::Int(p)] => (h.to_string(), *p as u16),
+                        _ => {
+                            self.val_stack.truncate(arg_base);
+                            return Err(Signal::Error(
+                                "http.listen expects (port) or (host, port)".to_string(),
+                            ));
                         }
-                        Value::Float(f) => {
-                            if !is_float {
-                                flt_acc = int_acc as f64;
-                                is_float = true;
-                            }
-                            flt_acc += f;
-                        }
-                        _ => return Err(Signal::Error("sum requires numeric elements".to_string())),
                     }
-                }
-                Ok(if is_float {
-                    Value::Float(flt_acc)
+                };
+                self.val_stack.truncate(arg_base);
+                self.serve_http(&host, port)
+                    .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))?;
+                return Ok(Value::None);
+            }
+            // #80 task.all
+            80 => {
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
                 } else {
-                    Value::Int(int_acc)
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let tasks = collect_iterable(col)?;
+                let mut results = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    results.push(self.call_value(task, vec![])?);
+                }
+                return Ok(Value::List(Rc::new(RefCell::new(results))));
+            }
+            // #81 task.race
+            81 => {
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let tasks = collect_iterable(col)?;
+                if let Some(first) = tasks.into_iter().next() {
+                    return self.call_value(first, vec![]);
+                }
+                return Ok(Value::None);
+            }
+            _ => {}
+        }
+
+        // Non-reentrant intrinsics read `&self.val_stack[arg_base..]` in place with ZERO `Vec` alloc!
+        let result: EvalResult = match id {
+            // #0 int
+            0 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                Ok(match args.first() {
+                    Some(Value::Int(i)) => Value::Int(*i),
+                    Some(Value::Float(f)) => Value::Int(*f as i64),
+                    Some(Value::Bool(b)) => Value::Int(if *b { 1 } else { 0 }),
+                    Some(Value::Str(s)) => s.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::None),
+                    _ => Value::None,
                 })
+            }
+            // #1 float
+            1 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                Ok(match args.first() {
+                    Some(Value::Float(f)) => Value::Float(*f),
+                    Some(Value::Int(i)) => Value::Float(*i as f64),
+                    Some(Value::Str(s)) => s.trim().parse::<f64>().map(Value::Float).unwrap_or(Value::None),
+                    _ => Value::None,
+                })
+            }
+            // #2 str (zero-alloc fast path when already Value::Str!)
+            2 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::Str(s)) => Ok(Value::Str(Rc::clone(s))),
+                    Some(v) => Ok(Value::Str(Rc::from(v.format_with_tables(&self.module.tables)))),
+                    None => Ok(Value::Str(Rc::from("none"))),
+                }
+            }
+            // #3 bool
+            3 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                Ok(Value::Bool(args.first().is_some_and(Value::is_truthy)))
+            }
+            // #4 type
+            4 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                Ok(Value::TypeRef(
+                    args.first().map(Value::type_id).unwrap_or(TYPE_NONE),
+                ))
+            }
+            // #5 abs
+            5 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::Int(i)) => Ok(Value::Int(i.abs())),
+                    Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
+                    _ => Err(Signal::Error("abs expects a number".to_string())),
+                }
+            }
+            // #6 min (borrows list directly, zero clone)
+            6 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                if args.len() == 1
+                    && let Value::List(l) = &args[0]
+                {
+                    let items = l.borrow();
+                    let mut best = items.first().cloned().unwrap_or(Value::None);
+                    let mut err = None;
+                    for x in items.iter().skip(1) {
+                        match compare_values(x, &best) {
+                            Ok(ord) if ord.is_lt() => best = x.clone(),
+                            Ok(_) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = err { Err(e) } else { Ok(best) }
+                } else {
+                    let mut best = args.first().cloned().unwrap_or(Value::None);
+                    let mut err = None;
+                    for x in args.iter().skip(1) {
+                        match compare_values(x, &best) {
+                            Ok(ord) if ord.is_lt() => best = x.clone(),
+                            Ok(_) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = err { Err(e) } else { Ok(best) }
+                }
+            }
+            // #7 max (borrows list directly, zero clone)
+            7 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                if args.len() == 1
+                    && let Value::List(l) = &args[0]
+                {
+                    let items = l.borrow();
+                    let mut best = items.first().cloned().unwrap_or(Value::None);
+                    let mut err = None;
+                    for x in items.iter().skip(1) {
+                        match compare_values(x, &best) {
+                            Ok(ord) if ord.is_gt() => best = x.clone(),
+                            Ok(_) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = err { Err(e) } else { Ok(best) }
+                } else {
+                    let mut best = args.first().cloned().unwrap_or(Value::None);
+                    let mut err = None;
+                    for x in args.iter().skip(1) {
+                        match compare_values(x, &best) {
+                            Ok(ord) if ord.is_gt() => best = x.clone(),
+                            Ok(_) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = err { Err(e) } else { Ok(best) }
+                }
+            }
+            // #8 round
+            8 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Int(f.round() as i64))
+            }
+            // #9 floor
+            9 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Int(f.floor() as i64))
+            }
+            // #10 ceil
+            10 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Int(f.ceil() as i64))
+            }
+            // #11 sqrt
+            11 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Float(f.sqrt()))
+            }
+            // #12 clamp(x, lo, hi)
+            12 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let x = args.first().unwrap_or(&Value::Int(0));
+                let lo = args.get(1).unwrap_or(&Value::Int(0));
+                let hi = args.get(2).unwrap_or(&Value::Int(0));
+                match (compare_values(x, lo), compare_values(x, hi)) {
+                    (Ok(o), _) if o.is_lt() => Ok(lo.clone()),
+                    (_, Ok(o)) if o.is_gt() => Ok(hi.clone()),
+                    (Ok(_), Ok(_)) => Ok(x.clone()),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            // #24 sum (borrows list directly, zero clone!)
+            24 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::List(l)) => {
+                        let items = l.borrow();
+                        sum_slice(&items)
+                    }
+                    Some(Value::Range(a, b)) => {
+                        let n = (*b - *a).max(0);
+                        Ok(Value::Int(n * (*a + *b - 1) / 2))
+                    }
+                    _ => Err(Signal::Error("expected list or range".to_string())),
+                }
             }
             // #25 uniq (O(N) via HashSet for primitive values)
             25 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let mut seen: HashSet<DictKey> = HashSet::with_capacity(items.len());
-                let mut out: Vec<Value> = Vec::new();
-                for item in items {
-                    if let Some(dk) = DictKey::from_value(&item) {
-                        if seen.insert(dk) {
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                collect_iterable(col).map(|items| {
+                    let mut seen: HashSet<DictKey> = HashSet::with_capacity(items.len());
+                    let mut out: Vec<Value> = Vec::new();
+                    for item in items {
+                        if let Some(dk) = DictKey::from_value(&item) {
+                            if seen.insert(dk) {
+                                out.push(item);
+                            }
+                        } else if !out.iter().any(|x| x.structural_eq(&item)) {
                             out.push(item);
                         }
-                    } else if !out.iter().any(|x| x.structural_eq(&item)) {
-                        out.push(item);
                     }
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                    Value::List(Rc::new(RefCell::new(out)))
+                })
             }
-            // #26 take
+            // #26 take (borrows list directly!)
             26 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let n = as_i64(args.get(1).unwrap_or(&Value::Int(0)))?.max(0) as usize;
-                Ok(Value::List(Rc::new(RefCell::new(
-                    items.into_iter().take(n).collect(),
-                ))))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_i64(args.get(1).unwrap_or(&Value::Int(0))).and_then(|n_raw| {
+                    let n = n_raw.max(0) as usize;
+                    match args.first() {
+                        Some(Value::List(l)) => {
+                            let items = l.borrow();
+                            let k = n.min(items.len());
+                            Ok(Value::List(Rc::new(RefCell::new(items[..k].to_vec()))))
+                        }
+                        Some(other) => {
+                            let items = collect_iterable(other.clone())?;
+                            Ok(Value::List(Rc::new(RefCell::new(
+                                items.into_iter().take(n).collect(),
+                            ))))
+                        }
+                        None => Err(Signal::Error("expected list or range".to_string())),
+                    }
+                })
             }
-            // #27 drop
+            // #27 drop (borrows list directly!)
             27 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let n = as_i64(args.get(1).unwrap_or(&Value::Int(0)))?.max(0) as usize;
-                Ok(Value::List(Rc::new(RefCell::new(
-                    items.into_iter().skip(n).collect(),
-                ))))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_i64(args.get(1).unwrap_or(&Value::Int(0))).and_then(|n_raw| {
+                    let n = n_raw.max(0) as usize;
+                    match args.first() {
+                        Some(Value::List(l)) => {
+                            let items = l.borrow();
+                            let s = n.min(items.len());
+                            Ok(Value::List(Rc::new(RefCell::new(items[s..].to_vec()))))
+                        }
+                        Some(other) => {
+                            let items = collect_iterable(other.clone())?;
+                            Ok(Value::List(Rc::new(RefCell::new(
+                                items.into_iter().skip(n).collect(),
+                            ))))
+                        }
+                        None => Err(Signal::Error("expected list or range".to_string())),
+                    }
+                })
             }
             // #28 concat
             28 => {
                 let mut out = Vec::new();
-                if args.len() == 1 {
-                    let outer = collect_iterable(args[0].clone())?;
-                    for item in outer {
-                        match item {
-                            Value::List(l) => out.extend(l.borrow().iter().cloned()),
-                            Value::Range(a, b) => out.extend((a..b).map(Value::Int)),
-                            other => out.push(other),
+                if arg_len == 1 {
+                    let col = std::mem::replace(&mut self.val_stack[arg_base], Value::None);
+                    collect_iterable(col).map(|outer| {
+                        for item in outer {
+                            match item {
+                                Value::List(l) => out.extend(l.borrow().iter().cloned()),
+                                Value::Range(a, b) => out.extend((a..b).map(Value::Int)),
+                                other => out.push(other),
+                            }
+                        }
+                        Value::List(Rc::new(RefCell::new(out)))
+                    })
+                } else {
+                    let mut err = None;
+                    for i in 0..arg_len {
+                        let v = std::mem::replace(&mut self.val_stack[arg_base + i], Value::None);
+                        match collect_iterable(v) {
+                            Ok(items) => out.extend(items),
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
                         }
                     }
-                } else {
-                    for arg in args {
-                        out.extend(collect_iterable(arg)?);
+                    if let Some(e) = err {
+                        Err(e)
+                    } else {
+                        Ok(Value::List(Rc::new(RefCell::new(out))))
                     }
                 }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
             }
             // #29 rev (reverse list or string)
-            29 => match args.first().cloned().unwrap_or(Value::None) {
-                Value::Str(s) => Ok(Value::Str(s.chars().rev().collect())),
-                other => {
-                    let mut items = collect_iterable(other)?;
-                    items.reverse();
-                    Ok(Value::List(Rc::new(RefCell::new(items))))
+            29 => {
+                let v = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                match v {
+                    Value::Str(s) => {
+                        let rev_s: String = s.chars().rev().collect();
+                        Ok(Value::Str(Rc::from(rev_s)))
+                    }
+                    other => collect_iterable(other).map(|mut items| {
+                        items.reverse();
+                        Value::List(Rc::new(RefCell::new(items)))
+                    }),
                 }
-            },
+            }
             // #30 keys (keys of Dict or Rec)
-            30 => match args.first().cloned().unwrap_or(Value::None) {
-                Value::Dict(d) => {
-                    let ks: Vec<Value> = d.borrow().iter().map(|(k, _)| k.clone()).collect();
-                    Ok(Value::List(Rc::new(RefCell::new(ks))))
+            30 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::Dict(d)) => {
+                        let ks: Vec<Value> = d.borrow().iter().map(|(k, _)| k.clone()).collect();
+                        Ok(Value::List(Rc::new(RefCell::new(ks))))
+                    }
+                    Some(Value::Rec(r)) => {
+                        let ks: Vec<Value> = r
+                            .borrow()
+                            .iter()
+                            .filter_map(|(k, _)| {
+                                self.module
+                                    .tables
+                                    .keys
+                                    .get(*k as usize)
+                                    .map(|s| Value::Str(Rc::from(s.as_str())))
+                            })
+                            .collect();
+                        Ok(Value::List(Rc::new(RefCell::new(ks))))
+                    }
+                    _ => Err(Signal::Error("keys expects a dict or record".to_string())),
                 }
-                Value::Rec(r) => {
-                    let ks: Vec<Value> = r
-                        .borrow()
-                        .iter()
-                        .filter_map(|(k, _)| {
-                            self.module
-                                .tables
-                                .keys
-                                .get(*k as usize)
-                                .map(|s| Value::Str(s.clone()))
-                        })
-                        .collect();
-                    Ok(Value::List(Rc::new(RefCell::new(ks))))
-                }
-                _ => Err(Signal::Error("keys expects a dict or record".to_string())),
-            },
+            }
             // #31 vals (values of Dict or Rec)
-            31 => match args.first().cloned().unwrap_or(Value::None) {
-                Value::Dict(d) => {
-                    let vs: Vec<Value> = d.borrow().iter().map(|(_, v)| v.clone()).collect();
-                    Ok(Value::List(Rc::new(RefCell::new(vs))))
+            31 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::Dict(d)) => {
+                        let vs: Vec<Value> = d.borrow().iter().map(|(_, v)| v.clone()).collect();
+                        Ok(Value::List(Rc::new(RefCell::new(vs))))
+                    }
+                    Some(Value::Rec(r)) => {
+                        let vs: Vec<Value> = r.borrow().iter().map(|(_, v)| v.clone()).collect();
+                        Ok(Value::List(Rc::new(RefCell::new(vs))))
+                    }
+                    _ => Err(Signal::Error("vals expects a dict or record".to_string())),
                 }
-                Value::Rec(r) => {
-                    let vs: Vec<Value> = r.borrow().iter().map(|(_, v)| v.clone()).collect();
-                    Ok(Value::List(Rc::new(RefCell::new(vs))))
-                }
-                _ => Err(Signal::Error("vals expects a dict or record".to_string())),
-            },
+            }
 
             // #32 split
             32 => {
-                let s = as_str(args.first())?;
-                let sep = as_str(args.get(1))?;
-                let parts: Vec<Value> = if sep.is_empty() {
-                    s.split_whitespace()
-                        .map(|p| Value::Str(p.to_string()))
-                        .collect()
-                } else {
-                    s.split(&sep).map(|p| Value::Str(p.to_string())).collect()
-                };
-                Ok(Value::List(Rc::new(RefCell::new(parts))))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (as_str(args.first()), as_str(args.get(1))) {
+                    (Ok(s), Ok(sep)) => {
+                        let parts: Vec<Value> = if sep.is_empty() {
+                            s.split_whitespace().map(|p| Value::Str(Rc::from(p))).collect()
+                        } else {
+                            s.split(sep).map(|p| Value::Str(Rc::from(p))).collect()
+                        };
+                        Ok(Value::List(Rc::new(RefCell::new(parts))))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
             // #33 join
             33 => {
-                let items = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let sep = as_str(args.get(1))?;
-                let parts: Vec<String> = items
-                    .iter()
-                    .map(|v| v.format_with_tables(&self.module.tables))
-                    .collect();
-                Ok(Value::Str(parts.join(&sep)))
+                let sep = as_str(self.val_stack.get(arg_base + 1)).map(str::to_string);
+                let col = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                match (collect_iterable(col), sep) {
+                    (Ok(items), Ok(sep)) => {
+                        let mut out = String::new();
+                        for (i, v) in items.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(&sep);
+                            }
+                            match v {
+                                Value::Str(s) => out.push_str(s),
+                                _ => out.push_str(&v.format_with_tables(&self.module.tables)),
+                            }
+                        }
+                        Ok(Value::Str(Rc::from(out)))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
             // #34 trim
-            34 => Ok(Value::Str(as_str(args.first())?.trim().to_string())),
+            34 => as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                .map(|s| Value::Str(Rc::from(s.trim()))),
             // #35 lower
-            35 => Ok(Value::Str(as_str(args.first())?.to_lowercase())),
+            35 => as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                .map(|s| Value::Str(Rc::from(s.to_lowercase()))),
             // #36 upper
-            36 => Ok(Value::Str(as_str(args.first())?.to_uppercase())),
+            36 => as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                .map(|s| Value::Str(Rc::from(s.to_uppercase()))),
             // #37 replace
             37 => {
-                let s = as_str(args.first())?;
-                let from = as_str(args.get(1))?;
-                let to = as_str(args.get(2))?;
-                Ok(Value::Str(s.replace(&from, &to)))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (as_str(args.first()), as_str(args.get(1)), as_str(args.get(2))) {
+                    (Ok(s), Ok(from), Ok(to)) => Ok(Value::Str(Rc::from(s.replace(from, to)))),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                }
             }
             // #38 starts
             38 => {
-                let s = as_str(args.first())?;
-                let prefix = as_str(args.get(1))?;
-                Ok(Value::Bool(s.starts_with(&prefix)))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (as_str(args.first()), as_str(args.get(1))) {
+                    (Ok(s), Ok(prefix)) => Ok(Value::Bool(s.starts_with(prefix))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
             // #39 ends
             39 => {
-                let s = as_str(args.first())?;
-                let suffix = as_str(args.get(1))?;
-                Ok(Value::Bool(s.ends_with(&suffix)))
-            }
-            // #40 index (first index of substring in str or item in list; none if missing)
-            40 => match (args.first(), args.get(1)) {
-                (Some(Value::Str(s)), Some(Value::Str(sub))) => {
-                    if let Some(byte_idx) = s.find(sub.as_str()) {
-                        let char_idx = s[..byte_idx].chars().count() as i64;
-                        Ok(Value::Int(char_idx))
-                    } else {
-                        Ok(Value::None)
-                    }
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (as_str(args.first()), as_str(args.get(1))) {
+                    (Ok(s), Ok(suffix)) => Ok(Value::Bool(s.ends_with(suffix))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
                 }
-                (Some(Value::List(l)), Some(target)) => Ok(l
-                    .borrow()
-                    .iter()
-                    .position(|x| x.structural_eq(target))
-                    .map(|i| Value::Int(i as i64))
-                    .unwrap_or(Value::None)),
-                _ => Ok(Value::None),
-            },
+            }
+            // #40 index
+            40 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Str(s)), Some(Value::Str(sub))) => {
+                        if let Some(byte_idx) = s.find(sub.as_ref()) {
+                            let char_idx = s[..byte_idx].chars().count() as i64;
+                            Ok(Value::Int(char_idx))
+                        } else {
+                            Ok(Value::None)
+                        }
+                    }
+                    (Some(Value::List(l)), Some(target)) => Ok(l
+                        .borrow()
+                        .iter()
+                        .position(|x| x.structural_eq(target))
+                        .map(|i| Value::Int(i as i64))
+                        .unwrap_or(Value::None)),
+                    _ => Ok(Value::None),
+                }
+            }
             // #41 repeat(s, n)
             41 => {
-                let s = as_str(args.first())?;
-                let n = as_i64(args.get(1).unwrap_or(&Value::Int(0)))?.max(0) as usize;
-                Ok(Value::Str(s.repeat(n)))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (
+                    as_str(args.first()),
+                    as_i64(args.get(1).unwrap_or(&Value::Int(0))),
+                ) {
+                    (Ok(s), Ok(n)) => Ok(Value::Str(Rc::from(s.repeat(n.max(0) as usize)))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
 
             // #48 http.app
@@ -2073,45 +2644,39 @@ impl Vm {
                     52 => "DELETE",
                     _ => unreachable!(),
                 };
-                let path = as_str(args.first())?;
-                let (schema_type, handler) = if args.len() >= 3 {
-                    let st = match &args[1] {
-                        Value::TypeRef(tid) => Some(*tid),
-                        _ => None,
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_str(args.first()).map(|path_s| {
+                    let path = path_s.to_string();
+                    let (schema_type, handler) = if args.len() >= 3 {
+                        let st = match &args[1] {
+                            Value::TypeRef(tid) => Some(*tid),
+                            _ => None,
+                        };
+                        (st, args[2].clone())
+                    } else {
+                        (None, args.get(1).cloned().unwrap_or(Value::None))
                     };
-                    (st, args[2].clone())
-                } else {
-                    (None, args.get(1).cloned().unwrap_or(Value::None))
-                };
-                self.routes.push(RegisteredRoute {
-                    method: method.to_string(),
-                    path,
-                    schema_type,
-                    handler,
-                });
-                Ok(Value::None)
-            }
-            // #53 http.listen
-            53 => {
-                let (host, port) = match args.as_slice() {
-                    [Value::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
-                    [Value::Str(h), Value::Int(p)] => (h.clone(), *p as u16),
-                    [_, Value::Int(p)] => ("127.0.0.1".to_string(), *p as u16),
-                    [_, Value::Str(h), Value::Int(p)] => (h.clone(), *p as u16),
-                    _ => {
-                        return Err(Signal::Error(
-                            "http.listen expects (port) or (host, port)".to_string(),
-                        ));
-                    }
-                };
-                self.serve_http(&host, port)
-                    .map_err(|e| Signal::Throw(Value::Str(e)))?;
-                Ok(Value::None)
+                    self.routes.push(RegisteredRoute {
+                        method: method.to_string(),
+                        path,
+                        schema_type,
+                        handler,
+                    });
+                    Value::None
+                })
             }
             // #54 http.send
             54 => {
-                let status = args.first().cloned().unwrap_or(Value::Int(200));
-                let body = args.get(1).cloned().unwrap_or(Value::None);
+                let status = self
+                    .val_stack
+                    .get(arg_base)
+                    .cloned()
+                    .unwrap_or(Value::Int(200));
+                let body = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::None
+                };
                 let k_status = self.module.tables.intern_key("status");
                 let k_body = self.module.tables.intern_key("body");
                 Ok(Value::Rec(Rc::new(RefCell::new(vec![
@@ -2121,11 +2686,16 @@ impl Vm {
             }
             // #55 http.err
             55 => {
-                let status = args.first().cloned().unwrap_or(Value::Int(500));
-                let msg = args
-                    .get(1)
+                let status = self
+                    .val_stack
+                    .get(arg_base)
                     .cloned()
-                    .unwrap_or(Value::Str("error".to_string()));
+                    .unwrap_or(Value::Int(500));
+                let msg = if arg_len >= 2 {
+                    self.val_stack[arg_base + 1].clone()
+                } else {
+                    Value::Str(Rc::from("error"))
+                };
                 let k_status = self.module.tables.intern_key("status");
                 let k_error = self.module.tables.intern_key("error");
                 Ok(Value::Rec(Rc::new(RefCell::new(vec![
@@ -2134,65 +2704,70 @@ impl Vm {
                 ]))))
             }
             // #56 http.fetch
-            56 => Err(Signal::Throw(Value::Str(
-                "http.fetch is unavailable in offline VM mode".to_string(),
-            ))),
+            56 => Err(Signal::Throw(Value::Str(Rc::from(
+                "http.fetch is unavailable in offline VM mode",
+            )))),
 
             // #64 json.parse
             64 => {
-                let s = as_str(args.first())?;
-                match parse_json(&s, &mut self.module.tables) {
-                    Ok(v) => Ok(v),
-                    Err(_) => Ok(Value::None),
+                let raw = as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                    .map(str::to_string);
+                match raw {
+                    Ok(s) => match parse_json(&s, &mut self.module.tables) {
+                        Ok(v) => Ok(v),
+                        Err(_) => Ok(Value::None),
+                    },
+                    Err(e) => Err(e),
                 }
             }
             // #65 json.dump
             65 => {
-                let v = args.first().cloned().unwrap_or(Value::None);
-                Ok(Value::Str(dump_json(&v, &self.module.tables)))
+                let v = self.val_stack[arg_base..arg_base + arg_len]
+                    .first()
+                    .unwrap_or(&Value::None);
+                Ok(Value::Str(Rc::from(dump_json(v, &self.module.tables))))
             }
             // #66 fs.read
-            66 => {
-                let path = as_str(args.first())?;
-                std::fs::read_to_string(&path)
-                    .map(Value::Str)
-                    .map_err(|e| Signal::Throw(Value::Str(e.to_string())))
-            }
+            66 => as_str(self.val_stack[arg_base..arg_base + arg_len].first()).and_then(|path| {
+                std::fs::read_to_string(path)
+                    .map(|s| Value::Str(Rc::from(s)))
+                    .map_err(|e| Signal::Throw(Value::Str(Rc::from(e.to_string()))))
+            }),
             // #67 fs.write
             67 => {
-                let path = as_str(args.first())?;
-                let data = as_str(args.get(1))?;
-                std::fs::write(&path, data)
-                    .map(|()| Value::None)
-                    .map_err(|e| Signal::Throw(Value::Str(e.to_string())))
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (as_str(args.first()), as_str(args.get(1))) {
+                    (Ok(path), Ok(data)) => std::fs::write(path, data)
+                        .map(|()| Value::None)
+                        .map_err(|e| Signal::Throw(Value::Str(Rc::from(e.to_string())))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
             // #68 fs.exists
-            68 => {
-                let path = as_str(args.first())?;
-                Ok(Value::Bool(std::path::Path::new(&path).exists()))
-            }
+            68 => as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                .map(|path| Value::Bool(std::path::Path::new(path).exists())),
             // #69 fs.list
-            69 => {
-                let path = as_str(args.first())?;
-                let entries = std::fs::read_dir(&path)
-                    .map_err(|e| Signal::Throw(Value::Str(e.to_string())))?;
+            69 => as_str(self.val_stack[arg_base..arg_base + arg_len].first()).and_then(|path| {
+                let entries = std::fs::read_dir(path)
+                    .map_err(|e| Signal::Throw(Value::Str(Rc::from(e.to_string()))))?;
                 let mut out = Vec::new();
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str() {
-                        out.push(Value::Str(name.to_string()));
+                        out.push(Value::Str(Rc::from(name)));
                     }
                 }
                 out.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
                 Ok(Value::List(Rc::new(RefCell::new(out))))
-            }
+            }),
             // #70 env.get
-            70 => {
-                let key = as_str(args.first())?;
-                Ok(std::env::var(&key).map(Value::Str).unwrap_or(Value::None))
-            }
+            70 => as_str(self.val_stack[arg_base..arg_base + arg_len].first()).map(|key| {
+                std::env::var(key)
+                    .map(|v| Value::Str(Rc::from(v)))
+                    .unwrap_or(Value::None)
+            }),
             // #71 env.args
             71 => {
-                let out: Vec<Value> = std::env::args().map(Value::Str).collect();
+                let out: Vec<Value> = std::env::args().map(|a| Value::Str(Rc::from(a))).collect();
                 Ok(Value::List(Rc::new(RefCell::new(out))))
             }
             // #72 time.now
@@ -2205,89 +2780,101 @@ impl Vm {
             }
             // #73 time.sleep
             73 => {
-                let ms = as_i64(args.first().unwrap_or(&Value::Int(0)))?.max(0) as u64;
-                std::thread::sleep(Duration::from_millis(ms));
-                Ok(Value::None)
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_i64(args.first().unwrap_or(&Value::Int(0))).map(|ms| {
+                    std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
+                    Value::None
+                })
             }
             // #74 time.fmt
             74 => {
-                let ms = as_i64(args.first().unwrap_or(&Value::Int(0)))?;
-                Ok(Value::Str(format!("{ms}ms")))
-            }
-            // #80 task.all
-            80 => {
-                let tasks = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let mut results = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    results.push(self.call_value(task, vec![])?);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(results))))
-            }
-            // #81 task.race
-            81 => {
-                let tasks = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                if let Some(first) = tasks.into_iter().next() {
-                    self.call_value(first, vec![])
-                } else {
-                    Ok(Value::None)
-                }
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_i64(args.first().unwrap_or(&Value::Int(0)))
+                    .map(|ms| Value::Str(Rc::from(format!("{ms}ms"))))
             }
             // #96 copy (deep-clone value)
-            96 => Ok(args.first().map(Value::deep_copy).unwrap_or(Value::None)),
+            96 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                Ok(args.first().map(Value::deep_copy).unwrap_or(Value::None))
+            }
             // #97 merge (shallow merge two records or two dicts into a new one)
-            97 => match (args.first(), args.get(1)) {
-                (Some(Value::Rec(a)), Some(Value::Rec(b))) => {
-                    let mut fields = a.borrow().clone();
-                    for (k, v) in b.borrow().iter() {
-                        if let Some((_, slot)) = fields.iter_mut().find(|(fk, _)| fk == k) {
-                            *slot = v.clone();
-                        } else {
-                            fields.push((*k, v.clone()));
+            97 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Rec(a)), Some(Value::Rec(b))) => {
+                        let mut fields = a.borrow().clone();
+                        for (k, v) in b.borrow().iter() {
+                            if let Some((_, slot)) = fields.iter_mut().find(|(fk, _)| fk == k) {
+                                *slot = v.clone();
+                            } else {
+                                fields.push((*k, v.clone()));
+                            }
                         }
+                        Ok(Value::Rec(Rc::new(RefCell::new(fields))))
                     }
-                    Ok(Value::Rec(Rc::new(RefCell::new(fields))))
-                }
-                (Some(Value::Dict(a)), Some(Value::Dict(b))) => {
-                    let mut nd = a.borrow().clone();
-                    for (k, v) in b.borrow().iter() {
-                        nd.set(k.clone(), v.clone());
+                    (Some(Value::Dict(a)), Some(Value::Dict(b))) => {
+                        let mut nd = a.borrow().clone();
+                        for (k, v) in b.borrow().iter() {
+                            nd.set(k.clone(), v.clone());
+                        }
+                        Ok(Value::Dict(Rc::new(RefCell::new(nd))))
                     }
-                    Ok(Value::Dict(Rc::new(RefCell::new(nd))))
+                    _ => Err(Signal::Error(
+                        "merge expects two records or two dicts".to_string(),
+                    )),
                 }
-                _ => Err(Signal::Error(
-                    "merge expects two records or two dicts".to_string(),
-                )),
-            },
+            }
             // #98 zip(xs, ys) -> [[x0, y0], ...]
             98 => {
-                let xs = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let ys = collect_iterable(args.get(1).cloned().unwrap_or(Value::None))?;
-                let out: Vec<Value> = xs
-                    .into_iter()
-                    .zip(ys)
-                    .map(|(x, y)| Value::List(Rc::new(RefCell::new(vec![x, y]))))
-                    .collect();
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                let x = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                let y = if arg_len >= 2 {
+                    std::mem::replace(&mut self.val_stack[arg_base + 1], Value::None)
+                } else {
+                    Value::None
+                };
+                match (collect_iterable(x), collect_iterable(y)) {
+                    (Ok(xs), Ok(ys)) => {
+                        let out: Vec<Value> = xs
+                            .into_iter()
+                            .zip(ys)
+                            .map(|(a, b)| Value::List(Rc::new(RefCell::new(vec![a, b]))))
+                            .collect();
+                        Ok(Value::List(Rc::new(RefCell::new(out))))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             }
             // #99 enum(xs) -> [{i: idx, val: item}, ...]
             99 => {
-                let xs = collect_iterable(args.first().cloned().unwrap_or(Value::None))?;
-                let ki = self.module.tables.intern_key("i");
-                let kv = self.module.tables.intern_key("val");
-                let out: Vec<Value> = xs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, v)| {
-                        Value::Rec(Rc::new(RefCell::new(vec![
-                            (ki, Value::Int(idx as i64)),
-                            (kv, v),
-                        ])))
-                    })
-                    .collect();
-                Ok(Value::List(Rc::new(RefCell::new(out))))
+                let x = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                collect_iterable(x).map(|xs| {
+                    let ki = self.module.tables.intern_key("i");
+                    let kv = self.module.tables.intern_key("val");
+                    let out: Vec<Value> = xs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, v)| {
+                            Value::Rec(Rc::new(RefCell::new(vec![
+                                (ki, Value::Int(idx as i64)),
+                                (kv, v),
+                            ])))
+                        })
+                        .collect();
+                    Value::List(Rc::new(RefCell::new(out)))
+                })
             }
             _ => Err(Signal::Error(format!("unimplemented intrinsic #{id}"))),
-        }
+        };
+        self.val_stack.truncate(arg_base);
+        result
     }
 }
 
@@ -2699,11 +3286,41 @@ fn as_f64(v: &Value) -> Result<f64, Signal> {
     }
 }
 
-fn as_str(v: Option<&Value>) -> Result<String, Signal> {
+fn as_str(v: Option<&Value>) -> Result<&str, Signal> {
     match v {
-        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(Value::Str(s)) => Ok(s.as_ref()),
         _ => Err(Signal::Error("expected string argument".to_string())),
     }
+}
+
+fn sum_slice(items: &[Value]) -> EvalResult {
+    let mut is_float = false;
+    let mut int_acc: i64 = 0;
+    let mut flt_acc: f64 = 0.0;
+    for item in items {
+        match item {
+            Value::Int(i) => {
+                if is_float {
+                    flt_acc += *i as f64;
+                } else {
+                    int_acc += *i;
+                }
+            }
+            Value::Float(f) => {
+                if !is_float {
+                    flt_acc = int_acc as f64;
+                    is_float = true;
+                }
+                flt_acc += *f;
+            }
+            _ => return Err(Signal::Error("sum requires numeric elements".to_string())),
+        }
+    }
+    Ok(if is_float {
+        Value::Float(flt_acc)
+    } else {
+        Value::Int(int_acc)
+    })
 }
 
 fn num_binop(
@@ -2760,9 +3377,15 @@ fn clamp_slice_idx(i: i64, len: i64) -> usize {
 
 fn collect_iterable(v: Value) -> Result<Vec<Value>, Signal> {
     match v {
-        Value::List(l) => Ok(l.borrow().clone()),
+        Value::List(l) => match Rc::try_unwrap(l) {
+            Ok(cell) => Ok(cell.into_inner()),
+            Err(l) => Ok(l.borrow().clone()),
+        },
         Value::Range(a, b) => Ok((a..b).map(Value::Int).collect()),
-        Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
+        Value::Str(s) => Ok(s
+            .chars()
+            .map(|c| Value::Str(Rc::from(c.to_string())))
+            .collect()),
         _ => Err(Signal::Error("expected list or range".to_string())),
     }
 }
@@ -2880,7 +3503,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 5;
                 Ok(Value::Bool(false))
             }
-            b'"' => self.parse_str().map(Value::Str),
+            b'"' => self.parse_str().map(|s| Value::Str(Rc::from(s))),
             b'[' => {
                 self.pos += 1;
                 let mut items = Vec::new();
