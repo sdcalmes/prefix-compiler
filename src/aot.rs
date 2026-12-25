@@ -109,7 +109,9 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
 
     for &(fn_id, arity, body_start, body_end) in &fn_defs {
         let body_slice = &tokens[body_start..body_end];
-        let needs_ret_or_defer = slice_contains_any(body_slice, &[Opcode::Ret, Opcode::Defer]);
+        let has_defer = slice_contains_any(body_slice, &[Opcode::Defer]);
+        let needs_ret_sig =
+            has_defer || (slice_contains_any(body_slice, &[Opcode::Ret]) && slice_contains_any(body_slice, &[Opcode::Try]));
         let _ = write!(out, "#[inline]\nfn fn_{fn_id}(rt: &mut Rt");
         for i in 0..arity {
             let _ = write!(out, ", p{i}: &Val");
@@ -117,8 +119,8 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
         out.push_str(") -> Res {\n");
 
         let mut ctx = FnCtx {
-            param_count: arity as usize,
             param_is_ref: true,
+            fn_needs_ret_sig: needs_ret_sig,
             locals: Vec::new(),
             in_try_depth: 0,
         };
@@ -130,12 +132,16 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
             ));
         }
 
-        if needs_ret_or_defer {
-            out.push_str("    let __defer_base = rt.defers.len();\n");
+        if needs_ret_sig {
+            if has_defer {
+                out.push_str("    let __defer_base = rt.defers.len();\n");
+            }
             let _ = writeln!(out, "    let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
-            out.push_str("    if rt.defers.len() > __defer_base {\n");
-            out.push_str("        rt.run_defers(__defer_base);\n");
-            out.push_str("    }\n");
+            if has_defer {
+                out.push_str("    if rt.defers.len() > __defer_base {\n");
+                out.push_str("        rt.run_defers(__defer_base);\n");
+                out.push_str("    }\n");
+            }
             out.push_str("    match __res {\n");
             out.push_str("        Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
             out.push_str("        Err(e) => Err(e),\n");
@@ -150,8 +156,8 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
     if let Some((start, end)) = bare_expr {
         out.push_str("fn __run_bare(rt: &mut Rt) -> Res {\n");
         let mut ctx = FnCtx {
-            param_count: 0,
             param_is_ref: true,
+            fn_needs_ret_sig: true,
             locals: Vec::new(),
             in_try_depth: 0,
         };
@@ -291,10 +297,18 @@ pub fn build_native_binary(
 // Recursive Prefix AST -> Native Rust Expression Emitter
 // =============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalKind {
+    Val,      // immutable owned `Val`
+    Ref,      // borrowed `&Val` (closure param)
+    StackMut, // unboxed stack `mut Val` (never captured by any closure/defer)
+    HeapBox,  // escaping `Rc<RefCell<Val>>`
+}
+
 struct FnCtx {
-    param_count: usize,
     param_is_ref: bool,
-    locals: Vec<(String, bool)>, // (rust_ident, is_boxed)
+    fn_needs_ret_sig: bool,
+    locals: Vec<(String, LocalKind)>,
     in_try_depth: usize,
 }
 
@@ -336,20 +350,29 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_clones_for_move(&self, ctx: &FnCtx) -> String {
+    fn emit_free_clones(
+        &self,
+        ctx: &FnCtx,
+        free_params: &BTreeSet<u8>,
+        free_locals: &BTreeSet<usize>,
+    ) -> String {
         let mut s = String::new();
-        for i in 0..ctx.param_count {
-            let _ = write!(s, "let p{i}: Val = p{i}.clone(); ");
+        for &pi in free_params {
+            let _ = write!(s, "let p{pi}: Val = p{pi}.clone(); ");
         }
-        // Only clone the latest binding for each unique name (all names are unique via `fresh`)
-        for (name, _) in &ctx.locals {
-            let _ = write!(s, "let {name} = {name}.clone(); ");
+        for &idx in free_locals {
+            let (name, kind) = &ctx.locals[idx];
+            if *kind == LocalKind::HeapBox {
+                let _ = write!(s, "let {name} = {name}.clone(); ");
+            } else {
+                let _ = write!(s, "let {name}: Val = {name}.clone(); ");
+            }
         }
         s
     }
 
-    /// Emit an expression as a `&Val` reference, returning `(optional_prebind_stmt, ref_expr)`.
-    /// Avoids cloning `Param`, non-boxed `Local`, `SmallInt`, `None`, `True`, and `False`.
+    /// Emit an expression as a `&Val` reference, appending any pre-binding to `binds`.
+    /// Zero clones for `Param`, `Val`/`Ref`/`StackMut` locals, `SmallInt`, `None`, `True`, `False`.
     fn emit_arg_ref(
         &mut self,
         pos: &mut usize,
@@ -372,10 +395,17 @@ impl<'a> Codegen<'a> {
                         .len()
                         .checked_sub(1 + d as usize)
                         .ok_or_else(|| format!("local @{d} out of bounds in AOT codegen"))?;
-                    let (name, is_boxed) = &ctx.locals[idx];
-                    if !*is_boxed {
-                        *pos += 1;
-                        return Ok(format!("&{name}"));
+                    let (name, kind) = &ctx.locals[idx];
+                    match kind {
+                        LocalKind::Ref => {
+                            *pos += 1;
+                            return Ok(name.clone());
+                        }
+                        LocalKind::Val | LocalKind::StackMut => {
+                            *pos += 1;
+                            return Ok(format!("&{name}"));
+                        }
+                        LocalKind::HeapBox => {}
                     }
                 }
                 Token::SmallInt(n) => {
@@ -403,6 +433,293 @@ impl<'a> Codegen<'a> {
         Ok(format!("&{v}"))
     }
 
+    /// Emit an expression directly as a native unboxed Rust `bool` (eliminates `Val::Bool` boxing
+    /// + `.is_truthy()` switches in `if`, `while`, `and`, `or`, `not`, comparisons, and `in`).
+    fn emit_bool(&mut self, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        if let Some(&Token::Op(op)) = self.tokens.get(*pos) {
+            match op {
+                Opcode::True => {
+                    *pos += 1;
+                    return Ok("true".to_string());
+                }
+                Opcode::False | Opcode::None => {
+                    *pos += 1;
+                    return Ok("false".to_string());
+                }
+                Opcode::Not => {
+                    *pos += 1;
+                    let inner = self.emit_bool(pos, ctx)?;
+                    return Ok(format!("!({inner})"));
+                }
+                Opcode::And => {
+                    *pos += 1;
+                    let a = self.emit_bool(pos, ctx)?;
+                    let b = self.emit_bool(pos, ctx)?;
+                    return Ok(format!("(({a}) && ({b}))"));
+                }
+                Opcode::Or => {
+                    *pos += 1;
+                    let a = self.emit_bool(pos, ctx)?;
+                    let b = self.emit_bool(pos, ctx)?;
+                    return Ok(format!("(({a}) || ({b}))"));
+                }
+                Opcode::Eq => {
+                    *pos += 1;
+                    return self.emit_eq_bool(false, pos, ctx);
+                }
+                Opcode::Neq => {
+                    *pos += 1;
+                    return self.emit_eq_bool(true, pos, ctx);
+                }
+                Opcode::Lt => {
+                    *pos += 1;
+                    return self.emit_cmp_bool("is_lt", pos, ctx);
+                }
+                Opcode::Lte => {
+                    *pos += 1;
+                    return self.emit_cmp_bool("is_le", pos, ctx);
+                }
+                Opcode::Gt => {
+                    *pos += 1;
+                    return self.emit_cmp_bool("is_gt", pos, ctx);
+                }
+                Opcode::Gte => {
+                    *pos += 1;
+                    return self.emit_cmp_bool("is_ge", pos, ctx);
+                }
+                Opcode::Has => {
+                    *pos += 1;
+                    let mut binds = String::new();
+                    let item = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    return Ok(wrap_binds(&binds, format!("rt_has_bool(rt, {item}, {col})")));
+                }
+                _ => {}
+            }
+        }
+        let mut binds = String::new();
+        let v = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        Ok(wrap_binds(&binds, format!("({v}).is_truthy()")))
+    }
+
+    fn emit_cmp_bool(&mut self, method: &str, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        let mut binds = String::new();
+        let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        let b = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        Ok(wrap_binds(&binds, format!("compare_vals({a}, {b})?.{method}()")))
+    }
+
+    fn emit_eq_bool(&mut self, negate: bool, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        let bang = if negate { "!" } else { "" };
+        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
+            *pos += 1;
+            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
+            let mut binds = String::new();
+            let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+            return Ok(wrap_binds(&binds, format!("{bang}rt_eq_str({rhs}, {lit:?})")));
+        }
+        let mut binds = String::new();
+        let lhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
+            *pos += 1;
+            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
+            return Ok(wrap_binds(&binds, format!("{bang}rt_eq_str({lhs}, {lit:?})")));
+        }
+        let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+        Ok(wrap_binds(
+            &binds,
+            format!("{bang}({lhs}).structural_eq({rhs})"),
+        ))
+    }
+
+    /// Emit a node whose return value is discarded (non-final `<SEQ>` statements, loop bodies).
+    /// Eliminates dead clones on `x = v`, `x += n`, `obj.k = v`, `obj.k += n`, and `if cond { ... }`.
+    fn emit_stmt(&mut self, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
+        match self.tokens.get(*pos) {
+            Some(&Token::Op(Opcode::None)) => {
+                *pos += 1;
+                Ok(String::new())
+            }
+            Some(&Token::Op(Opcode::Break)) => {
+                *pos += 1;
+                if ctx.in_try_depth > 0 {
+                    Ok("return Err(Sig::Break);".to_string())
+                } else {
+                    Ok("break;".to_string())
+                }
+            }
+            Some(&Token::Op(Opcode::Cont)) => {
+                *pos += 1;
+                if ctx.in_try_depth > 0 {
+                    Ok("return Err(Sig::Cont);".to_string())
+                } else {
+                    Ok("continue;".to_string())
+                }
+            }
+            Some(&Token::Op(Opcode::Ret)) => {
+                *pos += 1;
+                let val = self.emit_expr(pos, ctx)?;
+                if !ctx.fn_needs_ret_sig && ctx.in_try_depth == 0 {
+                    Ok(format!("return Ok({val});"))
+                } else {
+                    Ok(format!("return Err(Sig::Ret({val}));"))
+                }
+            }
+            Some(&Token::Op(Opcode::Throw)) => {
+                *pos += 1;
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(format!("return Err(Sig::Throw({val}));"))
+            }
+            Some(&Token::Op(Opcode::Set)) => {
+                *pos += 1;
+                let d = match self.next_tok(pos)? {
+                    Token::Local(d) => d,
+                    other => return Err(format!("expected @d after <SET>, got {other:?}")),
+                };
+                let idx = ctx
+                    .locals
+                    .len()
+                    .checked_sub(1 + d as usize)
+                    .ok_or_else(|| format!("local @{d} out of bounds in <SET>"))?;
+                let (name, kind) = (ctx.locals[idx].0.clone(), ctx.locals[idx].1);
+                match kind {
+                    LocalKind::StackMut => {
+                        // Peephole: `x += rhs` (`<SET> @d <ADD> @d rhs`) -> in-place `rt_add_assign_slot(&mut x, &rhs)?`
+                        if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::Add)))
+                            && matches!(self.tokens.get(*pos + 1), Some(&Token::Local(d2)) if d2 == d)
+                        {
+                            *pos += 2;
+                            let mut binds = String::new();
+                            let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                            return Ok(format!(
+                                "{{ {binds}rt_add_assign_slot(&mut {name}, {rhs})?; }}"
+                            ));
+                        }
+                        let val = self.emit_expr(pos, ctx)?;
+                        Ok(format!("{name} = {val};"))
+                    }
+                    LocalKind::HeapBox => {
+                        let val = self.emit_expr(pos, ctx)?;
+                        Ok(format!("*{name}.borrow_mut() = {val};"))
+                    }
+                    LocalKind::Val | LocalKind::Ref => {
+                        Err(format!("cannot <SET> immutable <LET> local @{d}"))
+                    }
+                }
+            }
+            Some(&Token::Op(Opcode::SetK)) => {
+                // Peephole: `obj.k += rhs` where `obj` is a simple Param/Local token
+                let obj_tok = self.tokens.get(*pos + 1).copied();
+                let key_tok = self.tokens.get(*pos + 2).copied();
+                if let (Some(ot @ (Token::Param(_) | Token::Local(_))), Some(Token::Key(kid))) =
+                    (obj_tok, key_tok)
+                    && matches!(self.tokens.get(*pos + 3), Some(Token::Op(Opcode::Add)))
+                    && matches!(self.tokens.get(*pos + 4), Some(Token::Op(Opcode::GetK)))
+                    && self.tokens.get(*pos + 5) == Some(&ot)
+                    && self.tokens.get(*pos + 6) == Some(&Token::Key(kid))
+                {
+                    *pos += 1; // skip SetK
+                    let mut binds = String::new();
+                    let obj_ref = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    *pos += 5; // skip Key(kid), Add, GetK, ot, Key(kid)
+                    let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                    return Ok(format!(
+                        "{{ {binds}rt_add_assign_k({obj_ref}, {kid}, {rhs})?; }}"
+                    ));
+                }
+                *pos += 1;
+                let mut binds = String::new();
+                let obj = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let kid = match self.next_tok(pos)? {
+                    Token::Key(k) => k,
+                    other => return Err(format!("expected KeyId in <SET_K>, got {other:?}")),
+                };
+                let val = self.emit_expr(pos, ctx)?;
+                Ok(format!("{{ {binds}rt_set_k_stmt({obj}, {kid}, {val})?; }}"))
+            }
+            Some(&Token::Op(Opcode::If)) => {
+                *pos += 1;
+                let cond = self.emit_bool(pos, ctx)?;
+                let then_s = self.emit_stmt(pos, ctx)?;
+                if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::None))) {
+                    *pos += 1;
+                    Ok(format!("if {cond} {{ {then_s} }}"))
+                } else {
+                    let else_s = self.emit_stmt(pos, ctx)?;
+                    Ok(format!("if {cond} {{ {then_s} }} else {{ {else_s} }}"))
+                }
+            }
+            Some(&Token::Op(Opcode::Let)) => {
+                *pos += 1;
+                let val = self.emit_expr(pos, ctx)?;
+                let name = self.fresh("l");
+                ctx.locals.push((name.clone(), LocalKind::Val));
+                let body = self.emit_stmt(pos, ctx)?;
+                ctx.locals.pop();
+                Ok(format!("{{ let {name}: Val = {val}; {body} }}"))
+            }
+            Some(&Token::Op(Opcode::Box)) => {
+                *pos += 1;
+                let val = self.emit_expr(pos, ctx)?;
+                let captured = is_local_captured(self.tokens, *pos)?;
+                let name = self.fresh("b");
+                let kind = if captured {
+                    LocalKind::HeapBox
+                } else {
+                    LocalKind::StackMut
+                };
+                ctx.locals.push((name.clone(), kind));
+                let body = self.emit_stmt(pos, ctx)?;
+                ctx.locals.pop();
+                if captured {
+                    Ok(format!(
+                        "{{ let {name}: Rc<RefCell<Val>> = Rc::new(RefCell::new({val})); {body} }}"
+                    ))
+                } else {
+                    Ok(format!("{{ let mut {name}: Val = {val}; {body} }}"))
+                }
+            }
+            Some(&Token::Op(Opcode::Seq)) => {
+                *pos += 1;
+                let n = self.expect_arity(pos)?;
+                if n == 0 {
+                    return Ok(String::new());
+                }
+                let mut has_defer = false;
+                let mut scan = *pos;
+                for _ in 0..n {
+                    if matches!(self.tokens.get(scan), Some(Token::Op(Opcode::Defer))) {
+                        has_defer = true;
+                    }
+                    skip_node(self.tokens, &mut scan)?;
+                }
+                if has_defer {
+                    ctx.in_try_depth += 1;
+                }
+                let mut body = String::new();
+                for _ in 0..n {
+                    let s = self.emit_stmt(pos, ctx)?;
+                    if !s.is_empty() {
+                        body.push_str(&s);
+                        body.push(' ');
+                    }
+                }
+                if has_defer {
+                    ctx.in_try_depth -= 1;
+                    Ok(format!(
+                        "{{ let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ {body} Ok(Val::None) }})(); rt.run_defers(__db); let _ = __r?; }}"
+                    ))
+                } else {
+                    Ok(format!("{{ {body} }}"))
+                }
+            }
+            _ => {
+                let expr = self.emit_expr(pos, ctx)?;
+                Ok(format!("let _ = {expr};"))
+            }
+        }
+    }
+
     fn emit_expr(&mut self, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
         let tok = self.next_tok(pos)?;
         match tok {
@@ -417,8 +734,8 @@ impl<'a> Codegen<'a> {
                     .len()
                     .checked_sub(1 + d as usize)
                     .ok_or_else(|| format!("local @{d} out of bounds in AOT codegen"))?;
-                let (name, is_boxed) = &ctx.locals[idx];
-                if *is_boxed {
+                let (name, kind) = &ctx.locals[idx];
+                if *kind == LocalKind::HeapBox {
                     Ok(format!("{name}.borrow().clone()"))
                 } else {
                     Ok(format!("{name}.clone()"))
@@ -459,20 +776,30 @@ impl<'a> Codegen<'a> {
             Opcode::Let => {
                 let val = self.emit_expr(pos, ctx)?;
                 let name = self.fresh("l");
-                ctx.locals.push((name.clone(), false));
+                ctx.locals.push((name.clone(), LocalKind::Val));
                 let body = self.emit_expr(pos, ctx)?;
                 ctx.locals.pop();
                 Ok(format!("{{ let {name}: Val = {val}; {body} }}"))
             }
             Opcode::Box => {
                 let val = self.emit_expr(pos, ctx)?;
+                let captured = is_local_captured(self.tokens, *pos)?;
                 let name = self.fresh("b");
-                ctx.locals.push((name.clone(), true));
+                let kind = if captured {
+                    LocalKind::HeapBox
+                } else {
+                    LocalKind::StackMut
+                };
+                ctx.locals.push((name.clone(), kind));
                 let body = self.emit_expr(pos, ctx)?;
                 ctx.locals.pop();
-                Ok(format!(
-                    "{{ let {name}: Rc<RefCell<Val>> = Rc::new(RefCell::new({val})); {body} }}"
-                ))
+                if captured {
+                    Ok(format!(
+                        "{{ let {name}: Rc<RefCell<Val>> = Rc::new(RefCell::new({val})); {body} }}"
+                    ))
+                } else {
+                    Ok(format!("{{ let mut {name}: Val = {val}; {body} }}"))
+                }
             }
             Opcode::Set => {
                 let d = match self.next_tok(pos)? {
@@ -485,13 +812,18 @@ impl<'a> Codegen<'a> {
                     .len()
                     .checked_sub(1 + d)
                     .ok_or_else(|| format!("local @{d} out of bounds in <SET>"))?;
-                let (name, is_boxed) = &ctx.locals[idx];
-                if !*is_boxed {
-                    return Err(format!("cannot <SET> immutable <LET> local @{d}"));
+                let (name, kind) = &ctx.locals[idx];
+                match kind {
+                    LocalKind::StackMut => {
+                        Ok(format!("{{ let __v: Val = {val}; {name} = __v.clone(); __v }}"))
+                    }
+                    LocalKind::HeapBox => Ok(format!(
+                        "{{ let __v: Val = {val}; *{name}.borrow_mut() = __v.clone(); __v }}"
+                    )),
+                    LocalKind::Val | LocalKind::Ref => {
+                        Err(format!("cannot <SET> immutable <LET> local @{d}"))
+                    }
                 }
-                Ok(format!(
-                    "{{ let __v: Val = {val}; *{name}.borrow_mut() = __v.clone(); __v }}"
-                ))
             }
             Opcode::SetK => {
                 let mut binds = String::new();
@@ -519,7 +851,6 @@ impl<'a> Codegen<'a> {
                 if n == 0 {
                     return Ok("Val::None".to_string());
                 }
-                // Peek whether any direct child of this SEQ is <DEFER>
                 let mut has_defer = false;
                 let mut scan = *pos;
                 for _ in 0..n {
@@ -532,24 +863,21 @@ impl<'a> Codegen<'a> {
                 if has_defer {
                     ctx.in_try_depth += 1;
                 }
-                let mut stmts = Vec::with_capacity(n);
-                for _ in 0..n {
-                    stmts.push(self.emit_expr(pos, ctx)?);
+                let mut body = String::new();
+                for i in 0..n {
+                    if i + 1 < n {
+                        let st = self.emit_stmt(pos, ctx)?;
+                        if !st.is_empty() {
+                            body.push_str(&st);
+                            body.push(' ');
+                        }
+                    } else {
+                        let tail = self.emit_expr(pos, ctx)?;
+                        body.push_str(&tail);
+                    }
                 }
                 if has_defer {
                     ctx.in_try_depth -= 1;
-                }
-
-                let mut body = String::new();
-                for (i, st) in stmts.iter().enumerate() {
-                    if i + 1 < stmts.len() {
-                        let _ = write!(body, "let _ = {st}; ");
-                    } else {
-                        body.push_str(st);
-                    }
-                }
-
-                if has_defer {
                     Ok(format!(
                         "{{ let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ Ok({{ {body} }}) }})(); rt.run_defers(__db); __r? }}"
                     ))
@@ -560,56 +888,81 @@ impl<'a> Codegen<'a> {
             Opcode::Fn => {
                 let arity = self.expect_arity(pos)?;
                 let outer_locals_len = ctx.locals.len();
+                let body_start = *pos;
+                let mut body_end = *pos;
+                skip_node(self.tokens, &mut body_end)?;
+
+                // Compute exact free variables (only clones what is actually referenced!)
+                let (free_params, free_locals) =
+                    collect_free_vars_at(self.tokens, body_start, arity, outer_locals_len)?;
+                let clones_call = self.emit_free_clones(ctx, &free_params, &free_locals);
+
+                let has_defer = slice_contains_any(&self.tokens[body_start..body_end], &[Opcode::Defer]);
+                let needs_wrap = has_defer
+                    || (slice_contains_any(&self.tokens[body_start..body_end], &[Opcode::Ret])
+                        && slice_contains_any(&self.tokens[body_start..body_end], &[Opcode::Try]));
+
+                // Inside the closure, captured non-HeapBox outer locals are owned `Val`,
+                // while this closure's own parameters are zero-clone `&Val` (`LocalKind::Ref`).
+                let saved_kinds: Vec<LocalKind> = ctx.locals.iter().map(|(_, k)| *k).collect();
+                for (_, k) in &mut ctx.locals {
+                    if *k != LocalKind::HeapBox {
+                        *k = LocalKind::Val;
+                    }
+                }
                 let mut pnames = Vec::with_capacity(arity);
                 for _ in 0..arity {
                     let pn = self.fresh("c");
                     pnames.push(pn.clone());
-                    ctx.locals.push((pn, false));
+                    ctx.locals.push((pn, LocalKind::Ref));
                 }
                 let saved_try = ctx.in_try_depth;
                 let saved_pref = ctx.param_is_ref;
+                let saved_ret_sig = ctx.fn_needs_ret_sig;
                 ctx.in_try_depth = 0;
                 ctx.param_is_ref = false;
-
-                let body_start = *pos;
-                let mut body_end = *pos;
-                skip_node(self.tokens, &mut body_end)?;
-                let needs_wrap = slice_contains_any(
-                    &self.tokens[body_start..body_end],
-                    &[Opcode::Ret, Opcode::Defer],
-                );
+                ctx.fn_needs_ret_sig = needs_wrap;
 
                 let body = self.emit_expr(pos, ctx)?;
+
                 ctx.in_try_depth = saved_try;
                 ctx.param_is_ref = saved_pref;
+                ctx.fn_needs_ret_sig = saved_ret_sig;
                 for _ in 0..arity {
                     ctx.locals.pop();
+                }
+                for (i, k) in saved_kinds.into_iter().enumerate() {
+                    ctx.locals[i].1 = k;
                 }
 
                 let mut arg_binds = String::new();
                 for (i, pn) in pnames.iter().enumerate() {
-                    let _ = write!(arg_binds, "let {pn}: Val = __args[{i}].clone(); ");
+                    let _ = write!(arg_binds, "let {pn}: &Val = &__args[{i}]; ");
                 }
 
                 let inner = if needs_wrap {
-                    format!(
-                        "let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ Ok({body}) }})(); if rt.defers.len() > __db {{ rt.run_defers(__db); }} match __r {{ Ok(v) | Err(Sig::Ret(v)) => Ok(v), Err(e) => Err(e) }}"
-                    )
+                    if has_defer {
+                        format!(
+                            "let __db = rt.defers.len(); let __r: Res = (|| -> Res {{ Ok({body}) }})(); if rt.defers.len() > __db {{ rt.run_defers(__db); }} match __r {{ Ok(v) | Err(Sig::Ret(v)) => Ok(v), Err(e) => Err(e) }}"
+                        )
+                    } else {
+                        format!(
+                            "match (|| -> Res {{ Ok({body}) }})() {{ Ok(v) | Err(Sig::Ret(v)) => Ok(v), Err(e) => Err(e) }}"
+                        )
+                    }
                 } else {
                     format!("Ok({body})")
                 };
 
-                let clones_call = self.emit_clones_for_move(ctx);
                 if arity == 0 {
-                    let (free_params, free_locals) =
-                        collect_free_vars(self.tokens, body_start, outer_locals_len)?;
-                    let captures_box = free_locals.iter().any(|&idx| ctx.locals[idx].1);
+                    let captures_box = free_locals
+                        .iter()
+                        .any(|&idx| ctx.locals[idx].1 == LocalKind::HeapBox);
                     if !captures_box {
-                        let mut clones_par = String::new();
+                        let clones_par = self.emit_free_clones(ctx, &free_params, &free_locals);
                         let mut snap_stmts = String::new();
                         let mut restore_stmts = String::new();
                         for &pi in &free_params {
-                            let _ = write!(clones_par, "let p{pi}: Val = p{pi}.clone(); ");
                             let _ = write!(snap_stmts, "let __sp{pi} = to_send_val(__rt, &p{pi})?; ");
                             let _ = write!(
                                 restore_stmts,
@@ -618,7 +971,6 @@ impl<'a> Codegen<'a> {
                         }
                         for &idx in &free_locals {
                             let name = &ctx.locals[idx].0;
-                            let _ = write!(clones_par, "let {name} = {name}.clone(); ");
                             let _ = write!(
                                 snap_stmts,
                                 "let __sl{idx} = to_send_val(__rt, &{name})?; "
@@ -643,11 +995,36 @@ impl<'a> Codegen<'a> {
                 if let Some(&Token::Fn(id)) = self.tokens.get(*pos) {
                     *pos += 1;
                     let n = self.expect_arity(pos)?;
-                    // Fast inline intrinsic `#2` (`str(x)`)
+                    // Fast inline intrinsic `#2` (`str(x)`): move owned exprs without cloning Rc<str>
                     if id == 2 && n == 1 {
+                        if matches!(
+                            self.tokens.get(*pos),
+                            Some(Token::Param(_) | Token::Local(_))
+                        ) {
+                            let mut binds = String::new();
+                            let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                            return Ok(wrap_binds(&binds, format!("rt_to_str(rt, {a})")));
+                        }
+                        let expr = self.emit_expr(pos, ctx)?;
+                        let v = self.fresh("s");
+                        return Ok(format!("{{ let {v} = {expr}; rt_to_str_owned(rt, {v}) }}"));
+                    }
+                    // Peephole: `col | drop offset | take limit` -> `rt_drop_take(&col, &offset, &limit)?`
+                    if id == 26
+                        && n == 2
+                        && matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::Call)))
+                        && matches!(self.tokens.get(*pos + 1), Some(&Token::Fn(27)))
+                        && matches!(self.tokens.get(*pos + 2), Some(&Token::Arity(2)))
+                    {
+                        *pos += 3;
                         let mut binds = String::new();
-                        let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
-                        return Ok(wrap_binds(&binds, format!("rt_to_str(rt, {a})")));
+                        let col = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                        let drop_v = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                        let take_v = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                        return Ok(wrap_binds(
+                            &binds,
+                            format!("rt_drop_take({col}, {drop_v}, {take_v})?"),
+                        ));
                     }
                     if id < FIRST_USER_FN_ID {
                         if n == 0 {
@@ -714,20 +1091,16 @@ impl<'a> Codegen<'a> {
 
             // Control Flow & Errors
             Opcode::If => {
-                let mut binds = String::new();
-                let cond = self.emit_arg_ref(pos, ctx, &mut binds)?;
+                let cond = self.emit_bool(pos, ctx)?;
                 let then_e = self.emit_expr(pos, ctx)?;
                 let else_e = self.emit_expr(pos, ctx)?;
-                Ok(wrap_binds(
-                    &binds,
-                    format!("if ({cond}).is_truthy() {{ {then_e} }} else {{ {else_e} }}"),
-                ))
+                Ok(format!("if {cond} {{ {then_e} }} else {{ {else_e} }}"))
             }
             Opcode::Match => {
-                let subj = self.emit_expr(pos, ctx)?;
+                let mut binds = String::new();
+                let mref = self.emit_arg_ref(pos, ctx, &mut binds)?;
                 let n = self.expect_arity(pos)?;
-                let mvar = self.fresh("m");
-                let mut code = format!("{{ let {mvar}: Val = {subj}; ");
+                let mut code = String::new();
                 let mut has_wildcard = false;
                 for i in 0..n {
                     let pat_tok = self.next_tok(pos)?;
@@ -736,27 +1109,27 @@ impl<'a> Codegen<'a> {
                             has_wildcard = true;
                             None
                         }
-                        Token::Op(Opcode::None) => Some(format!("matches!({mvar}, Val::None)")),
-                        Token::Op(Opcode::True) => Some(format!("matches!({mvar}, Val::Bool(true))")),
-                        Token::Op(Opcode::False) => Some(format!("matches!({mvar}, Val::Bool(false))")),
-                        Token::SmallInt(v) => Some(format!("{mvar}.structural_eq(&Val::Int({v}))")),
+                        Token::Op(Opcode::None) => Some(format!("matches!({mref}, Val::None)")),
+                        Token::Op(Opcode::True) => Some(format!("matches!({mref}, Val::Bool(true))")),
+                        Token::Op(Opcode::False) => Some(format!("matches!({mref}, Val::Bool(false))")),
+                        Token::SmallInt(v) => Some(format!("({mref}).structural_eq(&Val::Int({v}))")),
                         Token::Op(Opcode::Num) => {
                             let (nv, c) = decode_num_payload(&self.tokens[*pos..])?;
                             *pos += c;
                             match nv {
                                 NumValue::Int(v) => {
-                                    Some(format!("{mvar}.structural_eq(&Val::Int({v}_i64))"))
+                                    Some(format!("({mref}).structural_eq(&Val::Int({v}_i64))"))
                                 }
                                 NumValue::Float(f) => {
-                                    Some(format!("{mvar}.structural_eq(&Val::Float({f:?}_f64))"))
+                                    Some(format!("({mref}).structural_eq(&Val::Float({f:?}_f64))"))
                                 }
                             }
                         }
                         Token::Str(sid) => {
                             let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
-                            Some(format!("rt_eq_str(&{mvar}, {lit:?})"))
+                            Some(format!("rt_eq_str({mref}, {lit:?})"))
                         }
-                        Token::Type(tid) => Some(format!("rt_match_type(rt, &{mvar}, {tid})")),
+                        Token::Type(tid) => Some(format!("rt_match_type(rt, {mref}, {tid})")),
                         other => return Err(format!("unsupported pattern token {other:?} in <MATCH>")),
                     };
                     let arm_body = self.emit_expr(pos, ctx)?;
@@ -775,7 +1148,6 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     if has_wildcard {
-                        // Still skip any dead arms after wildcard to keep token cursor aligned
                         for _ in (i + 1)..n {
                             skip_node(self.tokens, pos)?;
                             skip_node(self.tokens, pos)?;
@@ -790,8 +1162,7 @@ impl<'a> Codegen<'a> {
                         code.push_str("else { Val::None }");
                     }
                 }
-                code.push_str(" }");
-                Ok(code)
+                Ok(wrap_binds(&binds, code))
             }
             Opcode::For => {
                 let mut binds = String::new();
@@ -808,23 +1179,23 @@ impl<'a> Codegen<'a> {
                 let iter_vec = self.fresh("iter");
                 let saved_try = ctx.in_try_depth;
                 ctx.in_try_depth = usize::from(body_needs_sig);
-                ctx.locals.push((item_var.clone(), false));
-                let body = self.emit_expr(pos, ctx)?;
+                ctx.locals.push((item_var.clone(), LocalKind::Val));
+                let body = self.emit_stmt(pos, ctx)?;
                 ctx.locals.pop();
                 ctx.in_try_depth = saved_try;
 
                 if body_needs_sig {
                     Ok(format!(
-                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ {body} Ok(Val::None) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
                     ))
                 } else {
                     Ok(format!(
-                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} let _ = {body}; }} Val::None }}"
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} {body} }} Val::None }}"
                     ))
                 }
             }
             Opcode::While => {
-                let cond = self.emit_expr(pos, ctx)?;
+                let cond = self.emit_bool(pos, ctx)?;
                 let body_start = *pos;
                 let mut body_end = *pos;
                 skip_node(self.tokens, &mut body_end)?;
@@ -835,16 +1206,16 @@ impl<'a> Codegen<'a> {
 
                 let saved_try = ctx.in_try_depth;
                 ctx.in_try_depth = usize::from(body_needs_sig);
-                let body = self.emit_expr(pos, ctx)?;
+                let body = self.emit_stmt(pos, ctx)?;
                 ctx.in_try_depth = saved_try;
 
                 if body_needs_sig {
                     Ok(format!(
-                        "{{ while ({cond}).is_truthy() {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                        "{{ while {cond} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ {body} Ok(Val::None) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
                     ))
                 } else {
                     Ok(format!(
-                        "{{ while ({cond}).is_truthy() {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} let _ = {body}; }} Val::None }}"
+                        "{{ while {cond} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} {body} }} Val::None }}"
                     ))
                 }
             }
@@ -864,7 +1235,11 @@ impl<'a> Codegen<'a> {
             }
             Opcode::Ret => {
                 let val = self.emit_expr(pos, ctx)?;
-                Ok(format!("return Err(Sig::Ret({val}))"))
+                if !ctx.fn_needs_ret_sig && ctx.in_try_depth == 0 {
+                    Ok(format!("return Ok({val})"))
+                } else {
+                    Ok(format!("return Err(Sig::Ret({val}))"))
+                }
             }
             Opcode::Try => {
                 ctx.in_try_depth += 1;
@@ -872,7 +1247,7 @@ impl<'a> Codegen<'a> {
                 ctx.in_try_depth -= 1;
 
                 let err_var = self.fresh("err");
-                ctx.locals.push((err_var.clone(), false));
+                ctx.locals.push((err_var.clone(), LocalKind::Val));
                 let handler = self.emit_expr(pos, ctx)?;
                 ctx.locals.pop();
 
@@ -885,14 +1260,32 @@ impl<'a> Codegen<'a> {
                 Ok(format!("return Err(Sig::Throw({val}))"))
             }
             Opcode::Defer => {
-                let clones = self.emit_clones_for_move(ctx);
+                let body_start = *pos;
+                let (free_params, free_locals) =
+                    collect_free_vars_at(self.tokens, body_start, 0, ctx.locals.len())?;
+                let clones = self.emit_free_clones(ctx, &free_params, &free_locals);
+
+                let saved_kinds: Vec<LocalKind> = ctx.locals.iter().map(|(_, k)| *k).collect();
+                for (_, k) in &mut ctx.locals {
+                    if *k != LocalKind::HeapBox {
+                        *k = LocalKind::Val;
+                    }
+                }
                 let saved_try = ctx.in_try_depth;
                 let saved_pref = ctx.param_is_ref;
+                let saved_ret_sig = ctx.fn_needs_ret_sig;
                 ctx.in_try_depth = 0;
                 ctx.param_is_ref = false;
+                ctx.fn_needs_ret_sig = true;
+
                 let body = self.emit_expr(pos, ctx)?;
+
                 ctx.in_try_depth = saved_try;
                 ctx.param_is_ref = saved_pref;
+                ctx.fn_needs_ret_sig = saved_ret_sig;
+                for (i, k) in saved_kinds.into_iter().enumerate() {
+                    ctx.locals[i].1 = k;
+                }
                 Ok(format!(
                     "{{ {clones} rt.defers.push(Box::new(move |rt: &mut Rt| {{ let _ = (|| -> Res {{ Ok({body}) }})(); }})); Val::None }}"
                 ))
@@ -940,8 +1333,8 @@ impl<'a> Codegen<'a> {
             }
 
             // Comparisons
-            Opcode::Eq => self.emit_eq_op(false, pos, ctx),
-            Opcode::Neq => self.emit_eq_op(true, pos, ctx),
+            Opcode::Eq => Ok(format!("Val::Bool({})", self.emit_eq_bool(false, pos, ctx)?)),
+            Opcode::Neq => Ok(format!("Val::Bool({})", self.emit_eq_bool(true, pos, ctx)?)),
             Opcode::Lt => self.emit_bin_res("rt_lt", pos, ctx),
             Opcode::Lte => self.emit_bin_res("rt_lte", pos, ctx),
             Opcode::Gt => self.emit_bin_res("rt_gt", pos, ctx),
@@ -963,9 +1356,8 @@ impl<'a> Codegen<'a> {
                 ))
             }
             Opcode::Not => {
-                let mut binds = String::new();
-                let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
-                Ok(wrap_binds(&binds, format!("Val::Bool(!({a}).is_truthy())")))
+                let inner = self.emit_bool(pos, ctx)?;
+                Ok(format!("Val::Bool(!({inner}))"))
             }
             Opcode::Band => self.emit_bin_res("rt_band", pos, ctx),
             Opcode::Bor => self.emit_bin_res("rt_bor", pos, ctx),
@@ -1030,7 +1422,6 @@ impl<'a> Codegen<'a> {
                 Ok(wrap_binds(&binds, format!("rt_opt_get({obj}, {kid})")))
             }
             Opcode::GetI => {
-                // Peephole: `obj.field[idx]` -> `rt_get_k_i(rt, &obj, kid, &idx)?` (avoids intermediate Rc clone)
                 if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::GetK))) {
                     *pos += 1;
                     let mut binds = String::new();
@@ -1069,7 +1460,6 @@ impl<'a> Codegen<'a> {
                 Ok(wrap_binds(&binds, format!("rt_has(rt, {item}, {col})")))
             }
             Opcode::Push => {
-                // Peephole: `obj.list.push val` -> `rt_push_k(&obj, kid, val)?` (avoids intermediate Rc clone)
                 if matches!(self.tokens.get(*pos), Some(Token::Op(Opcode::GetK))) {
                     *pos += 1;
                     let mut binds = String::new();
@@ -1099,35 +1489,6 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_eq_op(&mut self, negate: bool, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
-        let bang = if negate { "!" } else { "" };
-        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
-            *pos += 1;
-            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
-            let mut binds = String::new();
-            let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
-            return Ok(wrap_binds(
-                &binds,
-                format!("Val::Bool({bang}rt_eq_str({rhs}, {lit:?}))"),
-            ));
-        }
-        let mut binds = String::new();
-        let lhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
-        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
-            *pos += 1;
-            let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
-            return Ok(wrap_binds(
-                &binds,
-                format!("Val::Bool({bang}rt_eq_str({lhs}, {lit:?}))"),
-            ));
-        }
-        let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
-        Ok(wrap_binds(
-            &binds,
-            format!("Val::Bool({bang}({lhs}).structural_eq({rhs}))"),
-        ))
-    }
-
     fn emit_bin_res(&mut self, helper: &str, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
         let mut binds = String::new();
         let a = self.emit_arg_ref(pos, ctx, &mut binds)?;
@@ -1142,17 +1503,36 @@ fn slice_contains_any(tokens: &[Token], ops: &[Opcode]) -> bool {
         .any(|t| matches!(t, Token::Op(op) if ops.contains(op)))
 }
 
-/// Collect the outer `%i` params and `ctx.locals` indices referenced freely inside the AST node at `start`.
-fn collect_free_vars(
+/// Collect the outer `%i` params and `ctx.locals` indices referenced freely inside the AST node at `start`,
+/// given `initial_depth` local bindings introduced at `start` (e.g. closure arity).
+fn collect_free_vars_at(
     tokens: &[Token],
     start: usize,
+    initial_depth: usize,
     outer_locals_len: usize,
+) -> Result<(BTreeSet<u8>, BTreeSet<usize>), String> {
+    scan_vars(tokens, start, initial_depth, outer_locals_len, false)
+}
+
+/// Returns true iff the local at `@0` upon entering `body_start` is captured by any `<FN>` or `<DEFER>` inside `body_start`.
+fn is_local_captured(tokens: &[Token], body_start: usize) -> Result<bool, String> {
+    let (_, locals) = scan_vars(tokens, body_start, 0, 1, true)?;
+    Ok(locals.contains(&0))
+}
+
+fn scan_vars(
+    tokens: &[Token],
+    start: usize,
+    initial_depth: usize,
+    outer_locals_len: usize,
+    capture_only: bool,
 ) -> Result<(BTreeSet<u8>, BTreeSet<usize>), String> {
     fn visit(
         tokens: &[Token],
         pos: &mut usize,
         depth: usize,
         outer_len: usize,
+        in_capture: bool,
         params: &mut BTreeSet<u8>,
         locals: &mut BTreeSet<usize>,
     ) -> Result<(), String> {
@@ -1162,15 +1542,19 @@ fn collect_free_vars(
         *pos += 1;
         match tok {
             Token::Param(i) => {
-                params.insert(i);
+                if in_capture {
+                    params.insert(i);
+                }
                 Ok(())
             }
             Token::Local(d) => {
-                let d = d as usize;
-                if d >= depth {
-                    let outer_d = d - depth;
-                    if let Some(idx) = outer_len.checked_sub(1 + outer_d) {
-                        locals.insert(idx);
+                if in_capture {
+                    let d = d as usize;
+                    if d >= depth {
+                        let outer_d = d - depth;
+                        if let Some(idx) = outer_len.checked_sub(1 + outer_d) {
+                            locals.insert(idx);
+                        }
                     }
                 }
                 Ok(())
@@ -1186,22 +1570,24 @@ fn collect_free_vars(
                     *pos += c;
                     Ok(())
                 }
+                Opcode::Defer => visit(tokens, pos, depth, outer_len, true, params, locals),
                 Opcode::Ret
                 | Opcode::Throw
-                | Opcode::Defer
                 | Opcode::Say
                 | Opcode::Out
                 | Opcode::Neg
                 | Opcode::Not
                 | Opcode::Bnot
-                | Opcode::Len => visit(tokens, pos, depth, outer_len, params, locals),
+                | Opcode::Len => visit(tokens, pos, depth, outer_len, in_capture, params, locals),
                 Opcode::GetK | Opcode::OptGet => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     *pos += 1;
                     Ok(())
                 }
                 Opcode::Set => {
-                    if let Some(&Token::Local(d)) = tokens.get(*pos) {
+                    if in_capture
+                        && let Some(&Token::Local(d)) = tokens.get(*pos)
+                    {
                         let d = d as usize;
                         if d >= depth
                             && let Some(idx) = outer_len.checked_sub(1 + (d - depth))
@@ -1210,16 +1596,16 @@ fn collect_free_vars(
                         }
                     }
                     *pos += 1;
-                    visit(tokens, pos, depth, outer_len, params, locals)
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)
                 }
                 Opcode::SetK => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     *pos += 1;
-                    visit(tokens, pos, depth, outer_len, params, locals)
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)
                 }
                 Opcode::Let | Opcode::Box | Opcode::For | Opcode::Try => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
-                    visit(tokens, pos, depth + 1, outer_len, params, locals)
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
+                    visit(tokens, pos, depth + 1, outer_len, in_capture, params, locals)
                 }
                 Opcode::While
                 | Opcode::Add
@@ -1247,13 +1633,13 @@ fn collect_free_vars(
                 | Opcode::Coalesce
                 | Opcode::Has
                 | Opcode::Push => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
-                    visit(tokens, pos, depth, outer_len, params, locals)
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)
                 }
                 Opcode::If | Opcode::SetI | Opcode::Slice => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
-                    visit(tokens, pos, depth, outer_len, params, locals)
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)
                 }
                 Opcode::Fn => {
                     let arity = match tokens.get(*pos) {
@@ -1263,7 +1649,7 @@ fn collect_free_vars(
                         }
                         other => return Err(format!("expected Arity in <FN>, got {other:?}")),
                     };
-                    visit(tokens, pos, depth + arity, outer_len, params, locals)
+                    visit(tokens, pos, depth + arity, outer_len, true, params, locals)
                 }
                 Opcode::Seq | Opcode::StrCat | Opcode::List => {
                     let n = match tokens.get(*pos) {
@@ -1274,12 +1660,12 @@ fn collect_free_vars(
                         other => return Err(format!("expected Arity in {op}, got {other:?}")),
                     };
                     for _ in 0..n {
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
                 }
                 Opcode::Call => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     let n = match tokens.get(*pos) {
                         Some(&Token::Arity(a)) => {
                             *pos += 1;
@@ -1288,7 +1674,7 @@ fn collect_free_vars(
                         other => return Err(format!("expected Arity in <CALL>, got {other:?}")),
                     };
                     for _ in 0..n {
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
                 }
@@ -1302,7 +1688,7 @@ fn collect_free_vars(
                     };
                     for _ in 0..n {
                         *pos += 1; // KeyId
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
                 }
@@ -1315,13 +1701,13 @@ fn collect_free_vars(
                         other => return Err(format!("expected Arity in <DICT>, got {other:?}")),
                     };
                     for _ in 0..n {
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
                 }
                 Opcode::Match => {
-                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     let n = match tokens.get(*pos) {
                         Some(&Token::Arity(a)) => {
                             *pos += 1;
@@ -1331,7 +1717,7 @@ fn collect_free_vars(
                     };
                     for _ in 0..n {
                         skip_node(tokens, pos)?; // pattern
-                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
                 }
@@ -1359,6 +1745,14 @@ fn collect_free_vars(
     let mut params = BTreeSet::new();
     let mut locals = BTreeSet::new();
     let mut pos = start;
-    visit(tokens, &mut pos, 0, outer_locals_len, &mut params, &mut locals)?;
+    visit(
+        tokens,
+        &mut pos,
+        initial_depth,
+        outer_locals_len,
+        !capture_only,
+        &mut params,
+        &mut locals,
+    )?;
     Ok((params, locals))
 }

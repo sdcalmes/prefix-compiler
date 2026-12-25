@@ -1111,6 +1111,82 @@ fn rt_to_str(rt: &Rt, v: &Val) -> Val {
 }
 
 #[inline]
+fn rt_to_str_owned(rt: &Rt, v: Val) -> Val {
+    match v {
+        Val::Str(s) => Val::Str(s),
+        other => Val::Str(Rc::from(other.format_rt(rt))),
+    }
+}
+
+#[inline]
+fn rt_add_assign_slot(slot: &mut Val, rhs: &Val) -> Result<(), Sig> {
+    match (&*slot, rhs) {
+        (Val::Int(x), Val::Int(y)) => {
+            *slot = Val::Int(x.wrapping_add(*y));
+            Ok(())
+        }
+        (Val::Float(x), Val::Float(y)) => {
+            *slot = Val::Float(x + y);
+            Ok(())
+        }
+        (Val::Int(x), Val::Float(y)) => {
+            *slot = Val::Float(*x as f64 + y);
+            Ok(())
+        }
+        (Val::Float(x), Val::Int(y)) => {
+            *slot = Val::Float(x + *y as f64);
+            Ok(())
+        }
+        _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+    }
+}
+
+#[inline]
+fn rt_add_assign_k(obj: &Val, kid: u16, rhs: &Val) -> Result<(), Sig> {
+    match obj {
+        Val::Rec(r) => {
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                rt_add_assign_slot(slot, rhs)
+            } else {
+                Err(Sig::Err("arithmetic operators require numeric operands".to_string()))
+            }
+        }
+        _ => Err(Sig::Err("<SET_K> target must be a record".to_string())),
+    }
+}
+
+#[inline]
+fn rt_drop_take(col: &Val, drop_v: &Val, take_v: &Val) -> Res {
+    let drop_n = as_i64(drop_v)?.max(0) as usize;
+    let take_n = as_i64(take_v)?.max(0) as usize;
+    match col {
+        Val::List(l) => {
+            let items = l.borrow();
+            let s = drop_n.min(items.len());
+            let e = s.saturating_add(take_n).min(items.len());
+            Ok(Val::List(Rc::new(RefCell::new(items[s..e].to_vec()))))
+        }
+        Val::Range(a, b) => {
+            let len = (*b - *a).max(0) as usize;
+            let s = drop_n.min(len);
+            let e = s.saturating_add(take_n).min(len);
+            let start = *a + s as i64;
+            let end = *a + e as i64;
+            Ok(Val::List(Rc::new(RefCell::new(
+                (start..end).map(Val::Int).collect(),
+            ))))
+        }
+        other => {
+            let items = collect_iterable(other.clone())?;
+            Ok(Val::List(Rc::new(RefCell::new(
+                items.into_iter().skip(drop_n).take(take_n).collect(),
+            ))))
+        }
+    }
+}
+
+#[inline]
 fn rt_get_k(obj: &Val, kid: u16) -> Res {
     match obj {
         Val::Rec(r) => {
@@ -1150,6 +1226,22 @@ fn rt_set_k(obj: &Val, kid: u16, val: Val) -> Res {
                 fields.push((kid, val.clone()));
             }
             Ok(val)
+        }
+        _ => Err(Sig::Err("<SET_K> target must be a record".to_string())),
+    }
+}
+
+#[inline]
+fn rt_set_k_stmt(obj: &Val, kid: u16, val: Val) -> Result<(), Sig> {
+    match obj {
+        Val::Rec(r) => {
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                *slot = val;
+            } else {
+                fields.push((kid, val));
+            }
+            Ok(())
         }
         _ => Err(Sig::Err("<SET_K> target must be a record".to_string())),
     }
@@ -1260,8 +1352,8 @@ fn rt_len(col: &Val) -> Res {
 }
 
 #[inline]
-fn rt_has(rt: &mut Rt, item: &Val, col: &Val) -> Val {
-    let found = match col {
+fn rt_has_bool(rt: &mut Rt, item: &Val, col: &Val) -> bool {
+    match col {
         Val::List(l) => l.borrow().iter().any(|x| x.structural_eq(item)),
         Val::Dict(d) => d.borrow().contains_key(item),
         Val::Rec(r) => match item {
@@ -1279,8 +1371,12 @@ fn rt_has(rt: &mut Rt, item: &Val, col: &Val) -> Val {
             _ => false,
         },
         _ => false,
-    };
-    Val::Bool(found)
+    }
+}
+
+#[inline]
+fn rt_has(rt: &mut Rt, item: &Val, col: &Val) -> Val {
+    Val::Bool(rt_has_bool(rt, item, col))
 }
 
 #[inline]
@@ -1553,13 +1649,32 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                 && let Val::List(l) = &args[0]
             {
                 let items = l.borrow();
-                let mut best = items.first().cloned().unwrap_or(Val::None);
-                for x in items.iter().skip(1) {
-                    if compare_vals(x, &best)?.is_lt() {
-                        best = x.clone();
+                if items.is_empty() {
+                    return Ok(Val::None);
+                }
+                if let Val::Int(mut best_i) = items[0] {
+                    let mut all_int = true;
+                    for x in &items[1..] {
+                        if let Val::Int(v) = *x {
+                            if v < best_i {
+                                best_i = v;
+                            }
+                        } else {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                    if all_int {
+                        return Ok(Val::Int(best_i));
                     }
                 }
-                return Ok(best);
+                let mut best = &items[0];
+                for x in &items[1..] {
+                    if compare_vals(x, best)?.is_lt() {
+                        best = x;
+                    }
+                }
+                return Ok(best.clone());
             }
             let mut best = args.first().cloned().unwrap_or(Val::None);
             for x in args.iter().skip(1) {
@@ -1574,13 +1689,32 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                 && let Val::List(l) = &args[0]
             {
                 let items = l.borrow();
-                let mut best = items.first().cloned().unwrap_or(Val::None);
-                for x in items.iter().skip(1) {
-                    if compare_vals(x, &best)?.is_gt() {
-                        best = x.clone();
+                if items.is_empty() {
+                    return Ok(Val::None);
+                }
+                if let Val::Int(mut best_i) = items[0] {
+                    let mut all_int = true;
+                    for x in &items[1..] {
+                        if let Val::Int(v) = *x {
+                            if v > best_i {
+                                best_i = v;
+                            }
+                        } else {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                    if all_int {
+                        return Ok(Val::Int(best_i));
                     }
                 }
-                return Ok(best);
+                let mut best = &items[0];
+                for x in &items[1..] {
+                    if compare_vals(x, best)?.is_gt() {
+                        best = x;
+                    }
+                }
+                return Ok(best.clone());
             }
             let mut best = args.first().cloned().unwrap_or(Val::None);
             for x in args.iter().skip(1) {
@@ -1611,9 +1745,18 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             let pred = args.get(1).cloned().unwrap_or(Val::None);
             let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
             let mut out = Vec::with_capacity(items.len() / 2);
-            for item in items {
-                if rt.call_val(&pred, std::slice::from_ref(&item))?.is_truthy() {
-                    out.push(item);
+            if let Val::Closure(cl) = &pred {
+                let f = &*cl.call;
+                for item in items {
+                    if f(rt, std::slice::from_ref(&item))?.is_truthy() {
+                        out.push(item);
+                    }
+                }
+            } else {
+                for item in items {
+                    if rt.call_val(&pred, std::slice::from_ref(&item))?.is_truthy() {
+                        out.push(item);
+                    }
                 }
             }
             Ok(Val::List(Rc::new(RefCell::new(out))))
@@ -1623,8 +1766,15 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             let func = args.get(1).cloned().unwrap_or(Val::None);
             let items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(rt.call_val(&func, &[item])?);
+            if let Val::Closure(cl) = &func {
+                let f = &*cl.call;
+                for item in items {
+                    out.push(f(rt, std::slice::from_ref(&item))?);
+                }
+            } else {
+                for item in items {
+                    out.push(rt.call_val(&func, &[item])?);
+                }
             }
             Ok(Val::List(Rc::new(RefCell::new(out))))
         }
@@ -1679,9 +1829,62 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             }
             Ok(Val::Bool(true))
         }
-        // #22 sort
+        // #22 sort (hoisted closure + unboxed i64 fast path)
         22 => {
-            let key_fn = args.get(1).cloned();
+            let key_fn = args.get(1);
+            if let Some(Val::List(l)) = args.first()
+                && let Some(kf) = key_fn
+            {
+                let len = l.borrow().len();
+                let mut int_keys: Vec<(i64, usize)> = Vec::with_capacity(len);
+                let mut val_keys: Vec<(Val, usize)> = Vec::new();
+                let mut all_int = true;
+
+                let mut push_key = |k: Val, i: usize| {
+                    if all_int {
+                        if let Val::Int(n) = k {
+                            int_keys.push((n, i));
+                        } else {
+                            all_int = false;
+                            val_keys.reserve(len);
+                            for (kn, ki) in int_keys.drain(..) {
+                                val_keys.push((Val::Int(kn), ki));
+                            }
+                            val_keys.push((k, i));
+                        }
+                    } else {
+                        val_keys.push((k, i));
+                    }
+                };
+
+                if let Val::Closure(cl) = kf {
+                    let f = &*cl.call;
+                    for i in 0..len {
+                        let item = l.borrow()[i].clone();
+                        let k = f(rt, std::slice::from_ref(&item))?;
+                        push_key(k, i);
+                    }
+                } else {
+                    for i in 0..len {
+                        let item = l.borrow()[i].clone();
+                        let k = rt.call_val(kf, std::slice::from_ref(&item))?;
+                        push_key(k, i);
+                    }
+                }
+
+                let items = l.borrow();
+                let out: Vec<Val> = if all_int {
+                    int_keys.sort_by_key(|&(k, _)| k);
+                    int_keys.into_iter().map(|(_, i)| items[i].clone()).collect()
+                } else {
+                    val_keys.sort_by(|(a, _), (b, _)| {
+                        compare_vals(a, b).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    val_keys.into_iter().map(|(_, i)| items[i].clone()).collect()
+                };
+                return Ok(Val::List(Rc::new(RefCell::new(out))));
+            }
+            let key_fn = key_fn.cloned();
             let mut items = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
             if let Some(kf) = key_fn {
                 let mut keyed: Vec<(Val, Val)> = Vec::with_capacity(items.len());

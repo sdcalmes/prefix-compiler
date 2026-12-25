@@ -12,7 +12,7 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
   - Precomputed jump offsets, direct intrinsic/user-function dispatch, persistent reusable VM stacks (`Rc<str>`, `FxHashMap`-backed `OrderedDict`, 4-slot `Rc::ptr_eq` key cache), and hoisted pipe closures.
   - Multi-threaded HTTP/1.1 I/O worker pool with persistent `Connection: keep-alive` support feeding the lock-free VM thread.
 - **Tier 3 AOT Native Compiler** ([`src/aot.rs`](src/aot.rs), [`src/aot_runtime.rs`](src/aot_runtime.rs)):
-  - Lowers any verified `.plang` or `.plbc` module directly into standalone zero-dependency Rust (`#[inline]` `&Val` native functions, native loops/closures/pattern matching, fused `obj.field[idx]` & `obj.list.push` ops) and compiles via `rustc -O` into a compact, self-contained native executable (`~896 KB` ELF for MiniDocDB).
+  - Lowers any verified `.plang` or `.plbc` module directly into standalone zero-dependency Rust (`#[inline]` `&Val` native functions, escape-analyzed stack unboxing for non-escaping `<BOX>` locals, unboxed native `bool` control flow, direct `return Ok(...)` on defer-free functions, in-place `x += n` / `obj.k += n`, fused `obj.field[idx]`, `obj.list.push`, and `drop | take`, free-variable-only closure captures, `&Val` closure params, and unboxed `i64` fast paths for `min`/`max`/`sort`) and compiles via `rustc -O` into a compact standalone executable (`~984 KB` ELF for MiniDocDB).
 - **Standard Library Intrinsics (`#0`–`#127`)** ([`src/intrinsics.rs`](src/intrinsics.rs)): Conversions & math (`int`..`ceil`, `sqrt`, `clamp`), collections/pipes (`keep`..`concat`, `rev`, `keys`, `vals`), strings (`split`..`ends`, `index`, `repeat`), HTTP server (`http.get`..`http.listen`) + zero-dep HTTP/1.1 client (`#56 http.fetch` with methods, headers, auto-JSON, chunked transfer decoding, and timeouts), `json`/`fs`/`env`/`time`, real parallel OS-thread structured concurrency (`#80 task.all`, `#81 task.race` via `std::thread::scope` with cooperative cancellation across both VM & AOT), and value utilities (`copy`, `merge`, `zip`, `enum`). User functions always start at `#128`.
 
 ## Quick Start
@@ -43,7 +43,7 @@ cargo run --release -- build examples/docdb/docdb.plang -o docdb
 | Example | Path | Highlights |
 |---|---|---|
 | REST Web Server | [`examples/web-server/server.plang`](examples/web-server/server.plang) | 6-endpoint CRUD API with `:id:int` & JSON schema validation (341 IR tokens) |
-| MiniDocDB | [`examples/docdb/docdb.plang`](examples/docdb/docdb.plang) | Persistent document DB with secondary indexes, query/sort/paginate, `group_by` aggregations, transactional batch rollback, and TTL expiration (1,901 IR tokens, 5.3 KB `.plbc`, 896 KB AOT ELF) |
+| MiniDocDB | [`examples/docdb/docdb.plang`](examples/docdb/docdb.plang) | Persistent document DB with secondary indexes, query/sort/paginate, `group_by` aggregations, transactional batch rollback, and TTL expiration (1,901 IR tokens, 5.3 KB `.plbc`, 984 KB AOT ELF) |
 | Multi-Module App | [`examples/multi-module/main.plang`](examples/multi-module/main.plang) | Diamond imports (`main` → `stats` → `math_ext`), `pub fn`/`pub type` visibility |
 | ISA Experiment | [`examples/experiment.rs`](examples/experiment.rs) | Token density, masked information bits, 10k guided vs. unconstrained validity, and mask latency |
 
@@ -57,12 +57,12 @@ python3 examples/docdb/benchmark_large_n.py
 
 | Runtime | 10k Cold Load | RSS | 8-Client Throughput | Get p50 | 10k Query | 10k Agg | Artifact Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **v0.1 AOT Native** | **19.7 ms** | **10.6 MB** | **4,818 req/s** | **1.40 ms** | **3.0 ms** | **2.6 ms** | **896 KB** (ELF) |
-| **v0.1 PLBC Tier-2 VM** | 25.3 ms | 11.5 MB | 4,622 req/s | 1.43 ms | 10.5 ms | 10.7 ms | **5.3 KB** (`.plbc`) |
-| Hand-Written Rust (`--release`) | 27.5 ms | 16.4 MB | 2,492 req/s | 3.04 ms | 1.3 ms | 1.3 ms | 681 KB (ELF) |
-| Python 3.12 stdlib | 93.4 ms | 25.3 MB | 1,840 req/s | 2.75 ms | 12.4 ms | 6.2 ms | 24.8 KB (`.pyc`) |
+| **v0.1 AOT Native** | **25.0 ms** | **10.7 MB** | **4,367 req/s** | **1.52 ms** | **2.6 ms** | **2.0 ms** | **984 KB** (ELF) |
+| **v0.1 PLBC Tier-2 VM** | 26.8 ms | 11.5 MB | 4,454 req/s | 1.45 ms | 11.0 ms | 11.0 ms | **5.3 KB** (`.plbc`) |
+| Hand-Written Rust (`--release`) | 29.9 ms | 16.4 MB | 2,347 req/s | 3.19 ms | 1.3 ms | 1.4 ms | 681 KB (ELF) |
+| Python 3.12 stdlib | 94.2 ms | 25.3 MB | 1,164 req/s | 2.75 ms | 12.3 ms | 7.2 ms | 24.8 KB (`.pyc`) |
 
-> On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust — and compiles via `prefix-compiler build` into a standalone 896 KB native binary that outperforms Python across every metric (**4.7× faster load, 2.4× less RAM, 2.6× higher concurrent throughput, 4.1× faster 10k queries, and 2.4× faster 10k aggregations**).
+> On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust — and compiles via `prefix-compiler build` into a standalone 984 KB native binary that outperforms Python across every metric (**3.8× faster load, 2.4× less RAM, 3.8× higher concurrent throughput, 4.7× faster 10k queries, and 3.6× faster 10k aggregations**, landing within **1.4×** of hand-written statically-typed Rust on 10k aggregations).
 
 ## Fine-Tuning on Apple Silicon (`Qwen3.5-9B-4bit` via MLX)
 
