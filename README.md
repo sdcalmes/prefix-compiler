@@ -69,8 +69,8 @@ python3 examples/docdb/benchmark_large_n.py
 See [`training/README.md`](training/README.md) for the complete end-to-end guide. Quick start on a 36 GB M3 MacBook Pro:
 
 ```bash
-# 1. Generate 5,200 globally unique, compiler- & VM-verified examples across 26 task families
-cargo run --release --example gen_dataset -- --out training/data --count 5200
+# 1. Generate 5,800 globally unique, compiler- & VM-verified examples across 29 task families (including multi-file projects)
+cargo run --release --example gen_dataset -- --out training/data --count 5800
 
 # 2. Verify the evaluation harness & Rust FFI logit mask
 python3 training/eval_model.py --backend gold

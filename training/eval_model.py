@@ -54,7 +54,8 @@ SYSTEM_PROMPT = (
     "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body json}`; "
     "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; "
     "json `json.parse`, `json.dump`; env/time `env.get`, `time.now`, `time.sleep`, `time.fmt`; "
-    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
+    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`.\n"
+    "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type`, keep internal helpers private (`fn`), and import via `use <mod>` + `<mod>.<fn>`."
 )
 
 
@@ -124,6 +125,30 @@ def strip_code_fences(text: str) -> str:
     return text.strip() + "\n"
 
 
+def parse_multi_file_blocks(code: str, default_entry: str = "main.plang") -> dict[str, str]:
+    """Unpack `# === file: <name>.plang ===` blocks into a `{filename: content}` map."""
+    files: dict[str, str] = {}
+    cur_name: str | None = None
+    cur_lines: list[str] = []
+    for line in code.splitlines():
+        s = line.strip()
+        if s.startswith("# === file:") and s.endswith("==="):
+            if cur_name is not None:
+                files[cur_name] = "\n".join(cur_lines).rstrip() + "\n"
+                cur_lines = []
+            raw_name = s[len("# === file:") : -len("===")].strip()
+            # Keep safe basename only (prevent directory traversal)
+            cur_name = Path(raw_name).name
+            continue
+        if cur_name is not None:
+            cur_lines.append(line)
+    if cur_name is not None:
+        files[cur_name] = "\n".join(cur_lines).rstrip() + "\n"
+    if not files:
+        files[default_entry] = code
+    return files
+
+
 def find_compiler_bin(root: Path) -> Path:
     for rel in ("target/release/prefix-compiler", "target/debug/prefix-compiler"):
         p = root / rel
@@ -140,6 +165,9 @@ def verify_and_run_solution(
     test_driver: str,
     expected_stdout: list[str],
     extra_env: dict[str, str] | None = None,
+    context_files: dict[str, str] | None = None,
+    entry_file: str = "main.plang",
+    min_files: int = 1,
 ) -> tuple[bool, bool, int, str]:
     """Returns (compiled_ok, vm_passed, ir_tokens, error_msg)."""
     run_env = os.environ.copy()
@@ -147,11 +175,29 @@ def verify_and_run_solution(
         run_env.update(extra_env)
 
     with tempfile.TemporaryDirectory() as tmp:
-        sol_path = Path(tmp) / "solution.plang"
-        sol_path.write_text(code, encoding="utf-8")
+        tmp_path = Path(tmp)
+        if context_files:
+            for fname, fbody in context_files.items():
+                (tmp_path / Path(fname).name).write_text(fbody, encoding="utf-8")
+
+        unpacked = parse_multi_file_blocks(code, default_entry=entry_file)
+        if len(unpacked) < min_files:
+            return (
+                False,
+                False,
+                0,
+                f"multi-file separation violation: expected >= {min_files} files, got {len(unpacked)}",
+            )
+
+        for fname, fbody in unpacked.items():
+            (tmp_path / fname).write_text(fbody, encoding="utf-8")
+
+        entry_path = tmp_path / entry_file
+        if not entry_path.exists():
+            return False, False, 0, f"missing entry file `{entry_file}`"
 
         chk = subprocess.run(
-            [str(compiler_bin), "check", str(sol_path)],
+            [str(compiler_bin), "check", str(entry_path)],
             capture_output=True,
             text=True,
             timeout=5,
@@ -168,10 +214,10 @@ def verify_and_run_solution(
         m = re.search(r"\((\d+) tokens verified\)", chk.stdout)
         ir_tokens = int(m.group(1)) if m else 0
 
-        full_path = Path(tmp) / "test_run.plang"
-        full_path.write_text(f"{code}\n{test_driver}\n", encoding="utf-8")
+        entry_orig = entry_path.read_text(encoding="utf-8")
+        entry_path.write_text(f"{entry_orig}\n{test_driver}\n", encoding="utf-8")
         run = subprocess.run(
-            [str(compiler_bin), "run", str(full_path)],
+            [str(compiler_bin), "run", str(entry_path)],
             capture_output=True,
             text=True,
             timeout=10,
@@ -260,7 +306,7 @@ def main() -> None:
     parser.add_argument("--model", default="mlx-community/Qwen3.5-9B-4bit")
     parser.add_argument("--adapter-path", default=None)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
-    parser.add_argument("--max-tokens", type=int, default=768)
+    parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=0, help="0 = evaluate all tasks")
     args = parser.parse_args()
@@ -310,7 +356,14 @@ def main() -> None:
 
             code = generate_fn(row)
             ok_compile, ok_run, ir_toks, err = verify_and_run_solution(
-                compiler_bin, code, row["test_driver"], row["expected_stdout"], extra_env
+                compiler_bin,
+                code,
+                row["test_driver"],
+                row["expected_stdout"],
+                extra_env=extra_env,
+                context_files=row.get("context_files") or None,
+                entry_file=row.get("entry_file", "main.plang"),
+                min_files=int(row.get("min_files", 1)),
             )
             if ok_compile:
                 compiled += 1

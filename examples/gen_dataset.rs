@@ -1,17 +1,18 @@
 //! Verified synthetic dataset generator for fine-tuning Qwen3.5-9B (Path 1: English DSL via mlx-lm,
 //! Path 2: Native 4,120-token Prefix IR with VocabMask).
 //!
-//! Covers 26 task families across 3 difficulty tiers (easy / medium / hard) and 4 task formats
-//! (from-scratch function, multi-function micro-app, bug-fix/code-repair, and refactoring),
-//! spanning all 64 core opcodes and #0–#99 standard library intrinsics — including `http.fetch`,
-//! parallel `task.all`/`task.race`, `defer`, `while`/slicing, bitwise ops, and `fold`/`group`.
+//! Covers 29 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
+//! (from-scratch function, multi-function micro-app, multi-file architecture/consumption/refactoring,
+//! bug-fix/code-repair, and refactoring), spanning all 64 core opcodes, #0–#99 standard library
+//! intrinsics, and multi-module linking (`use` / `pub fn` / `pub type`).
 //!
-//! Every generated example is compiled, verified with `verify_module` (520-byte `VocabMask`),
-//! deduplicated across splits (zero train/valid/test leakage), and executed live in the VM against
+//! Every generated example is compiled (via `compile` or `compile_file`), verified with
+//! `verify_module` (520-byte `VocabMask`), deduplicated globally across all splits (zero
+//! intra-split duplicates and zero train/valid/test leakage), and executed live in the VM against
 //! its test driver before being written to disk.
 //!
 //! Usage:
-//!   cargo run --release --example gen_dataset -- --out training/data --count 5200 --seed 42
+//!   cargo run --release --example gen_dataset -- --out training/data --count 5800 --seed 42
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use prefix_compiler::{Vm, VocabId, compile, verify_module};
+use prefix_compiler::{Vm, VocabId, compile, compile_file, verify_module};
 
 pub const SYSTEM_PROMPT: &str = concat!(
     "You are an expert programmer in the v0.1 Prefix DSL (indentation-based English DSL). ",
@@ -41,7 +42,8 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body json}`; ",
     "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; ",
     "json `json.parse`, `json.dump`; env/time `env.get`, `time.now`, `time.sleep`, `time.fmt`; ",
-    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
+    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`.\n",
+    "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type`, keep internal helpers private (`fn`), and import via `use <mod>` + `<mod>.<fn>`."
 );
 
 struct Sample {
@@ -52,6 +54,24 @@ struct Sample {
     dsl: String,
     test_driver: String,
     expected_stdout: Vec<String>,
+}
+
+struct FullSample {
+    base: Sample,
+    context_files: Vec<(String, String)>,
+    entry_file: &'static str,
+    min_files: usize,
+}
+
+impl From<Sample> for FullSample {
+    fn from(base: Sample) -> Self {
+        Self {
+            base,
+            context_files: Vec::new(),
+            entry_file: "main.plang",
+            min_files: 1,
+        }
+    }
 }
 
 struct Rng(u64);
@@ -75,36 +95,39 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 26;
+const NUM_FAMILIES: usize = 29;
 
-fn gen_sample(rng: &mut Rng, family: usize) -> Sample {
+fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
-        0 => gen_math_fn(rng),
-        1 => gen_find_record(rng),
-        2 => gen_collection_pipe(rng),
-        3 => gen_concat_task(rng),
-        4 => gen_string_pipeline(rng),
-        5 => gen_stateful_handler(rng),
-        6 => gen_dict_counter(rng),
-        7 => gen_boxed_closure(rng),
-        8 => gen_loop_control(rng),
-        9 => gen_match_schema(rng),
-        10 => gen_try_catch(rng),
-        11 => gen_recursion(rng),
-        12 => gen_json_task(rng),
-        13 => gen_http_route_task(rng),
-        14 => gen_math_clamp_sqrt(rng),
-        15 => gen_records_merge_copy(rng),
-        16 => gen_seq_rev_zip_enum_str(rng),
-        17 => gen_defer_try(rng),
-        18 => gen_while_slice(rng),
-        19 => gen_bitwise(rng),
-        20 => gen_fold_group(rng),
-        21 => gen_concurrency(rng),
-        22 => gen_http_fetch(rng),
-        23 => gen_bugfix(rng),
-        24 => gen_refactor(rng),
-        _ => gen_multi_fn_app(rng),
+        0 => gen_math_fn(rng).into(),
+        1 => gen_find_record(rng).into(),
+        2 => gen_collection_pipe(rng).into(),
+        3 => gen_concat_task(rng).into(),
+        4 => gen_string_pipeline(rng).into(),
+        5 => gen_stateful_handler(rng).into(),
+        6 => gen_dict_counter(rng).into(),
+        7 => gen_boxed_closure(rng).into(),
+        8 => gen_loop_control(rng).into(),
+        9 => gen_match_schema(rng).into(),
+        10 => gen_try_catch(rng).into(),
+        11 => gen_recursion(rng).into(),
+        12 => gen_json_task(rng).into(),
+        13 => gen_http_route_task(rng).into(),
+        14 => gen_math_clamp_sqrt(rng).into(),
+        15 => gen_records_merge_copy(rng).into(),
+        16 => gen_seq_rev_zip_enum_str(rng).into(),
+        17 => gen_defer_try(rng).into(),
+        18 => gen_while_slice(rng).into(),
+        19 => gen_bitwise(rng).into(),
+        20 => gen_fold_group(rng).into(),
+        21 => gen_concurrency(rng).into(),
+        22 => gen_http_fetch(rng).into(),
+        23 => gen_bugfix(rng).into(),
+        24 => gen_refactor(rng).into(),
+        25 => gen_multi_fn_app(rng).into(),
+        26 => gen_multi_file_arch(rng),
+        27 => gen_multi_file_consume(rng),
+        _ => gen_multi_file_refactor(rng),
     }
 }
 
@@ -2777,6 +2800,567 @@ fn gen_multi_fn_app(rng: &mut Rng) -> Sample {
 }
 
 // ---------------------------------------------------------------------------
+// NEW Family 26: Multi-File Architecture (Scaffold 2–3 Modules from Scratch)
+// ---------------------------------------------------------------------------
+
+fn format_multi_file(files: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    for (i, (name, body)) in files.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("# === file: {name} ===\n"));
+        out.push_str(body.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_multi_file_blocks(dsl: &str, default_entry: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_buf = String::new();
+
+    for line in dsl.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# === file:")
+            && let Some(fname) = rest.strip_suffix("===")
+        {
+            if let Some(prev) = cur_name.take() {
+                files.push((prev, cur_buf.clone()));
+                cur_buf.clear();
+            }
+            cur_name = Some(fname.trim().to_string());
+            continue;
+        }
+        if cur_name.is_some() {
+            cur_buf.push_str(line);
+            cur_buf.push('\n');
+        }
+    }
+    if let Some(last) = cur_name {
+        files.push((last, cur_buf));
+    }
+    if files.is_empty() {
+        files.push((default_entry.to_string(), dsl.to_string()));
+    }
+    files
+}
+
+fn gen_multi_file_arch(rng: &mut Rng) -> FullSample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            // 2-file domain library (private helper + pub type + pub fn) + main.plang
+            let mod_name = *rng.pick(&[
+                "pricing",
+                "billing",
+                "scoring",
+                "rates",
+                "taxes",
+                "discounts",
+            ]);
+            let schema = *rng.pick(&["Item", "LineItem", "Quote", "OrderLine"]);
+            let f_priv = *rng.pick(&["apply_base", "scale_raw", "calc_unit"]);
+            let f_one = *rng.pick(&["calc_one", "unit_total", "net_val"]);
+            let f_batch = *rng.pick(&["batch_total", "sum_all", "total_val"]);
+            let f_entry = *rng.pick(&["run_quote", "process_order", "compute_summary"]);
+            let rate = rng.irange(2, 9);
+            let fee = rng.irange(1, 20);
+            let cap = rng.irange(80, 250);
+
+            let prompt = format!(
+                "Build a 2-file v0.1 DSL project separated by `# === file: <name>.plang ===` headers:\n\
+                 1. `{mod_name}.plang`: declare `pub type {schema} {{name: str val: int}}`, a private helper `fn {f_priv} x` returning `x * {rate} + {fee}`, `pub fn {f_one} item` returning `clamp({f_priv}(item.val), 0, {cap})`, and `pub fn {f_batch} items` returning `items | map {f_one}(it) | sum`.\n\
+                 2. `main.plang`: import `use {mod_name}` and define `fn {f_entry} label items` returning `\"$label:${{{mod_name}.{f_batch}(items)}}\"`."
+            );
+            let lib_src = format!(
+                "pub type {schema} {{name: str val: int}}\n\n\
+                 fn {f_priv} x\n  x * {rate} + {fee}\n\n\
+                 pub fn {f_one} item\n  clamp({f_priv}(item.val), 0, {cap})\n\n\
+                 pub fn {f_batch} items\n  items | map {f_one}(it) | sum\n"
+            );
+            let main_src = format!(
+                "use {mod_name}\n\n\
+                 fn {f_entry} label items\n  total = {mod_name}.{f_batch}(items)\n  \"$label:$total\"\n"
+            );
+            let lib_file = format!("{mod_name}.plang");
+            let dsl = format_multi_file(&[(&lib_file, lib_src), ("main.plang", main_src)]);
+
+            let v1 = rng.irange(3, 25);
+            let v2 = rng.irange(5, 40);
+            let c1 = (v1 * rate + fee).clamp(0, cap);
+            let c2 = (v2 * rate + fee).clamp(0, cap);
+            let driver = format!(
+                "out {f_entry} \"inv\" [{{name: \"a\" val: {v1}}} {{name: \"b\" val: {v2}}}]\n"
+            );
+            FullSample {
+                base: Sample {
+                    category: "multi_file_arch",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("inv:{}", c1 + c2)],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+        1 => {
+            // 3-file diamond import: core <- service <- main (and main -> core)
+            let m_core = *rng.pick(&["math_core", "num_util", "vec_core", "bounds"]);
+            let m_svc = *rng.pick(&["stats", "report", "metrics", "summary"]);
+            let f_priv = *rng.pick(&["weight", "adjust", "bump"]);
+            let f_clip = *rng.pick(&["clip_val", "bound_num", "limit_val"]);
+            let f_sum = *rng.pick(&["weighted_sum", "scaled_total", "sum_adj"]);
+            let f_rep = *rng.pick(&["summarize", "build_stats", "make_report"]);
+            let f_entry = *rng.pick(&["run_report", "eval_series", "exec_summary"]);
+            let lo = rng.irange(0, 15);
+            let hi = rng.irange(50, 120);
+            let mult = rng.irange(2, 5);
+
+            let prompt = format!(
+                "Design a 3-file v0.1 DSL project with a diamond import (`{m_core}` <- `{m_svc}` <- `main`, plus `main` importing `{m_core}`) using `# === file: <name>.plang ===` headers:\n\
+                 1. `{m_core}.plang`: private `fn {f_priv} x` returning `x * {mult}`; `pub fn {f_clip} x` clamping `x` to `[{lo}, {hi}]`; `pub fn {f_sum} xs` returning `xs | map {f_priv}({f_clip}(it)) | sum`.\n\
+                 2. `{m_svc}.plang`: `use {m_core}`; `pub fn {f_rep} label xs` returning `{{label count: len xs total: {m_core}.{f_sum}(xs)}}`.\n\
+                 3. `main.plang`: `use {m_core}` and `use {m_svc}`; `fn {f_entry} label xs extra` returning `\"${{r.label}}:${{r.total}}:${{{m_core}.{f_clip}(extra)}}\"` where `r = {m_svc}.{f_rep}(label, xs)`."
+            );
+            let core_src = format!(
+                "fn {f_priv} x\n  x * {mult}\n\n\
+                 pub fn {f_clip} x\n  clamp(x, {lo}, {hi})\n\n\
+                 pub fn {f_sum} xs\n  xs | map {f_priv}({f_clip}(it)) | sum\n"
+            );
+            let svc_src = format!(
+                "use {m_core}\n\n\
+                 pub fn {f_rep} label xs\n  {{label count: len xs total: {m_core}.{f_sum}(xs)}}\n"
+            );
+            let main_src = format!(
+                "use {m_core}\nuse {m_svc}\n\n\
+                 fn {f_entry} label xs extra\n  r = {m_svc}.{f_rep}(label, xs)\n  c = {m_core}.{f_clip}(extra)\n  \"${{r.label}}:${{r.total}}:$c\"\n"
+            );
+            let core_file = format!("{m_core}.plang");
+            let svc_file = format!("{m_svc}.plang");
+            let dsl = format_multi_file(&[
+                (&core_file, core_src),
+                (&svc_file, svc_src),
+                ("main.plang", main_src),
+            ]);
+
+            let a = lo - 5;
+            let b = (lo + hi) / 2;
+            let c = hi + 30;
+            let extra = hi + 50;
+            let tot = (a.clamp(lo, hi) + b.clamp(lo, hi) + c.clamp(lo, hi)) * mult;
+            let driver = format!("out {f_entry} \"s1\" [{a} {b} {c}] {extra}\n");
+            FullSample {
+                base: Sample {
+                    category: "multi_file_arch",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("s1:{tot}:{hi}")],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 3,
+            }
+        }
+        _ => {
+            // 3-file layered app: store + analytics + main
+            let m_store = *rng.pick(&["store", "repo", "ledger", "vault", "catalog"]);
+            let m_ana = *rng.pick(&["analytics", "queries", "rollup", "insights"]);
+            let f_mk = *rng.pick(&["create", "new_store", "init_repo"]);
+            let f_add = *rng.pick(&["add", "insert", "record"]);
+            let f_tot = *rng.pick(&["total_cat", "sum_cat", "cat_sum"]);
+            let f_cnt = *rng.pick(&["count_above", "high_count", "over_limit"]);
+            let f_entry = *rng.pick(&["run_pipeline", "eval_ledger", "run_app"]);
+            let start_id = rng.irange(1, 5);
+            let thresh = rng.irange(15, 35);
+
+            let prompt = format!(
+                "Build a 3-file layered v0.1 DSL application using `# === file: <name>.plang ===` headers:\n\
+                 1. `{m_store}.plang`: private helper `fn make_row id cat val` returning `{{id cat val}}`; `pub fn {f_mk}` returning `{{next_id: {start_id} rows: []}}`; `pub fn {f_add} st cat val` creating a row via `make_row`, incrementing `st.next_id`, pushing onto `st.rows`, and returning the row.\n\
+                 2. `{m_ana}.plang`: `pub fn {f_tot} st cat` summing `val` for rows with `it.cat == cat`; `pub fn {f_cnt} st cut` returning `len(st.rows | keep it.val >= cut)`.\n\
+                 3. `main.plang`: `use {m_store}` and `use {m_ana}`; `fn {f_entry} entries cat` creating a store, inserting every `{{cat val}}` entry, and returning `\"${{{m_ana}.{f_tot}(st, cat)}}:${{{m_ana}.{f_cnt}(st, {thresh})}}:${{st.next_id}}\"`."
+            );
+            let store_src = format!(
+                "fn make_row id cat val\n  {{id cat val}}\n\n\
+                 pub fn {f_mk}\n  {{next_id: {start_id} rows: []}}\n\n\
+                 pub fn {f_add} st cat val\n  row = make_row(st.next_id, cat, val)\n  st.next_id += 1\n  st.rows.push row\n  row\n"
+            );
+            let ana_src = format!(
+                "pub fn {f_tot} st cat\n  st.rows | keep it.cat == cat | map it.val | sum\n\n\
+                 pub fn {f_cnt} st cut\n  len(st.rows | keep it.val >= cut)\n"
+            );
+            let main_src = format!(
+                "use {m_store}\nuse {m_ana}\n\n\
+                 fn {f_entry} entries cat\n  st = {m_store}.{f_mk}()\n  for e in entries\n    {m_store}.{f_add}(st, e.cat, e.val)\n  tot = {m_ana}.{f_tot}(st, cat)\n  cnt = {m_ana}.{f_cnt}(st, {thresh})\n  \"$tot:$cnt:${{st.next_id}}\"\n"
+            );
+            let store_file = format!("{m_store}.plang");
+            let ana_file = format!("{m_ana}.plang");
+            let dsl = format_multi_file(&[
+                (&store_file, store_src),
+                (&ana_file, ana_src),
+                ("main.plang", main_src),
+            ]);
+
+            let v1 = thresh + 10;
+            let v2 = thresh - 5;
+            let v3 = thresh + 2;
+            let driver = format!(
+                "out {f_entry} [{{cat: \"a\" val: {v1}}} {{cat: \"b\" val: {v2}}} {{cat: \"a\" val: {v3}}}] \"a\"\n"
+            );
+            FullSample {
+                base: Sample {
+                    category: "multi_file_arch",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("{}:2:{}", v1 + v3, start_id + 3)],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 3,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 27: Multi-File Consume (Given Existing Module(s), Write `main.plang`)
+// ---------------------------------------------------------------------------
+
+fn gen_multi_file_consume(rng: &mut Rng) -> FullSample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            // Given 1 existing module with private + pub symbols, write main.plang consuming only pub API
+            let m_lib = *rng.pick(&[
+                "calc_util",
+                "score_lib",
+                "rule_calc",
+                "price_lib",
+                "tax_util",
+            ]);
+            let f_priv = *rng.pick(&["raw_bias", "secret_step", "inner_scale"]);
+            let f_pub1 = *rng.pick(&["normalize", "adjust_one", "eval_item"]);
+            let f_pub2 = *rng.pick(&["total_scores", "sum_batch", "aggregate"]);
+            let f_entry = *rng.pick(&["run_check", "score_report", "compute_out"]);
+            let mult = rng.irange(2, 7);
+            let offset = rng.irange(1, 15);
+            let sep = *rng.pick(&[":", "|", "-"]);
+
+            let lib_src = format!(
+                "fn {f_priv} x\n  x * {mult} + {offset}\n\n\
+                 pub fn {f_pub1} x\n  max({f_priv}(x), 0)\n\n\
+                 pub fn {f_pub2} xs\n  xs | map {f_pub1}(it) | sum\n"
+            );
+            let prompt = format!(
+                "You are working in a multi-file v0.1 DSL project. This module already exists in the workspace:\n\n\
+                 # === file: {m_lib}.plang ===\n{lib_src}\n\
+                 Write `main.plang` that imports `{m_lib}` (`use {m_lib}`) and defines `fn {f_entry} label xs extra` using ONLY the exported `pub` functions to return `\"$label{sep}$total{sep}$one\"` where `total = {m_lib}.{f_pub2}(xs)` and `one = {m_lib}.{f_pub1}(extra)`."
+            );
+            let main_src = format!(
+                "use {m_lib}\n\n\
+                 fn {f_entry} label xs extra\n  total = {m_lib}.{f_pub2}(xs)\n  one = {m_lib}.{f_pub1}(extra)\n  \"$label{sep}$total{sep}$one\"\n"
+            );
+            let a = rng.irange(1, 12);
+            let b = rng.irange(1, 12);
+            let extra = rng.irange(2, 15);
+            let tot = (a * mult + offset).max(0) + (b * mult + offset).max(0);
+            let one = (extra * mult + offset).max(0);
+            let driver = format!("out {f_entry} \"ok\" [{a} {b}] {extra}\n");
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_consume",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl: main_src,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("ok{sep}{tot}{sep}{one}")],
+                },
+                context_files: vec![(format!("{m_lib}.plang"), lib_src)],
+                entry_file: "main.plang",
+                min_files: 1,
+            }
+        }
+        1 => {
+            // Given 2 existing helper modules (fmt + calc), write main.plang composing both
+            let m_fmt = *rng.pick(&["fmt_util", "text_lib", "slug_util", "label_fmt"]);
+            let m_calc = *rng.pick(&["calc_util", "score_lib", "rule_calc", "num_ops"]);
+            let f_fmt = *rng.pick(&["clean_tag", "slug_key", "norm_label"]);
+            let f_calc = *rng.pick(&["weighted_sum", "net_total", "calc_total"]);
+            let f_entry = *rng.pick(&["build_line", "format_total", "emit_metric"]);
+            let sep = *rng.pick(&["-", "_", ":"]);
+            let join_sep = *rng.pick(&["=", ":", "->"]);
+            let mult = rng.irange(2, 6);
+
+            let fmt_src = format!(
+                "pub fn {f_fmt} raw\n  raw | trim | lower | split \" \" | join \"{sep}\"\n"
+            );
+            let calc_src = format!(
+                "pub fn {f_calc} xs\n  xs | keep it > 0 | map it * {mult} | sum\n"
+            );
+            let prompt = format!(
+                "These two helper modules already exist in the project:\n\n\
+                 # === file: {m_fmt}.plang ===\n{fmt_src}\n\
+                 # === file: {m_calc}.plang ===\n{calc_src}\n\
+                 Write `main.plang` that imports both modules and defines `fn {f_entry} raw_tag nums` returning `\"$tag{join_sep}$val\"` using `{m_fmt}.{f_fmt}` and `{m_calc}.{f_calc}`."
+            );
+            let main_src = format!(
+                "use {m_fmt}\nuse {m_calc}\n\n\
+                 fn {f_entry} raw_tag nums\n  tag = {m_fmt}.{f_fmt}(raw_tag)\n  val = {m_calc}.{f_calc}(nums)\n  \"$tag{join_sep}$val\"\n"
+            );
+            let n1 = rng.irange(2, 15);
+            let n2 = rng.irange(2, 15);
+            let exp_val = (n1 + n2) * mult;
+            let driver = format!("out {f_entry} \"  Core API  \" [-4 {n1} 0 {n2}]\n");
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_consume",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl: main_src,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("core{sep}api{join_sep}{exp_val}")],
+                },
+                context_files: vec![
+                    (format!("{m_fmt}.plang"), fmt_src),
+                    (format!("{m_calc}.plang"), calc_src),
+                ],
+                entry_file: "main.plang",
+                min_files: 1,
+            }
+        }
+        _ => {
+            // Given an existing stateful store module, write main.plang driver function
+            let m_store = *rng.pick(&["store", "repo", "vault", "catalog", "registry"]);
+            let f_new = *rng.pick(&["new_store", "create", "init_store"]);
+            let f_put = *rng.pick(&["put_item", "add_item", "insert"]);
+            let f_find = *rng.pick(&["find_by_id", "get_item", "lookup"]);
+            let f_entry = *rng.pick(&["run_lookup", "demo_store", "fetch_pair"]);
+            let miss = *rng.pick(&["missing", "none_found", "unknown", "absent"]);
+            let field = *rng.pick(&["name", "title", "label"]);
+
+            let store_src = format!(
+                "pub fn {f_new}\n  {{next_id: 1 items: []}}\n\n\
+                 pub fn {f_put} st {field}\n  rec = {{id: st.next_id {field}}}\n  st.next_id += 1\n  st.items.push rec\n  rec\n\n\
+                 pub fn {f_find} st id\n  st.items | find it.id == id\n"
+            );
+            let prompt = format!(
+                "Given the existing module `{m_store}.plang`:\n\n\
+                 # === file: {m_store}.plang ===\n{store_src}\n\
+                 Write `main.plang` that imports `{m_store}` and defines `fn {f_entry} names target_id` which creates a store via `{m_store}.{f_new}()`, inserts each string in `names` via `{m_store}.{f_put}`, looks up `target_id` via `{m_store}.{f_find}`, and returns `hit?.{field} ?? \"{miss}\"`."
+            );
+            let main_src = format!(
+                "use {m_store}\n\n\
+                 fn {f_entry} names target_id\n  st = {m_store}.{f_new}()\n  for n in names\n    {m_store}.{f_put}(st, n)\n  hit = {m_store}.{f_find}(st, target_id)\n  hit?.{field} ?? \"{miss}\"\n"
+            );
+            let pick_idx = rng.range(1, 4);
+            let found = match pick_idx {
+                1 => "alpha",
+                2 => "beta",
+                _ => "gamma",
+            };
+            let driver = format!(
+                "out {f_entry} [\"alpha\" \"beta\" \"gamma\"] {pick_idx}\n\
+                 out {f_entry} [\"alpha\" \"beta\" \"gamma\"] 99\n"
+            );
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_consume",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl: main_src,
+                    test_driver: driver,
+                    expected_stdout: vec![found.to_string(), miss.to_string()],
+                },
+                context_files: vec![(format!("{m_store}.plang"), store_src)],
+                entry_file: "main.plang",
+                min_files: 1,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 28: Multi-File Refactoring & Cross-File Visibility Bugfixes
+// ---------------------------------------------------------------------------
+
+fn gen_multi_file_refactor(rng: &mut Rng) -> FullSample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            // Split a single-file monolith into <lib>.plang (private helper + pub fn) + main.plang
+            let m_lib = *rng.pick(&[
+                "pricing",
+                "billing",
+                "metrics",
+                "scoring",
+                "rates",
+                "filters",
+            ]);
+            let f_priv = *rng.pick(&["raw_score", "base_calc", "step_val"]);
+            let f_pub = *rng.pick(&["compute_total", "summarize_nums", "eval_batch"]);
+            let f_entry = *rng.pick(&["run_task", "format_report", "make_output"]);
+            let thresh = rng.irange(2, 12);
+            let mult = rng.irange(2, 7);
+            let bonus = rng.irange(1, 15);
+            let sep = *rng.pick(&[":", "=", "|"]);
+
+            let monolith = format!(
+                "fn {f_priv} x\n  x * {mult} + {bonus}\n\n\
+                 fn {f_pub} xs\n  xs | keep it >= {thresh} | map {f_priv}(it) | sum\n\n\
+                 fn {f_entry} tag xs\n  val = {f_pub}(xs)\n  \"$tag{sep}$val\"\n"
+            );
+            let lib_src = format!(
+                "fn {f_priv} x\n  x * {mult} + {bonus}\n\n\
+                 pub fn {f_pub} xs\n  xs | keep it >= {thresh} | map {f_priv}(it) | sum\n"
+            );
+            let main_src = format!(
+                "use {m_lib}\n\n\
+                 fn {f_entry} tag xs\n  val = {m_lib}.{f_pub}(xs)\n  \"$tag{sep}$val\"\n"
+            );
+            let lib_file = format!("{m_lib}.plang");
+            let dsl = format_multi_file(&[(&lib_file, lib_src), ("main.plang", main_src)]);
+            let prompt = format!(
+                "Refactor this single-file v0.1 DSL script into 2 cleanly separated files using `# === file: <name>.plang ===` headers:\n\
+                 - Move `{f_priv}` (keep it private!) and `{f_pub}` (export as `pub fn`) into `{m_lib}.plang`.\n\
+                 - Keep `{f_entry}` in `main.plang`, importing `{m_lib}` and calling `{m_lib}.{f_pub}`.\n\n{monolith}"
+            );
+
+            let nums = [1i64, thresh, thresh + 4, thresh - 1, thresh + 9];
+            let exp: i64 = nums
+                .iter()
+                .copied()
+                .filter(|&v| v >= thresh)
+                .map(|v| v * mult + bonus)
+                .sum();
+            let list_s = nums
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = format!("out {f_entry} \"res\" [{list_s}]\n");
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_refactor",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("res{sep}{exp}")],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+        1 => {
+            // Fix cross-file visibility bug (missing `pub` on exported function, keep helper private)
+            let m_lib = *rng.pick(&["math_ext", "num_lib", "util_mod", "ops_lib", "calc_mod"]);
+            let f_priv = *rng.pick(&["inner_mul", "helper_step", "base_scale"]);
+            let f_pub = *rng.pick(&["transform", "calc_val", "eval_num", "apply_rule"]);
+            let f_entry = *rng.pick(&["run_calc", "exec_val", "compute"]);
+            let mult = rng.irange(2, 9);
+            let add = rng.irange(1, 25);
+
+            let buggy_lib = format!(
+                "fn {f_priv} x\n  x * {mult}\n\n\
+                 fn {f_pub} x\n  {f_priv}(x) + {add}\n"
+            );
+            let fixed_lib = format!(
+                "fn {f_priv} x\n  x * {mult}\n\n\
+                 pub fn {f_pub} x\n  {f_priv}(x) + {add}\n"
+            );
+            let main_src = format!(
+                "use {m_lib}\n\n\
+                 fn {f_entry} n\n  {m_lib}.{f_pub}(n)\n"
+            );
+            let lib_file = format!("{m_lib}.plang");
+            let buggy_all = format_multi_file(&[(&lib_file, buggy_lib), ("main.plang", main_src.clone())]);
+            let fixed_all = format_multi_file(&[(&lib_file, fixed_lib), ("main.plang", main_src)]);
+            let prompt = format!(
+                "Fix the cross-file compile error (`symbol '{f_pub}' is not exported by module '{m_lib}'`) in this 2-file v0.1 DSL project. Keep `{f_priv}` private and output both files with `# === file: <name>.plang ===` headers:\n\n{buggy_all}"
+            );
+            let n = rng.irange(3, 30);
+            let driver = format!("out {f_entry} {n}\n");
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_refactor",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl: fixed_all,
+                    test_driver: driver,
+                    expected_stdout: vec![(n * mult + add).to_string()],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+        _ => {
+            // Fix missing `use <lib>` and unqualified cross-module call in `main.plang`
+            let m_lib = *rng.pick(&["fmt_ext", "str_mod", "tag_lib", "clean_mod", "text_ext"]);
+            let f_pub = *rng.pick(&["slug", "normalize", "make_tag", "clean_str"]);
+            let f_entry = *rng.pick(&["build_key", "run_fmt", "label_of"]);
+            let sep = *rng.pick(&["-", "_", ".", ":"]);
+            let pfx = *rng.pick(&["id", "key", "tag", "doc", "svc"]);
+
+            let lib_src = format!(
+                "pub fn {f_pub} s\n  s | trim | lower | split \" \" | join \"{sep}\"\n"
+            );
+            let buggy_main = format!(
+                "fn {f_entry} raw\n  v = {f_pub}(raw)\n  \"{pfx}{sep}$v\"\n"
+            );
+            let fixed_main = format!(
+                "use {m_lib}\n\n\
+                 fn {f_entry} raw\n  v = {m_lib}.{f_pub}(raw)\n  \"{pfx}{sep}$v\"\n"
+            );
+            let lib_file = format!("{m_lib}.plang");
+            let buggy_all = format_multi_file(&[(&lib_file, lib_src.clone()), ("main.plang", buggy_main)]);
+            let fixed_all = format_multi_file(&[(&lib_file, lib_src), ("main.plang", fixed_main)]);
+            let prompt = format!(
+                "Fix the cross-file import bug in `main.plang` (it calls `{f_pub}` without `use {m_lib}` or the `{m_lib}.` qualifier). Output both files with `# === file: <name>.plang ===` headers:\n\n{buggy_all}"
+            );
+            let driver = format!("out {f_entry} \"  Hello Rust  \"\n");
+
+            FullSample {
+                base: Sample {
+                    category: "multi_file_refactor",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl: fixed_all,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("{pfx}{sep}hello{sep}rust")],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JSONL Serialization & Main Driver
 // ---------------------------------------------------------------------------
 
@@ -2810,28 +3394,37 @@ fn write_chat_jsonl(w: &mut BufWriter<File>, prompt: &str, dsl: &str) -> std::io
 
 fn write_ir_jsonl(
     w: &mut BufWriter<File>,
-    sample: &Sample,
+    sample: &FullSample,
     flat_ir: &str,
     vocab_ids: &[u16],
 ) -> std::io::Result<()> {
     let ids_str: Vec<String> = vocab_ids.iter().map(ToString::to_string).collect();
     let exp_str: Vec<String> = sample
+        .base
         .expected_stdout
         .iter()
         .map(|s| json_escape(s))
         .collect();
+    let ctx_pairs: Vec<String> = sample
+        .context_files
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json_escape(k), json_escape(v)))
+        .collect();
     writeln!(
         w,
-        "{{\"category\":{},\"difficulty\":{},\"task_type\":{},\"prompt\":{},\"dsl\":{},\"flat_ir\":{},\"vocab_ids\":[{}],\"ir_tokens\":{},\"test_driver\":{},\"expected_stdout\":[{}]}}",
-        json_escape(sample.category),
-        json_escape(sample.difficulty),
-        json_escape(sample.task_type),
-        json_escape(&sample.prompt),
-        json_escape(sample.dsl.trim_end()),
+        "{{\"category\":{},\"difficulty\":{},\"task_type\":{},\"entry_file\":{},\"min_files\":{},\"context_files\":{{{}}},\"prompt\":{},\"dsl\":{},\"flat_ir\":{},\"vocab_ids\":[{}],\"ir_tokens\":{},\"test_driver\":{},\"expected_stdout\":[{}]}}",
+        json_escape(sample.base.category),
+        json_escape(sample.base.difficulty),
+        json_escape(sample.base.task_type),
+        json_escape(sample.entry_file),
+        sample.min_files,
+        ctx_pairs.join(","),
+        json_escape(&sample.base.prompt),
+        json_escape(sample.base.dsl.trim_end()),
         json_escape(flat_ir),
         ids_str.join(","),
         vocab_ids.len(),
-        json_escape(&sample.test_driver),
+        json_escape(&sample.base.test_driver),
         exp_str.join(","),
     )
 }
@@ -2839,7 +3432,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 5200;
+    let mut count: usize = 5800;
     let mut seed: u64 = 42;
 
     let mut i = 1;
@@ -2871,6 +3464,11 @@ fn main() {
     fs::create_dir_all(&out_dir).expect("create output directory");
     let out_path = Path::new(&out_dir);
 
+    // Scratch workspace for compiling & linking multi-file samples via `compile_file`
+    let mf_ws = env::temp_dir().join(format!("prefix_gen_mf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&mf_ws);
+    fs::create_dir_all(&mf_ws).expect("create multi-file scratch dir");
+
     let mut f_train = BufWriter::new(File::create(out_path.join("train.jsonl")).unwrap());
     let mut f_valid = BufWriter::new(File::create(out_path.join("valid.jsonl")).unwrap());
     let mut f_test = BufWriter::new(File::create(out_path.join("test.jsonl")).unwrap());
@@ -2898,7 +3496,7 @@ fn main() {
         let mut sample = gen_sample(&mut rng, idx);
         let mut unique = false;
         for _ in 0..256 {
-            let sig = format!("{}\x1f{}", sample.prompt, sample.dsl);
+            let sig = format!("{}\x1f{}", sample.base.prompt, sample.base.dsl);
             if seen_all.insert(sig) {
                 unique = true;
                 break;
@@ -2909,19 +3507,81 @@ fn main() {
         assert!(
             unique,
             "family {} exhausted unique combinations at idx={idx}; expand its combinatorial space",
-            sample.category
+            sample.base.category
         );
 
-        // 1. Compile & grammar-verify the standalone solution DSL
-        let sol_mod = compile(&sample.dsl).unwrap_or_else(|e| {
-            panic!(
-                "generator produced invalid DSL ({}): {e}\n{}",
-                sample.category, sample.dsl
-            )
-        });
-        verify_module(&sol_mod).unwrap_or_else(|e| {
-            panic!("generator failed grammar verify ({}): {e}", sample.category)
-        });
+        let is_multi_file = !sample.context_files.is_empty()
+            || sample.min_files > 1
+            || sample.base.dsl.contains("# === file:");
+
+        // 1. Compile & grammar-verify the standalone solution (single-file or multi-file linked)
+        let (sol_mod, run_mod) = if is_multi_file {
+            // Clear scratch dir between samples
+            for entry in fs::read_dir(&mf_ws).unwrap() {
+                let p = entry.unwrap().path();
+                let _ = fs::remove_file(p);
+            }
+            for (name, body) in &sample.context_files {
+                fs::write(mf_ws.join(name), body).unwrap();
+            }
+            let unpacked = parse_multi_file_blocks(&sample.base.dsl, sample.entry_file);
+            assert!(
+                unpacked.len() >= sample.min_files,
+                "multi-file sample {} expected >= {} files, got {}",
+                sample.base.category,
+                sample.min_files,
+                unpacked.len()
+            );
+            for (name, body) in &unpacked {
+                fs::write(mf_ws.join(name), body).unwrap();
+            }
+            let entry_path = mf_ws.join(sample.entry_file);
+            let sol_mod = compile_file(&entry_path).unwrap_or_else(|e| {
+                panic!(
+                    "generator produced invalid multi-file project ({}): {e}\n{}",
+                    sample.base.category, sample.base.dsl
+                )
+            });
+            verify_module(&sol_mod).unwrap_or_else(|e| {
+                panic!(
+                    "multi-file sample failed grammar verify ({}): {e}",
+                    sample.base.category
+                )
+            });
+
+            // Append test_driver to entry file and compile+link again for VM execution
+            let entry_orig = fs::read_to_string(&entry_path).unwrap();
+            let combined_entry = format!("{entry_orig}\n{}", sample.base.test_driver);
+            fs::write(&entry_path, &combined_entry).unwrap();
+            let run_mod = compile_file(&entry_path).unwrap_or_else(|e| {
+                panic!(
+                    "multi-file combined test failed compile ({}): {e}\n{combined_entry}",
+                    sample.base.category
+                )
+            });
+            (sol_mod, run_mod)
+        } else {
+            let sol_mod = compile(&sample.base.dsl).unwrap_or_else(|e| {
+                panic!(
+                    "generator produced invalid DSL ({}): {e}\n{}",
+                    sample.base.category, sample.base.dsl
+                )
+            });
+            verify_module(&sol_mod).unwrap_or_else(|e| {
+                panic!(
+                    "generator failed grammar verify ({}): {e}",
+                    sample.base.category
+                )
+            });
+            let combined = format!("{}\n{}", sample.base.dsl, sample.base.test_driver);
+            let run_mod = compile(&combined).unwrap_or_else(|e| {
+                panic!(
+                    "combined test failed compile ({}): {e}\n{combined}",
+                    sample.base.category
+                )
+            });
+            (sol_mod, run_mod)
+        };
 
         let vocab_ids: Vec<u16> = sol_mod
             .tokens
@@ -2930,55 +3590,49 @@ fn main() {
             .collect();
         let flat_ir = sol_mod.format_flat();
         total_ir_tokens += vocab_ids.len();
-        *diff_counts.entry(sample.difficulty).or_insert(0) += 1;
-        *type_counts.entry(sample.task_type).or_insert(0) += 1;
+        *diff_counts.entry(sample.base.difficulty).or_insert(0) += 1;
+        *type_counts.entry(sample.base.task_type).or_insert(0) += 1;
 
-        // 2. Compile + verify + execute solution + test driver in VM
-        let combined = format!("{}\n{}", sample.dsl, sample.test_driver);
-        let run_mod = compile(&combined).unwrap_or_else(|e| {
-            panic!(
-                "combined test failed compile ({}): {e}\n{combined}",
-                sample.category
-            )
-        });
+        // 2. Verify & execute combined module in VM
         verify_module(&run_mod).expect("verify combined");
         let mut vm = Vm::new(run_mod).expect("init vm");
         vm.run_main().unwrap_or_else(|e| {
             panic!(
-                "VM execution failed ({}): {e}\n{combined}",
-                sample.category
+                "VM execution failed ({}): {e}\n{}",
+                sample.base.category, sample.base.dsl
             )
         });
         assert_eq!(
-            vm.stdout, sample.expected_stdout,
+            vm.stdout, sample.base.expected_stdout,
             "VM output mismatch in {}:\n{}",
-            sample.category, combined
+            sample.base.category, sample.base.dsl
         );
 
         // 3. Deterministic 80 / 10 / 10 split stratified evenly across all NUM_FAMILIES
         match bucket {
             8 => {
-                write_chat_jsonl(&mut f_valid, &sample.prompt, &sample.dsl).unwrap();
+                write_chat_jsonl(&mut f_valid, &sample.base.prompt, &sample.base.dsl).unwrap();
                 write_ir_jsonl(&mut f_ir_valid, &sample, &flat_ir, &vocab_ids).unwrap();
                 valid_n += 1;
             }
             9 => {
-                write_chat_jsonl(&mut f_test, &sample.prompt, &sample.dsl).unwrap();
+                write_chat_jsonl(&mut f_test, &sample.base.prompt, &sample.base.dsl).unwrap();
                 write_ir_jsonl(&mut f_eval, &sample, &flat_ir, &vocab_ids).unwrap();
-                if sample.difficulty == "hard" {
+                if sample.base.difficulty == "hard" {
                     write_ir_jsonl(&mut f_eval_hard, &sample, &flat_ir, &vocab_ids).unwrap();
                     hard_eval_n += 1;
                 }
                 test_n += 1;
             }
             _ => {
-                write_chat_jsonl(&mut f_train, &sample.prompt, &sample.dsl).unwrap();
+                write_chat_jsonl(&mut f_train, &sample.base.prompt, &sample.base.dsl).unwrap();
                 write_ir_jsonl(&mut f_ir_train, &sample, &flat_ir, &vocab_ids).unwrap();
                 train_n += 1;
             }
         }
     }
 
+    let _ = fs::remove_dir_all(&mf_ws);
     assert_eq!(seen_all.len(), count);
     println!(
         "Generated {count} 100%-verified, 100%-unique examples into `{out_dir}` across {NUM_FAMILIES} families (avg {:.1} IR tokens/example):",
@@ -2995,11 +3649,12 @@ fn main() {
         diff_counts.get("hard").copied().unwrap_or(0),
     );
     println!(
-        "  • Task formats:   generate={}, bugfix={}, refactor={}, multi_fn={}",
+        "  • Task formats:   generate={}, bugfix={}, refactor={}, multi_fn={}, multi_file={}",
         type_counts.get("generate").copied().unwrap_or(0),
         type_counts.get("bugfix").copied().unwrap_or(0),
         type_counts.get("refactor").copied().unwrap_or(0),
         type_counts.get("multi_fn").copied().unwrap_or(0),
+        type_counts.get("multi_file").copied().unwrap_or(0),
     );
     println!(
         "  • Split hygiene:  {}/{count} globally unique, 0 cross-split collisions ({dedup_retries} dedup redraws)",

@@ -3,14 +3,14 @@ set -euo pipefail
 
 # One-command training launcher for Qwen3.5-9B-4bit on Apple Silicon (M3 36 GB).
 # Usage:
-#   ./training/train_mlx.sh             # generate 5200 verified examples + full LoRA run
+#   ./training/train_mlx.sh             # generate 5800 verified examples + full LoRA run
 #   ./training/train_mlx.sh --smoke     # quick 5-step backward-pass / memory smoke test
-#   COUNT=10400 ./training/train_mlx.sh # custom dataset size (multiples of 260 recommended)
+#   COUNT=11600 ./training/train_mlx.sh # custom dataset size (multiples of 290 recommended)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-COUNT="${COUNT:-5200}"
+COUNT="${COUNT:-5800}"
 MODEL="${MODEL:-mlx-community/Qwen3.5-9B-4bit}"
 
 echo "==> Step 1: Building release compiler & generating ${COUNT} VM-verified examples..."
