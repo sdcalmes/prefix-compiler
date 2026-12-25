@@ -1,0 +1,163 @@
+# v0.1 Standard Library & Built-In Type Reference
+
+Standard library intrinsics occupy fixed function IDs **`#0`–`#127`** (see [`src/intrinsics.rs`](../src/intrinsics.rs)), giving both the VM and Tier 3 AOT native binaries zero-overhead direct dispatch without declaring them in the sidecar `fn` table. User-defined functions start at `#128`.
+
+---
+
+## Built-In Type IDs (`T:0`–`T:15`)
+
+User-defined `type` schemas start at `T:16`. Built-in types can be used in `type` field annotations, HTTP route body schemas, and `match` patterns:
+
+| ID | Name | Alias | Matches |
+|---|---|---|---|
+| `T:0` | `int` | — | 64-bit signed integer (`i64`) |
+| `T:1` | `flt` | `float` | 64-bit IEEE-754 float (`f64`) |
+| `T:2` | `str` | — | UTF-8 string |
+| `T:3` | `bool` | — | `true` / `false` |
+| `T:4` | `none` | — | `none` |
+| `T:5` | `any` | — | Any runtime value |
+| `T:6` | `list` | — | Mutable dynamic list |
+| `T:7` | `rec` | — | Record (`{k: v}`) |
+| `T:8` | `dict` | — | Insertion-ordered hash map (`dict{k: v}`) |
+| `T:9` | `fn` | — | Function or closure |
+
+---
+
+## `#0`–`#15` — Conversions & Math
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#0` | `int` | `int x` | Convert `int`, `flt` (truncates), `bool` (`1`/`0`), or numeric `str` to `int`; returns `none` on invalid string |
+| `#1` | `float` | `float x` | Convert `int`, `flt`, `bool`, or numeric `str` to `flt`; returns `none` on invalid string |
+| `#2` | `str` | `str x` | Format any value as a UTF-8 string (zero-alloc fast path if already `str`) |
+| `#3` | `bool` | `bool x` | Truthiness conversion (`none`, `false`, `0`, `0.0`, `""`, `[]`, empty `dict` are falsy) |
+| `#4` | `type` | `type x` | Return runtime type name string (`"int"`, `"flt"`, `"str"`, `"bool"`, `"none"`, `"list"`, `"rec"`, `"dict"`, `"fn"`) |
+| `#5` | `abs` | `abs x` | Absolute value of `int` or `flt` |
+| `#6` | `min` | `min(a, b)` / `min xs` | Minimum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
+| `#7` | `max` | `max(a, b)` / `max xs` | Maximum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
+| `#8` | `round` | `round x` | Round `flt` to nearest `int` (`int` passes through) |
+| `#9` | `floor` | `floor x` | Floor `flt` to `int` |
+| `#10` | `ceil` | `ceil x` | Ceiling `flt` to `int` |
+| `#11` | `sqrt` | `sqrt x` | Square root as `flt` (`fail` on negative input) |
+| `#12` | `clamp` | `clamp(x, lo, hi)` | Clamp numeric `x` into closed interval `[lo, hi]` |
+
+---
+
+## `#16`–`#31` — Collections & Pipes
+
+All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | map it * 2 | sum`).
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#16` | `keep` | `xs \| keep pred` | Filter elements where `pred(el)` is truthy |
+| `#17` | `map` | `xs \| map f` | Transform each element with `f(el)` |
+| `#18` | `find` | `xs \| find pred` | First element where `pred(el)` is truthy, or `none` |
+| `#19` | `fold` | `xs \| fold init fn acc x -> ...` | Left fold starting from `init` |
+| `#20` | `any` | `xs \| any pred` (or `xs \| any`) | `true` if any element satisfies `pred` (or is truthy); short-circuits |
+| `#21` | `all` | `xs \| all pred` (or `xs \| all`) | `true` if all elements satisfy `pred` (or are truthy); short-circuits |
+| `#22` | `sort` | `xs \| sort` / `xs \| sort key_fn` | Return new sorted list ascending (optional key closure; unboxed `i64` fast path) |
+| `#23` | `group` | `xs \| group key_fn` | Return `dict` mapping each `key_fn(el)` to a list of matching elements (`O(N)`) |
+| `#24` | `sum` | `xs \| sum` | Numeric sum of list (`0` if empty; returns `flt` if any element is `flt`) |
+| `#25` | `uniq` | `xs \| uniq` | Deduplicate list preserving first-seen order (`O(N)` via hash set for primitives) |
+| `#26` | `take` | `xs \| take n` | First `n` elements of list (or chars of string) |
+| `#27` | `drop` | `xs \| drop n` | All elements after dropping the first `n` |
+| `#28` | `concat` | `concat a b ...` / `xs \| concat` | Concatenate 2+ lists, or flatten a list of lists one level when called with 1 arg |
+| `#29` | `rev` | `xs \| rev` | Return reversed list or reversed UTF-8 string |
+| `#30` | `keys` | `obj \| keys` | List of keys of a `dict` or field names of a `rec` |
+| `#31` | `vals` | `obj \| vals` | List of values of a `dict` or `rec` |
+
+---
+
+## `#32`–`#47` — Strings
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#32` | `split` | `s \| split sep` | Split string by `sep` into a list of strings (`sep == ""` splits into Unicode chars) |
+| `#33` | `join` | `xs \| join sep` | Join list elements (coerced to strings) with separator `sep` |
+| `#34` | `trim` | `s \| trim` | Strip leading and trailing whitespace |
+| `#35` | `lower` | `s \| lower` | Convert to lowercase |
+| `#36` | `upper` | `s \| upper` | Convert to uppercase |
+| `#37` | `replace` | `s \| replace from to` | Replace all occurrences of `from` with `to` |
+| `#38` | `starts` | `s \| starts prefix` | `true` if `s` starts with `prefix` |
+| `#39` | `ends` | `s \| ends suffix` | `true` if `s` ends with `suffix` |
+| `#40` | `index` | `s \| index needle` | 0-based char index of first match (or list element index), or `none` if absent |
+| `#41` | `repeat` | `s \| repeat n` | Repeat string `n` times (`n <= 0` returns `""`) |
+
+---
+
+## `#48`–`#63` — HTTP Server & Client (`http`)
+
+### Server (`#48`–`#55`)
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#48` | `http.app` | `http.app()` | Return active HTTP router handle |
+| `#49` | `http.get` | `get "/path/:id:int" req` | Register GET route (desugared; typed `:name:int` / `:name:flt` params auto-validated with `400`) |
+| `#50` | `http.post` | `post "/path" {k: T} req` | Register POST route (optional schema auto-validates JSON body with `422`) |
+| `#51` | `http.put` | `put "/path/:id:int" {k: T} req` | Register PUT route |
+| `#52` | `http.del` | `del "/path/:id:int" req` | Register DELETE route |
+| `#53` | `http.listen` | `http.listen port` / `http.listen host port` | Start multi-threaded HTTP/1.1 keep-alive server (defaults to `127.0.0.1`) |
+| `#54` | `http.send` | `http.send status body` | Construct response record `{status body}` (auto-encodes records/lists/dicts as JSON) |
+| `#55` | `http.err` | `http.err status msg` | Construct error response `{status body: {error: msg}}` |
+
+**Request record passed to route handlers (`req`):**
+- `req.method` (`str`), `req.path` (`str`), `req.params` (`rec` of typed path params), `req.query` (`dict` of query params), `req.headers` (`dict` of lowercase headers), `req.body` (`str`), `req.json` (parsed JSON value or `none`).
+
+### Client (`#56`)
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#56` | `http.fetch` | `http.fetch url` / `http.fetch url opts` | Real zero-dependency HTTP/1.1 TCP client (supports `Content-Length`, `Transfer-Encoding: chunked`, custom headers, JSON bodies, timeouts) |
+
+**`opts` record fields (all optional):**
+- `method`: `"GET"` (default), `"POST"`, `"PUT"`, `"DELETE"`, `"PATCH"`, `"HEAD"`
+- `headers`: `dict` or `rec` of request headers (e.g. `dict{"X-Token": tok}`)
+- `json`: any value — auto-serialized via `json.dump` with `Content-Type: application/json`
+- `body`: raw UTF-8 `str` body
+- `timeout_ms`: integer read/connect timeout in milliseconds (raises a catchable `fail` fault on timeout)
+
+**Response record returned by `http.fetch`:**
+- `{status: int, ok: bool, headers: dict, body: str, json: any}`
+  - `ok` is `true` for `200 <= status < 300`
+  - `headers` has lowercase header keys
+  - `json` is automatically parsed if body is valid JSON, else `none`
+
+---
+
+## `#64`–`#79` — JSON, Filesystem, Env & Time
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#64` | `json.parse` | `json.parse s` | Parse JSON string into `rec` / `list` / `int` / `flt` / `str` / `bool` / `none`; returns `none` on malformed JSON |
+| `#65` | `json.dump` | `json.dump val` | Serialize any value to compact JSON string |
+| `#66` | `fs.read` | `fs.read path` | Read UTF-8 file contents as `str` (`fail` on I/O error) |
+| `#67` | `fs.write` | `fs.write path content` | Write UTF-8 `str` to file (creates/truncates; returns `none`) |
+| `#68` | `fs.exists` | `fs.exists path` | Return `true` if path exists on disk |
+| `#69` | `fs.list` | `fs.list dir` | Return sorted list of entry names in `dir` |
+| `#70` | `env.get` | `env.get name` | Return environment variable `str` or `none` if unset |
+| `#71` | `env.args` | `env.args()` | Return list of CLI argument strings |
+| `#72` | `time.now` | `time.now()` | Current Unix timestamp in milliseconds (`int`) |
+| `#73` | `time.sleep` | `time.sleep ms` | Sleep for `ms` milliseconds (interruptible by `task.race` cancellation) |
+| `#74` | `time.fmt` | `time.fmt ms` | Format Unix timestamp `ms` as ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`) |
+
+---
+
+## `#80`–`#95` — Structured Concurrency (`task`)
+
+Both `#80` and `#81` execute closures **in parallel on real OS threads** (`std::thread::scope`) across both the Tier 2 VM and Tier 3 AOT native binaries, with scoped lifetimes (no detached thread leaks).
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#80` | `task.all` | `task.all [fn -> e0, fn -> e1, ...]` | Run all zero-arg closures in parallel; return list of results in input order; propagate first fault if any branch fails |
+| `#81` | `task.race` | `task.race [fn -> e0, fn -> e1, ...]` | Run all zero-arg closures in parallel; return the first branch to complete and signal cooperative cancellation to slower branches (`time.sleep` wakes immediately) |
+
+> **Syntax note:** Inside `[...]`, separate juxtaposed closure elements with commas: `task.all [fn -> a, fn -> b]`.
+
+---
+
+## `#96`–`#127` — Extended Stdlib (Records, Cloning, Iteration)
+
+| ID | Name | Signature | Behavior |
+|---|---|---|---|
+| `#96` | `copy` | `copy val` | Deep-clone any value (including nested lists, records, and dicts) so mutations do not alias the original |
+| `#97` | `merge` | `merge a b` | Return a new `rec` or `dict` combining entries from `a` and `b` (`b` overrides matching keys in `a`) |
+| `#98` | `zip` | `xs \| zip ys` | Pair elements of `xs` and `ys` up to `min(len xs, len ys)` as `[[x0, y0], ...]` |
+| `#99` | `enum` | `xs \| enum` | Enumerate elements as `[{i: 0 val: x0}, {i: 1 val: x1}, ...]` |

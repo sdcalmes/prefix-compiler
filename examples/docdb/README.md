@@ -1,6 +1,6 @@
 # MiniDocDB — Persistent Document Database & Query Engine
 
-[`docdb.plang`](./docdb.plang) is a full embedded JSON document database, dynamic query & aggregation engine, transactional batch processor, TTL sweeper, and 11-endpoint HTTP/1.1 REST API—written 100% in the v0.1 English DSL (~1,840 verified Prefix IR tokens / ~5.1 KB binary `PLBC` bytecode).
+[`docdb.plang`](./docdb.plang) is a full embedded JSON document database, dynamic query & aggregation engine, transactional batch processor, TTL sweeper, and 11-endpoint HTTP/1.1 REST API—written 100% in the v0.1 English DSL (`1,901` verified Prefix IR tokens / `5.3 KB` binary `PLBC` bytecode / `984 KB` standalone AOT native binary).
 
 ## Capabilities
 
@@ -14,15 +14,31 @@
 - **All-or-Nothing Transactional Batches** (`POST /admin/batch`): Snapshots in-memory state, executes `insert`/`update`/`delete` ops inside `try`/`catch`, and rolls back completely if any step fails.
 - **Schema-Validated REST API**: Typed path params (`:id:int`) and body schemas (`{data: rec}`, `{group_by: str}`, `{ops: list}`) automatically reject bad requests with `400` / `422` before handlers execute.
 
-## Compile & Run
+## Compile, Run (VM) & Build (Tier 3 AOT Native)
 
 ```bash
-# Verify grammar & compile to compact binary PLBC bytecode (~5.1 KB)
+# Verify grammar & compile to compact binary PLBC bytecode (5.3 KB)
 cargo run --release -- check examples/docdb/docdb.plang
 cargo run --release -- compile examples/docdb/docdb.plang -o /tmp/docdb.plbc
 
-# Run directly (or run the compiled /tmp/docdb.plbc binary!)
-DB_PATH=/tmp/minidocdb.json PORT=8090 cargo run --release -- run examples/docdb/docdb.plang
+# Run on the Tier 2 VM (from .plang or precompiled .plbc)
+DB_PATH=/tmp/minidocdb.json PORT=8090 cargo run --release -- run /tmp/docdb.plbc
+
+# Tier 3 AOT: compile to a standalone native binary (~984 KB ELF/Mach-O, zero deps)
+cargo run --release -- build examples/docdb/docdb.plang -o /tmp/docdb_bin
+DB_PATH=/tmp/minidocdb.json PORT=8090 /tmp/docdb_bin
+```
+
+## Benchmarks (vs. Python 3.12 & Hand-Written Rust)
+
+This directory includes equivalent reference implementations in Python ([`docdb.py`](./docdb.py)) and hand-written Rust ([`../docdb_native.rs`](../docdb_native.rs)), plus two automated benchmark harnesses:
+
+```bash
+# Functional + latency comparison across v0.1 AOT, v0.1 Tier-2 VM, Rust, and Python
+python3 examples/docdb/benchmark_vs_python.py
+
+# 10,000-document (1.4 MB JSON) + 8 concurrent keep-alive clients stress benchmark
+python3 examples/docdb/benchmark_large_n.py
 ```
 
 ## Example `curl` Session

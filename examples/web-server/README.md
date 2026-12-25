@@ -23,11 +23,15 @@ cargo run -- disasm /tmp/server.plbc
 cargo run -- trace-mask examples/web-server/server.plang
 ```
 
-## Run the Server
+## Run the Server (Tier 2 VM or Tier 3 AOT Native)
 
 ```bash
-# Defaults to 127.0.0.1:8080 (override with PORT)
-PORT=8080 cargo run -- run examples/web-server/server.plang
+# Tier 2 VM (defaults to 127.0.0.1:8080; override with PORT)
+PORT=8080 cargo run --release -- run examples/web-server/server.plang
+
+# Tier 3 AOT: compile to a standalone native binary
+cargo run --release -- build examples/web-server/server.plang -o /tmp/web_server
+PORT=8080 /tmp/web_server
 ```
 
 ## Example Requests

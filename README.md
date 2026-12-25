@@ -15,6 +15,15 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
   - Lowers any verified `.plang` or `.plbc` module directly into standalone zero-dependency Rust (`#[inline]` `&Val` native functions, escape-analyzed stack unboxing for non-escaping `<BOX>` locals, unboxed native `bool` control flow, direct `return Ok(...)` on defer-free functions, in-place `x += n` / `obj.k += n`, fused `obj.field[idx]`, `obj.list.push`, and `drop | take`, free-variable-only closure captures, `&Val` closure params, and unboxed `i64` fast paths for `min`/`max`/`sort`) and compiles via `rustc -O` into a compact standalone executable (`~984 KB` ELF for MiniDocDB).
 - **Standard Library Intrinsics (`#0`–`#127`)** ([`src/intrinsics.rs`](src/intrinsics.rs)): Conversions & math (`int`..`ceil`, `sqrt`, `clamp`), collections/pipes (`keep`..`concat`, `rev`, `keys`, `vals`), strings (`split`..`ends`, `index`, `repeat`), HTTP server (`http.get`..`http.listen`) + zero-dep HTTP/1.1 client (`#56 http.fetch` with methods, headers, auto-JSON, chunked transfer decoding, and timeouts), `json`/`fs`/`env`/`time`, real parallel OS-thread structured concurrency (`#80 task.all`, `#81 task.race` via `std::thread::scope` with cooperative cancellation across both VM & AOT), and value utilities (`copy`, `merge`, `zip`, `enum`). User functions always start at `#128`.
 
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`docs/SPEC.md`](docs/SPEC.md) | Complete v0.1 Language & 64-Opcode Prefix AST ISA specification, 4,120-token vocabulary layout, English DSL desugaring rules, `.plbc` binary format, and canonical side-by-side examples |
+| [`docs/STDLIB.md`](docs/STDLIB.md) | Full reference for all `#0`–`#99` standard library intrinsics (including `http.fetch`, `task.all`/`task.race`, `json`/`fs`/`env`/`time`) and `T:0`–`T:9` built-in types |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 3-tier execution pipeline, multi-module linker, 520-byte `VocabMask` C-ABI FFI, Tier 2 VM & Tier 3 AOT optimization passes, and full CLI reference |
+| [`training/README.md`](training/README.md) | End-to-end Apple Silicon MLX QLoRA training & compiler-verified evaluation guide (29 task families, 5,800 globally unique verified samples including multi-file projects) |
+
 ## Quick Start
 
 ```bash

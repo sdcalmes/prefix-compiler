@@ -1,5 +1,58 @@
-//! v0.1 Compiler, Grammar-Constrained Prefix Decoder, and VM
-//! for the 64-opcode English DSL / Prefix AST Bytecode ISA.
+//! v0.1 Compiler, 520-Byte Grammar-Constrained Prefix Decoder, Tier 2 Bytecode VM,
+//! and Tier 3 AOT Native Compiler for the 64-opcode English DSL / Prefix AST Bytecode ISA.
+//!
+//! # Quick Examples
+//!
+//! ## Compile, verify, and run English DSL source
+//!
+//! ```
+//! use prefix_compiler::compile_and_run;
+//!
+//! let src = r#"
+//! fn double_pos xs
+//!   xs | keep it > 0 | map it * 2 | sum
+//!
+//! out double_pos [-3 1 4 0 5]
+//! "#;
+//!
+//! let (_val, stdout) = compile_and_run(src).expect("compile and run");
+//! assert_eq!(stdout, vec!["20"]);
+//! ```
+//!
+//! ## Binary `.plbc` serialization and lossless decompilation
+//!
+//! ```
+//! use prefix_compiler::{CompiledModule, compile, decompile, verify_module};
+//!
+//! let module = compile("fn add_one x\n  x + 1\n").expect("compile");
+//! verify_module(&module).expect("520-byte VocabMask verification");
+//!
+//! let bytes = module.to_bytes();
+//! let decoded = CompiledModule::from_bytes(&bytes).expect("decode PLBC");
+//! assert_eq!(decoded.tokens, module.tokens);
+//!
+//! let dsl = decompile(&decoded).expect("decompile");
+//! let roundtrip = compile(&dsl).expect("re-compile");
+//! assert_eq!(roundtrip.tokens, module.tokens);
+//! ```
+//!
+//! ## Streaming 520-byte `VocabMask` constrained decoding
+//!
+//! ```
+//! use prefix_compiler::{PrefixDecoder, TableBounds, VOCAB_SIZE, VocabMask, compile};
+//!
+//! let module = compile("say Hello, world!\n").expect("compile");
+//! let bounds = TableBounds::from_tables(&module.tables);
+//! let mut dec = PrefixDecoder::new_module(bounds);
+//!
+//! for &tok in &module.tokens {
+//!     let mask: VocabMask = dec.allowed_mask();
+//!     assert_eq!(VOCAB_SIZE, 4120);
+//!     assert_eq!(std::mem::size_of_val(&mask), 520);
+//!     dec.feed(tok).expect("token permitted by grammar mask");
+//! }
+//! assert!(dec.is_complete());
+//! ```
 
 pub mod aot;
 pub mod ast;
