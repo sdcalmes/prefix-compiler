@@ -9,21 +9,22 @@ data: "training/data"
 adapter_path: "training/adapters/qwen35-9b-plang"
 
 # Memory-safe batching for 36 GB unified memory + Qwen3.5 hybrid DeltaNet layers
+# 1536 tokens cleanly fits multi-function micro-apps, bug-fix prompts, and refactor pairs
 batch_size: 1
 grad_accumulation_steps: 8
 grad_checkpoint: true
-max_seq_length: 1024
+max_seq_length: 1536
 
 # Train only on assistant (DSL code) tokens, not the system/user prompt
 mask_prompt: true
 
-# Training schedule (~1-2 hours on M3 Pro/Max for 800 iters)
-iters: 800
+# Training schedule (~2.3 epochs over 4,160 train examples at eff. batch size 8)
+iters: 1200
 learning_rate: 1.5e-4
 lr_schedule:
   name: cosine_decay
-  warmup: 40
-  arguments: [1.5e-4, 800, 1.5e-5]
+  warmup: 60
+  arguments: [1.5e-4, 1200, 1.5e-5]
 
 # LoRA hyperparameters (applied across the top 16 layers; set num_layers: -1 for all 32)
 num_layers: 16
@@ -32,8 +33,8 @@ lora_parameters:
   scale: 32.0
   dropout: 0.05
 
-steps_per_report: 20
-steps_per_eval: 100
-val_batches: 25
-save_every: 200
+steps_per_report: 25
+steps_per_eval: 150
+val_batches: 32
+save_every: 300
 seed: 42

@@ -1,36 +1,53 @@
 //! Verified synthetic dataset generator for fine-tuning Qwen3.5-9B (Path 1: English DSL via mlx-lm,
 //! Path 2: Native 4,120-token Prefix IR with VocabMask).
 //!
-//! Every generated example is compiled, verified with `verify_module`, and executed against its
-//! VM test driver before being written to disk — guaranteeing 100% valid training & eval data.
+//! Covers 26 task families across 3 difficulty tiers (easy / medium / hard) and 4 task formats
+//! (from-scratch function, multi-function micro-app, bug-fix/code-repair, and refactoring),
+//! spanning all 64 core opcodes and #0–#99 standard library intrinsics — including `http.fetch`,
+//! parallel `task.all`/`task.race`, `defer`, `while`/slicing, bitwise ops, and `fold`/`group`.
+//!
+//! Every generated example is compiled, verified with `verify_module` (520-byte `VocabMask`),
+//! deduplicated across splits (zero train/valid/test leakage), and executed live in the VM against
+//! its test driver before being written to disk.
 //!
 //! Usage:
-//!   cargo run --release --example gen_dataset -- --out training/data --count 2000 --seed 42
+//!   cargo run --release --example gen_dataset -- --out training/data --count 5200 --seed 42
 
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use prefix_compiler::{Vm, VocabId, compile, verify_module};
 
 pub const SYSTEM_PROMPT: &str = concat!(
     "You are an expert programmer in the v0.1 Prefix DSL (indentation-based English DSL). ",
     "Output ONLY valid v0.1 DSL code with no markdown fences or explanation.\n",
-    "Core rules: indentation blocks (2 spaces); `use mod` / `pub fn` / `pub type` for modules; `fn name p0 p1` for functions; `fn x -> expr` for closures; ",
-    "`x = val` binds/reassigns; `+=` etc. mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), ",
-    "`for x in iter`, `while cond`, `try`/`catch e`/`fail`, `defer`; `say raw text` and `out expr`; ",
-    "arithmetic `+ - * / // % ** -` is strictly numeric; string interpolation `\"$a\"` / `\"${a + b}\"`; ",
-    "lists `[a b]`, records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `obj?.k`, `a ?? b`; ",
-    "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | sort | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
+    "Core rules: indentation blocks (2 spaces); `use mod` / `pub fn` / `pub type` for modules; `fn name p0 p1` for functions; `fn x -> expr` or `fn -> expr` for closures; ",
+    "`x = val` binds/reassigns; `+=` `-=` `*=` mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), ",
+    "`for x in iter`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; ",
+    "arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`; string interpolation `\"$a\"` / `\"${a + b}\"`; ",
+    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `obj?.k`, `a ?? b`; ",
+    "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
     "records/dicts `keys`, `vals`, `copy`, `merge`; ",
     "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`; ",
     "http routes `get \"/path/:id:int\" req`, `post \"/path\" {name: str} req`, `http.send 200 body`, `http.err 400 \"msg\"`; ",
-    "json `json.parse`, `json.dump`; math/conversions `int`, `float`, `str`, `bool`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
+    "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body json}`; ",
+    "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; ",
+    "json `json.parse`, `json.dump`; env/time `env.get`, `time.now`, `time.sleep`, `time.fmt`; ",
+    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
 );
 
 struct Sample {
     category: &'static str,
+    difficulty: &'static str,
+    task_type: &'static str,
     prompt: String,
     dsl: String,
     test_driver: String,
@@ -58,7 +75,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 17;
+const NUM_FAMILIES: usize = 26;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> Sample {
     match family % NUM_FAMILIES {
@@ -72,30 +89,201 @@ fn gen_sample(rng: &mut Rng, family: usize) -> Sample {
         7 => gen_boxed_closure(rng),
         8 => gen_loop_control(rng),
         9 => gen_match_schema(rng),
-        10 => gen_try_defer(rng),
+        10 => gen_try_catch(rng),
         11 => gen_recursion(rng),
         12 => gen_json_task(rng),
         13 => gen_http_route_task(rng),
         14 => gen_math_clamp_sqrt(rng),
         15 => gen_records_merge_copy(rng),
-        _ => gen_seq_rev_zip_enum_str(rng),
+        16 => gen_seq_rev_zip_enum_str(rng),
+        17 => gen_defer_try(rng),
+        18 => gen_while_slice(rng),
+        19 => gen_bitwise(rng),
+        20 => gen_fold_group(rng),
+        21 => gen_concurrency(rng),
+        22 => gen_http_fetch(rng),
+        23 => gen_bugfix(rng),
+        24 => gen_refactor(rng),
+        _ => gen_multi_fn_app(rng),
     }
 }
 
+// ---------------------------------------------------------------------------
+// Embedded zero-dependency loopback HTTP mock server for live `http.fetch` tests
+// ---------------------------------------------------------------------------
+
+struct MockHttpServer {
+    base_url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking mock server");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread::spawn(move || handle_mock_conn(stream));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_mock_conn(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(he) = header_end
+                    && raw.len() >= he + content_length
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let he = header_end.unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..he]);
+    let body_bytes = if raw.len() >= he { &raw[he..] } else { b"" };
+    let body_str = String::from_utf8_lossy(body_bytes).to_string();
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+
+    let mut token = String::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("x-token")
+        {
+            token = v.trim().to_string();
+        }
+    }
+
+    let (status_line, resp_body) = if let Some(rest) = path.strip_prefix("/item/") {
+        let id: i64 = rest.parse().unwrap_or(0);
+        let score = id * 10 + 5;
+        let name = format!("item_{id}");
+        (
+            "200 OK",
+            format!("{{\"id\":{id},\"name\":\"{name}\",\"score\":{score}}}"),
+        )
+    } else if path == "/echo" {
+        let received = if body_str.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            body_str
+        };
+        (
+            "201 Created",
+            format!(
+                "{{\"token\":{},\"received\":{received}}}",
+                json_escape(&token)
+            ),
+        )
+    } else if let Some(rest) = path.strip_prefix("/status/") {
+        let code: u16 = rest.parse().unwrap_or(404);
+        let line = match code {
+            200 => "200 OK",
+            404 => "404 Not Found",
+            500 => "500 Internal Server Error",
+            _ => "400 Bad Request",
+        };
+        (line, format!("{{\"code\":{code}}}"))
+    } else {
+        ("404 Not Found", "{\"error\":\"not found\"}".to_string())
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Families 0–16: Core & Expanded Stdlib (upgraded phrasing & parameter diversity)
+// ---------------------------------------------------------------------------
+
 fn gen_math_fn(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["compute", "scale_val", "score_of", "adjust", "calc_metric"]);
-    let a = rng.irange(2, 12);
-    let b = rng.irange(1, 25);
-    let d = rng.irange(2, 7);
-    let x1 = rng.irange(3, 40);
-    let x2 = rng.irange(-20, 15);
+    let fname = *rng.pick(&[
+        "compute",
+        "scale_val",
+        "score_of",
+        "adjust",
+        "calc_metric",
+        "transform_num",
+        "linear_div",
+    ]);
+    let a = rng.irange(2, 19);
+    let b = rng.irange(1, 55);
+    let d = rng.irange(2, 11);
+    let x1 = rng.irange(3, 60);
+    let x2 = rng.irange(-35, 25);
     let variant = rng.range(0, 3);
+    let style = rng.range(0, 2);
 
     match variant {
         0 => {
-            let prompt = format!(
-                "Write a function `{fname} x` that returns `(x * {a} + {b}) // {d}`."
-            );
+            let prompt = if style == 0 {
+                format!("Write a function `{fname} x` that returns `(x * {a} + {b}) // {d}`.")
+            } else {
+                format!(
+                    "Implement `{fname}` taking an integer `x`, multiplying by {a}, adding {b}, and performing truncating integer division by {d}."
+                )
+            };
             let dsl = format!("fn {fname} x\n  (x * {a} + {b}) // {d}\n");
             let driver = format!("out {fname} {x1}\nout {fname} ({x2})\n");
             let exp = vec![
@@ -104,6 +292,8 @@ fn gen_math_fn(rng: &mut Rng) -> Sample {
             ];
             Sample {
                 category: "math",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -111,11 +301,17 @@ fn gen_math_fn(rng: &mut Rng) -> Sample {
             }
         }
         1 => {
-            let lo = rng.irange(0, 10);
-            let hi = rng.irange(20, 60);
-            let prompt = format!(
-                "Write a function `{fname} x` that clamps `x` into the closed range `[{lo}, {hi}]` using `min` and `max`."
-            );
+            let lo = rng.irange(-10, 20);
+            let hi = rng.irange(25, 120);
+            let prompt = if style == 0 {
+                format!(
+                    "Write a function `{fname} x` that clamps `x` into the closed range `[{lo}, {hi}]` using `min` and `max`."
+                )
+            } else {
+                format!(
+                    "Define `{fname} x` to bound `x` between {lo} and {hi} via nested `min`/`max` calls."
+                )
+            };
             let dsl = format!("fn {fname} x\n  min(max(x, {lo}), {hi})\n");
             let t1 = lo - 5;
             let t2 = (lo + hi) / 2;
@@ -124,6 +320,8 @@ fn gen_math_fn(rng: &mut Rng) -> Sample {
             let exp = vec![lo.to_string(), t2.to_string(), hi.to_string()];
             Sample {
                 category: "math",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -135,11 +333,13 @@ fn gen_math_fn(rng: &mut Rng) -> Sample {
                 "Write a function `{fname} x y` that returns `abs(x - y) + (x % {d})`."
             );
             let dsl = format!("fn {fname} x y\n  abs(x - y) + (x % {d})\n");
-            let y1 = rng.irange(1, 30);
+            let y1 = rng.irange(1, 50);
             let driver = format!("out {fname} {x1} {y1}\n");
             let exp = vec![((x1 - y1).abs() + (x1 % d)).to_string()];
             Sample {
                 category: "math",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -150,16 +350,32 @@ fn gen_math_fn(rng: &mut Rng) -> Sample {
 }
 
 fn gen_find_record(rng: &mut Rng) -> Sample {
-    let col = *rng.pick(&["items", "users", "tasks", "books", "nodes", "products"]);
-    let key = *rng.pick(&["id", "code", "sku", "uid"]);
-    let val_field = *rng.pick(&["name", "title", "label"]);
-    let fallback = *rng.pick(&["unknown", "missing", "none_found", "default"]);
+    let col = *rng.pick(&[
+        "items", "users", "tasks", "books", "nodes", "products", "orders", "records",
+    ]);
+    let key = *rng.pick(&["id", "code", "sku", "uid", "ref_id"]);
+    let val_field = *rng.pick(&["name", "title", "label", "handle", "slug"]);
+    let fallback = *rng.pick(&[
+        "unknown",
+        "missing",
+        "none_found",
+        "default",
+        "not_set",
+        "n/a",
+    ]);
     let fname = format!("find_{}", &col[..col.len() - 1]);
     let target = rng.irange(1, 4);
+    let style = rng.range(0, 2);
 
-    let prompt = format!(
-        "Write a function `{fname} {col} target` that finds the first record in `{col}` where `{key} == target` using a pipe and returns its `{val_field}` field, or `\"{fallback}\"` if not found."
-    );
+    let prompt = if style == 0 {
+        format!(
+            "Write a function `{fname} {col} target` that finds the first record in `{col}` where `{key} == target` using a pipe and returns its `{val_field}` field, or `\"{fallback}\"` if not found."
+        )
+    } else {
+        format!(
+            "Implement `{fname} {col} target`: look up the record whose `{key}` matches `target`, safely extract `{val_field}` with optional chaining, and default to `\"{fallback}\"`."
+        )
+    };
     let dsl = format!(
         "fn {fname} {col} target\n  hit = {col} | find it.{key} == target\n  hit?.{val_field} ?? \"{fallback}\"\n"
     );
@@ -175,6 +391,8 @@ fn gen_find_record(rng: &mut Rng) -> Sample {
     };
     Sample {
         category: "find_opt",
+        difficulty: "easy",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
@@ -183,11 +401,18 @@ fn gen_find_record(rng: &mut Rng) -> Sample {
 }
 
 fn gen_collection_pipe(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["process_nums", "filter_sum", "pipe_total", "top_score"]);
-    let thresh = rng.irange(2, 8);
-    let mult = rng.irange(2, 6);
-    let k = rng.range(2, 5);
-    let nums = [1, 3, 5, 2, 9, 4, 5, 7, 10, 3];
+    let fname = *rng.pick(&[
+        "process_nums",
+        "filter_sum",
+        "pipe_total",
+        "top_score",
+        "clean_sum",
+        "rank_total",
+    ]);
+    let thresh = rng.irange(1, 9);
+    let mult = rng.irange(2, 9);
+    let k = rng.range(2, 6);
+    let nums = [1, 3, 5, 2, 9, 4, 5, 7, 10, 3, 8, 6];
 
     let prompt = format!(
         "Write a function `{fname} xs` using pipes that keeps elements `> {thresh}`, multiplies each by `{mult}`, sorts, deduplicates, takes the first `{k}`, and returns their sum."
@@ -212,6 +437,8 @@ fn gen_collection_pipe(rng: &mut Rng) -> Sample {
     let driver = format!("out {fname} [{list_lit}]\n");
     Sample {
         category: "pipe",
+        difficulty: "easy",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
@@ -223,8 +450,14 @@ fn gen_concat_task(rng: &mut Rng) -> Sample {
     let variant = rng.range(0, 3);
     match variant {
         0 => {
-            let fname = *rng.pick(&["merge_three", "join_lists", "combine_all"]);
-            let mid = rng.irange(10, 99);
+            let fname = *rng.pick(&[
+                "merge_three",
+                "join_lists",
+                "combine_all",
+                "sandwich",
+                "splice_mid",
+            ]);
+            let mid = rng.irange(10, 250);
             let prompt = format!(
                 "Write a function `{fname} a b` that uses `concat` to return `a`, `[{mid}]`, and `b` combined into one list."
             );
@@ -232,6 +465,8 @@ fn gen_concat_task(rng: &mut Rng) -> Sample {
             let driver = format!("out {fname} [1 2] [3 4]\n");
             Sample {
                 category: "concat",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -239,33 +474,48 @@ fn gen_concat_task(rng: &mut Rng) -> Sample {
             }
         }
         1 => {
-            let fname = *rng.pick(&["flatten_sum", "merge_nested", "flat_total"]);
+            let fname = *rng.pick(&[
+                "flatten_sum",
+                "merge_nested",
+                "flat_total",
+                "sum_chunks",
+                "collapse_sum",
+            ]);
+            let bonus = rng.irange(0, 30);
             let prompt = format!(
-                "Write a function `{fname} groups` that flattens a list of integer lists one level with `concat` and returns their `sum`."
+                "Write a function `{fname} groups` that flattens a list of integer lists one level with `concat`, sums all elements, and adds `{bonus}`."
             );
-            let dsl = format!("fn {fname} groups\n  groups | concat | sum\n");
-            let a = rng.irange(1, 10);
-            let b = rng.irange(1, 10);
-            let c = rng.irange(1, 10);
+            let dsl = format!("fn {fname} groups\n  (groups | concat | sum) + {bonus}\n");
+            let a = rng.irange(1, 20);
+            let b = rng.irange(1, 20);
+            let c = rng.irange(1, 20);
             let driver = format!("out {fname} [[{a} {b}] [{c}]]\n");
             Sample {
                 category: "concat",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![(a + b + c).to_string()],
+                expected_stdout: vec![(a + b + c + bonus).to_string()],
             }
         }
         _ => {
-            let fname = *rng.pick(&["partition_join", "split_reorder", "evens_first"]);
-            let thresh = rng.irange(3, 8);
+            let fname = *rng.pick(&[
+                "partition_join",
+                "split_reorder",
+                "lows_first",
+                "bucket_concat",
+                "pivot_order",
+            ]);
+            let thresh = rng.irange(2, 12);
             let prompt = format!(
                 "Write a function `{fname} xs` that puts all elements `< {thresh}` before all elements `>= {thresh}` using `keep` and `concat`."
             );
             let dsl = format!(
                 "fn {fname} xs\n  lo = xs | keep it < {thresh}\n  hi = xs | keep it >= {thresh}\n  concat lo hi\n"
             );
-            let input = [9, 2, 7, 1, 5, 4];
+            let input = [11, 2, 7, 1, 9, 4, 6];
             let mut expected: Vec<i64> = input.iter().copied().filter(|&v| v < thresh).collect();
             expected.extend(input.iter().copied().filter(|&v| v >= thresh));
             let exp_s = format!(
@@ -276,9 +526,11 @@ fn gen_concat_task(rng: &mut Rng) -> Sample {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let driver = format!("out {fname} [9 2 7 1 5 4]\n");
+            let driver = format!("out {fname} [11 2 7 1 9 4 6]\n");
             Sample {
                 category: "concat",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -289,39 +541,143 @@ fn gen_concat_task(rng: &mut Rng) -> Sample {
 }
 
 fn gen_string_pipeline(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["slugify", "normalize_tag", "clean_key", "format_slug"]);
-    let sep = *rng.pick(&["-", "_", "."]);
-    let prefix = *rng.pick(&["tag", "doc", "item", "env"]);
-    let prompt = format!(
-        "Write a function `{fname} raw` that trims `raw`, lowercases it, splits on `\" \"`, joins with `\"{sep}\"`, and prepends `\"{prefix}{sep}\"` via string interpolation."
-    );
-    let dsl = format!(
-        "fn {fname} raw\n  body = raw | trim | lower | split \" \" | join \"{sep}\"\n  \"{prefix}{sep}$body\"\n"
-    );
-    let driver = format!("out {fname} \"  Hello World  \"\n");
-    Sample {
-        category: "strings",
-        prompt,
-        dsl,
-        test_driver: driver,
-        expected_stdout: vec![format!("{prefix}{sep}hello{sep}world")],
+    let variant = rng.range(0, 3);
+    let style = rng.range(0, 2);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "slugify",
+                "normalize_tag",
+                "clean_key",
+                "format_slug",
+                "make_id",
+                "to_slug",
+                "tag_key",
+            ]);
+            let p_raw = *rng.pick(&["raw", "text", "input", "s"]);
+            let sep = *rng.pick(&["-", "_", ".", ":"]);
+            let prefix = *rng.pick(&["tag", "doc", "item", "env", "svc", "key", "ref"]);
+            let prompt = if style == 0 {
+                format!(
+                    "Write a function `{fname} {p_raw}` that trims `{p_raw}`, lowercases it, splits on `\" \"`, joins with `\"{sep}\"`, and prepends `\"{prefix}{sep}\"` via string interpolation."
+                )
+            } else {
+                format!(
+                    "Define `{fname}({p_raw})` to normalize `{p_raw}` via `trim | lower | split \" \" | join \"{sep}\"` and return `\"{prefix}{sep}$body\"`."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_raw}\n  body = {p_raw} | trim | lower | split \" \" | join \"{sep}\"\n  \"{prefix}{sep}$body\"\n"
+            );
+            let driver = format!("out {fname} \"  Hello World  \"\n");
+            Sample {
+                category: "strings",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{prefix}{sep}hello{sep}world")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "classify_path",
+                "route_kind",
+                "check_uri",
+                "path_type",
+                "inspect_path",
+            ]);
+            let p_path = *rng.pick(&["path", "uri", "route", "s"]);
+            let pfx = *rng.pick(&["/api/", "/v1/", "/admin/", "/rpc/", "/app/"]);
+            let sfx = *rng.pick(&[".json", ".csv", ".txt", ".log", ".yaml"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_path}` that checks `starts` with `\"{pfx}\"` and `ends` with `\"{sfx}\"`: return `\"both\"` if both hold, `\"prefix\"` if only prefix, `\"suffix\"` if only suffix, else `\"plain\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_path}\n  a = {p_path} | starts \"{pfx}\"\n  b = {p_path} | ends \"{sfx}\"\n  if a and b\n    ret \"both\"\n  elif a\n    ret \"prefix\"\n  elif b\n    ret \"suffix\"\n  \"plain\"\n"
+            );
+            let driver = format!(
+                "out {fname} \"{pfx}data{sfx}\"\nout {fname} \"{pfx}health\"\nout {fname} \"note{sfx}\"\nout {fname} \"home\"\n"
+            );
+            Sample {
+                category: "strings",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![
+                    "both".to_string(),
+                    "prefix".to_string(),
+                    "suffix".to_string(),
+                    "plain".to_string(),
+                ],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "sanitize_env",
+                "shout_key",
+                "env_var_name",
+                "const_name",
+                "clean_upper",
+            ]);
+            let p_s = *rng.pick(&["s", "raw", "name", "key"]);
+            let from = *rng.pick(&["-", ".", " ", "/"]);
+            let to = *rng.pick(&["_", "__", "-"]);
+            let pfx = *rng.pick(&["", "APP_", "CFG_", "ENV_"]);
+            let prompt = if pfx.is_empty() {
+                format!(
+                    "Write `fn {fname} {p_s}` that trims `{p_s}`, replaces all `\"{from}\"` with `\"{to}\"`, and converts it to uppercase."
+                )
+            } else {
+                format!(
+                    "Write `fn {fname} {p_s}` that trims `{p_s}`, replaces `\"{from}\"` with `\"{to}\"`, uppercases it, and prepends `\"{pfx}\"`."
+                )
+            };
+            let dsl = if pfx.is_empty() {
+                format!("fn {fname} {p_s}\n  {p_s} | trim | replace \"{from}\" \"{to}\" | upper\n")
+            } else {
+                format!(
+                    "fn {fname} {p_s}\n  v = {p_s} | trim | replace \"{from}\" \"{to}\" | upper\n  \"{pfx}$v\"\n"
+                )
+            };
+            let driver = format!("out {fname} \"  app{from}port  \"\n");
+            Sample {
+                category: "strings",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{pfx}APP{to}PORT")],
+            }
+        }
     }
 }
 
 fn gen_stateful_handler(rng: &mut Rng) -> Sample {
-    let entity = *rng.pick(&["item", "note", "task", "ticket", "event"]);
-    let field = *rng.pick(&["name", "title", "label"]);
+    let entity = *rng.pick(&[
+        "item", "note", "task", "ticket", "event", "job", "entry", "comment", "doc", "order",
+    ]);
+    let field = *rng.pick(&["name", "title", "label", "summary", "body", "desc"]);
+    let store_p = *rng.pick(&["store", "db", "repo", "state"]);
+    let col_f = *rng.pick(&["items", "rows", "entries"]);
+    let err_code = *rng.pick(&[400, 422]);
+    let ok_code = *rng.pick(&[200, 201]);
+    let step = rng.irange(1, 4);
     let err_msg = format!("missing {field}");
     let fname = format!("post_{entity}");
 
     let prompt = format!(
-        "Write a handler `{fname} store req` that reads `req.json?.{field}`; if falsy returns `http.err 400 \"{err_msg}\"`; otherwise creates `{{id: store.next_id {field}}}`, increments `store.next_id` by 1, pushes the record onto `store.items`, and returns `http.send 201` with the created record."
+        "Write a handler `{fname} {store_p} req` that reads `req.json?.{field}`; if falsy returns `http.err {err_code} \"{err_msg}\"`; otherwise creates `{{id: {store_p}.next_id {field}}}`, increments `{store_p}.next_id` by {step}, pushes the record onto `{store_p}.{col_f}`, and returns `http.send {ok_code}` with the created record."
     );
     let dsl = format!(
-        "fn {fname} store req\n  {field} = req.json?.{field}\n  if not {field}\n    ret http.err 400 \"{err_msg}\"\n  rec = {{id: store.next_id {field}}}\n  store.next_id += 1\n  store.items.push rec\n  http.send 201 rec\n"
+        "fn {fname} {store_p} req\n  {field} = req.json?.{field}\n  if not {field}\n    ret http.err {err_code} \"{err_msg}\"\n  rec = {{id: {store_p}.next_id {field}}}\n  {store_p}.next_id += {step}\n  {store_p}.{col_f}.push rec\n  http.send {ok_code} rec\n"
     );
     let driver = format!(
-        "st = {{next_id: 1 items: []}}\n\
+        "st = {{next_id: 1 {col_f}: []}}\n\
          r1 = {fname} st {{json: none}}\n\
          r2 = {fname} st {{json: {{{field}: \"first\"}}}}\n\
          out r1.status\n\
@@ -331,75 +687,221 @@ fn gen_stateful_handler(rng: &mut Rng) -> Sample {
     );
     Sample {
         category: "handler",
+        difficulty: "medium",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
         expected_stdout: vec![
-            "400".to_string(),
-            "201".to_string(),
+            err_code.to_string(),
+            ok_code.to_string(),
             "1".to_string(),
-            "2".to_string(),
+            (1 + step).to_string(),
         ],
     }
 }
 
 fn gen_dict_counter(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["word_freq", "count_tokens", "tally_words"]);
-    let target = *rng.pick(&["rust", "code", "data", "fast"]);
-    let prompt = format!(
-        "Write a function `{fname} text` that splits lowercased trimmed `text` by spaces, skips empty words, counts occurrences in a `dict{{}}`, and returns the dict."
-    );
-    let dsl = format!(
-        "fn {fname} text\n  counts = dict{{}}\n  for w in text | lower | trim | split \" \"\n    if len w == 0\n      continue\n    counts[w] = (counts[w] ?? 0) + 1\n  counts\n"
-    );
-    let driver = format!(
-        "c = {fname} \"  {target} other {target} {target}  \"\n\
-         out c[\"{target}\"]\n\
-         out c[\"other\"]\n"
-    );
-    Sample {
-        category: "dict",
-        prompt,
-        dsl,
-        test_driver: driver,
-        expected_stdout: vec!["3".to_string(), "1".to_string()],
+    let variant = rng.range(0, 2);
+    if variant == 0 {
+        let fname = *rng.pick(&[
+            "word_freq",
+            "count_tokens",
+            "tally_words",
+            "term_counts",
+            "histogram",
+            "freq_map",
+            "token_tally",
+        ]);
+        let p_text = *rng.pick(&["text", "line", "raw", "input"]);
+        let v_map = *rng.pick(&["counts", "freq", "tally", "seen"]);
+        let sep = *rng.pick(&[" ", ",", ";", "|"]);
+        let step = rng.irange(1, 4);
+        let target = *rng.pick(&["rust", "code", "data", "fast", "vm", "ir"]);
+        let prompt = format!(
+            "Write a function `{fname} {p_text}` that lowercases and trims `{p_text}`, splits by `\"{sep}\"`, skips empty tokens, adds `{step}` per occurrence in a `dict{{}}` named `{v_map}`, and returns `{v_map}`."
+        );
+        let dsl = format!(
+            "fn {fname} {p_text}\n  {v_map} = dict{{}}\n  for w in {p_text} | lower | trim | split \"{sep}\"\n    if len w == 0\n      continue\n    {v_map}[w] = ({v_map}[w] ?? 0) + {step}\n  {v_map}\n"
+        );
+        let driver = format!(
+            "c = {fname} \"  {target}{sep}other{sep}{target}{sep}{target}  \"\n\
+             out c[\"{target}\"]\n\
+             out c[\"other\"]\n"
+        );
+        Sample {
+            category: "dict",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![(3 * step).to_string(), step.to_string()],
+        }
+    } else {
+        let fname = *rng.pick(&[
+            "sum_by_key",
+            "tally_amounts",
+            "totals_by_cat",
+            "rollup_dict",
+            "bucket_sums",
+        ]);
+        let p_rows = *rng.pick(&["rows", "items", "entries", "recs"]);
+        let kfield = *rng.pick(&["cat", "kind", "team", "region", "dept", "tag"]);
+        let vfield = *rng.pick(&["amount", "score", "cost", "points", "weight"]);
+        let mult = rng.irange(1, 4);
+        let prompt = format!(
+            "Write `fn {fname} {p_rows}` that builds a `dict{{}}` summing `r.{vfield} * {mult}` for each row grouped by its `{kfield}` key."
+        );
+        let dsl = format!(
+            "fn {fname} {p_rows}\n  acc = dict{{}}\n  for r in {p_rows}\n    k = r.{kfield}\n    acc[k] = (acc[k] ?? 0) + r.{vfield} * {mult}\n  acc\n"
+        );
+        let a = rng.irange(5, 30);
+        let b = rng.irange(5, 30);
+        let c = rng.irange(5, 30);
+        let driver = format!(
+            "d = {fname} [{{{kfield}: \"x\" {vfield}: {a}}} {{{kfield}: \"y\" {vfield}: {b}}} {{{kfield}: \"x\" {vfield}: {c}}}]\n\
+             out d[\"x\"]\n\
+             out d[\"y\"]\n"
+        );
+        Sample {
+            category: "dict",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![((a + c) * mult).to_string(), (b * mult).to_string()],
+        }
     }
 }
 
 fn gen_boxed_closure(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["make_counter", "make_adder", "new_acc", "create_tally"]);
-    let start = rng.irange(0, 20);
-    let s1 = rng.irange(1, 10);
-    let s2 = rng.irange(1, 10);
+    let variant = rng.range(0, 2);
+    let style = rng.range(0, 3);
+    if variant == 0 {
+        let fname = *rng.pick(&[
+            "make_counter",
+            "make_adder",
+            "new_acc",
+            "create_tally",
+            "stateful_sum",
+            "init_meter",
+            "build_counter",
+            "spawn_tally",
+        ]);
+        let p_init = *rng.pick(&["start", "init", "seed", "base"]);
+        let v_state = *rng.pick(&["n", "acc", "total", "cur", "val"]);
+        let p_step = *rng.pick(&["step", "delta", "inc", "amt"]);
+        let scale = rng.irange(1, 6);
+        let start = rng.irange(0, 40);
+        let s1 = rng.irange(1, 20);
+        let s2 = rng.irange(1, 20);
 
-    let prompt = format!(
-        "Write a function `{fname} start` that initializes a mutable local `n = start` and returns a closure `fn step ->` that adds `step` to `n` and returns the updated `n`."
-    );
-    let dsl = format!("fn {fname} start\n  n = start\n  fn step ->\n    n += step\n    n\n");
-    let driver = format!("c = {fname} {start}\nout c({s1})\nout c({s2})\n");
-    Sample {
-        category: "closure_box",
-        prompt,
-        dsl,
-        test_driver: driver,
-        expected_stdout: vec![(start + s1).to_string(), (start + s1 + s2).to_string()],
+        let expr = if scale == 1 {
+            p_step.to_string()
+        } else {
+            format!("{p_step} * {scale}")
+        };
+        let prompt = match style {
+            0 => format!(
+                "Write a function `{fname} {p_init}` that initializes a mutable local `{v_state} = {p_init}` and returns a closure `fn {p_step} ->` that adds `{expr}` to `{v_state}` and returns the updated `{v_state}`."
+            ),
+            1 => format!(
+                "Implement a stateful closure factory `{fname} {p_init}` capturing `{v_state} = {p_init}`; each call `fn {p_step} ->` increments `{v_state}` by `{expr}` and yields `{v_state}`."
+            ),
+            _ => format!(
+                "Create `{fname}({p_init})` returning a closure taking `{p_step}` that mutates captured `{v_state}` via `{v_state} += {expr}` and returns `{v_state}`."
+            ),
+        };
+        let dsl = format!(
+            "fn {fname} {p_init}\n  {v_state} = {p_init}\n  fn {p_step} ->\n    {v_state} += {expr}\n    {v_state}\n"
+        );
+        let driver = format!("c = {fname} {start}\nout c({s1})\nout c({s2})\n");
+        Sample {
+            category: "closure_box",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![
+                (start + s1 * scale).to_string(),
+                (start + (s1 + s2) * scale).to_string(),
+            ],
+        }
+    } else {
+        let fname = *rng.pick(&[
+            "make_peak",
+            "running_max",
+            "track_high",
+            "new_watermark",
+            "max_tracker",
+            "high_water",
+        ]);
+        let p_init = *rng.pick(&["init", "floor_v", "seed", "start"]);
+        let v_best = *rng.pick(&["best", "peak", "hi", "top"]);
+        let p_v = *rng.pick(&["v", "x", "val", "sample"]);
+        let bias = rng.irange(0, 10);
+        let init = rng.irange(0, 20);
+        let a = rng.irange(25, 50);
+        let b = rng.irange(5, 20);
+        let c = rng.irange(55, 90);
+        let prompt = match style {
+            0 => format!(
+                "Write `fn {fname} {p_init}` that captures mutable `{v_best} = {p_init} + {bias}` and returns a closure `fn {p_v} ->` that updates `{v_best}` whenever `{p_v} > {v_best}` and returns `{v_best}`."
+            ),
+            1 => format!(
+                "Define `{fname} {p_init}` starting a mutable watermark `{v_best}` at `{p_init} + {bias}`, returning `fn {p_v} ->` which keeps the running maximum."
+            ),
+            _ => format!(
+                "Implement `{fname}({p_init})` with boxed local `{v_best} = {p_init} + {bias}` and closure `fn {p_v} ->` updating `{v_best}` if `{p_v} > {v_best}`."
+            ),
+        };
+        let dsl = format!(
+            "fn {fname} {p_init}\n  {v_best} = {p_init} + {bias}\n  fn {p_v} ->\n    if {p_v} > {v_best}\n      {v_best} = {p_v}\n    {v_best}\n"
+        );
+        let driver = format!("f = {fname} {init}\nout f({a})\nout f({b})\nout f({c})\n");
+        let w0 = init + bias;
+        let w1 = w0.max(a);
+        let w2 = w1.max(b);
+        let w3 = w2.max(c);
+        Sample {
+            category: "closure_box",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![w1.to_string(), w2.to_string(), w3.to_string()],
+        }
     }
 }
 
 fn gen_loop_control(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["sum_odds_until", "odd_total", "bounded_odd_sum"]);
-    let limit = rng.irange(8, 22);
-    let stop = rng.irange(5, limit);
+    let fname = *rng.pick(&[
+        "sum_odds_until",
+        "odd_total",
+        "bounded_odd_sum",
+        "scan_filtered",
+        "step_sum",
+        "range_accum",
+    ]);
+    let p_n = *rng.pick(&["n", "limit", "upper", "count"]);
+    let v_tot = *rng.pick(&["total", "acc", "sum_v"]);
+    let div = *rng.pick(&[2, 3, 4, 5]);
+    let limit = rng.irange(10, 40);
+    let stop = rng.irange(6, limit);
 
     let prompt = format!(
-        "Write a function `{fname} n` that iterates `i` from `0..n`, skips even numbers with `continue`, breaks once `i > {stop}`, and returns the accumulated sum."
+        "Write a function `{fname} {p_n}` that iterates `i` from `0..{p_n}`, skips multiples of `{div}` with `continue`, breaks once `i > {stop}`, and returns the accumulated sum."
     );
     let dsl = format!(
-        "fn {fname} n\n  total = 0\n  for i in 0..n\n    if i % 2 == 0\n      continue\n    if i > {stop}\n      break\n    total += i\n  total\n"
+        "fn {fname} {p_n}\n  {v_tot} = 0\n  for i in 0..{p_n}\n    if i % {div} == 0\n      continue\n    if i > {stop}\n      break\n    {v_tot} += i\n  {v_tot}\n"
     );
     let mut expected = 0i64;
     for i in 0..limit {
-        if i % 2 == 0 {
+        if i % div == 0 {
             continue;
         }
         if i > stop {
@@ -410,6 +912,8 @@ fn gen_loop_control(rng: &mut Rng) -> Sample {
     let driver = format!("out {fname} {limit}\n");
     Sample {
         category: "loops",
+        difficulty: "medium",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
@@ -418,24 +922,30 @@ fn gen_loop_control(rng: &mut Rng) -> Sample {
 }
 
 fn gen_match_schema(rng: &mut Rng) -> Sample {
-    let tname = *rng.pick(&["User", "Account", "Record", "Metric"]);
-    let fname = *rng.pick(&["describe", "classify", "tag_of"]);
-    let code = rng.irange(100, 500);
+    let tname = *rng.pick(&[
+        "User", "Account", "Record", "Metric", "Device", "Session", "Packet",
+    ]);
+    let fname = *rng.pick(&["describe", "classify", "tag_of", "inspect_val"]);
+    let code = rng.irange(100, 950);
+    let f1 = *rng.pick(&["id", "uid", "seq"]);
+    let f2 = *rng.pick(&["name", "label", "host"]);
 
     let prompt = format!(
-        "Declare `type {tname} {{id: int name: str}}` and write `fn {fname} x` using `match x` returning `\"special\"` for `{code}`, `\"schema\"` for `{tname}`, `\"text\"` for `str`, and `\"other\"` for `_`."
+        "Declare `type {tname} {{{f1}: int {f2}: str}}` and write `fn {fname} x` using `match x` returning `\"special\"` for `{code}`, `\"schema\"` for `{tname}`, `\"text\"` for `str`, and `\"other\"` for `_`."
     );
     let dsl = format!(
-        "type {tname} {{id: int name: str}}\n\nfn {fname} x\n  match x\n    {code} -> \"special\"\n    {tname} -> \"schema\"\n    str -> \"text\"\n    _ -> \"other\"\n"
+        "type {tname} {{{f1}: int {f2}: str}}\n\nfn {fname} x\n  match x\n    {code} -> \"special\"\n    {tname} -> \"schema\"\n    str -> \"text\"\n    _ -> \"other\"\n"
     );
     let driver = format!(
         "out {fname} {code}\n\
-         out {fname} {{id: 1 name: \"a\"}}\n\
+         out {fname} {{{f1}: 1 {f2}: \"a\"}}\n\
          out {fname} \"hi\"\n\
          out {fname} false\n"
     );
     Sample {
         category: "match_type",
+        difficulty: "medium",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
@@ -448,47 +958,101 @@ fn gen_match_schema(rng: &mut Rng) -> Sample {
     }
 }
 
-fn gen_try_defer(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["safe_div", "checked_div", "try_div"]);
-    let err_msg = *rng.pick(&["div_zero", "zero_divisor", "cannot_divide"]);
-    let a = rng.irange(10, 50);
-    let b = rng.irange(2, 6);
+fn gen_try_catch(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 2);
+    if variant == 0 {
+        let fname = *rng.pick(&["safe_div", "checked_div", "try_div", "guarded_div", "div_or_err"]);
+        let err_msg = *rng.pick(&["div_zero", "zero_divisor", "cannot_divide", "bad_div", "zero_den"]);
+        let pfx = *rng.pick(&["err", "fault", "fail"]);
+        let a = rng.irange(12, 95);
+        let b = rng.irange(2, 9);
 
-    let prompt = format!(
-        "Write `fn {fname} a b` that uses `try` / `catch e`: if `b == 0`, call `fail \"{err_msg}\"`, otherwise return `a // b`; in `catch e`, return `\"err:$e\"`."
-    );
-    let dsl = format!(
-        "fn {fname} a b\n  try\n    if b == 0\n      fail \"{err_msg}\"\n    a // b\n  catch e\n    \"err:$e\"\n"
-    );
-    let driver = format!("out {fname} {a} {b}\nout {fname} {a} 0\n");
-    Sample {
-        category: "try_catch",
-        prompt,
-        dsl,
-        test_driver: driver,
-        expected_stdout: vec![(a / b).to_string(), format!("err:{err_msg}")],
+        let prompt = format!(
+            "Write `fn {fname} a b` that uses `try` / `catch e`: if `b == 0`, call `fail \"{err_msg}\"`, otherwise return `a // b`; in `catch e`, return `\"{pfx}:$e\"`."
+        );
+        let dsl = format!(
+            "fn {fname} a b\n  try\n    if b == 0\n      fail \"{err_msg}\"\n    a // b\n  catch e\n    \"{pfx}:$e\"\n"
+        );
+        let driver = format!("out {fname} {a} {b}\nout {fname} {a} 0\n");
+        Sample {
+            category: "try_catch",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![(a / b).to_string(), format!("{pfx}:{err_msg}")],
+        }
+    } else {
+        let fname = *rng.pick(&["parse_pos", "strict_port", "read_positive", "check_bound"]);
+        let max_v = rng.irange(100, 900);
+        let min_v = rng.irange(1, 15);
+        let err_msg = *rng.pick(&["invalid_num", "out_of_range", "bad_input", "bad_bound"]);
+        let ok_v = rng.irange(min_v + 1, max_v);
+        let prompt = format!(
+            "Write `fn {fname} s` using `try`/`catch e` that parses `s` with `int`, fails with `\"{err_msg}\"` if `none` or `< {min_v}` or `> {max_v}`, and in `catch e` returns `\"fail:$e\"`."
+        );
+        let dsl = format!(
+            "fn {fname} s\n  try\n    n = int s\n    if n == none or n < {min_v} or n > {max_v}\n      fail \"{err_msg}\"\n    n\n  catch e\n    \"fail:$e\"\n"
+        );
+        let driver = format!(
+            "out {fname} \"{ok_v}\"\nout {fname} \"nope\"\nout {fname} \"9999\"\n"
+        );
+        Sample {
+            category: "try_catch",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![
+                ok_v.to_string(),
+                format!("fail:{err_msg}"),
+                format!("fail:{err_msg}"),
+            ],
+        }
     }
 }
 
 fn gen_recursion(rng: &mut Rng) -> Sample {
-    let variant = rng.range(0, 3);
+    let variant = rng.range(0, 4);
+    let style = rng.range(0, 3);
     match variant {
         0 => {
-            let fname = *rng.pick(&["fact", "factorial"]);
-            let n = rng.irange(4, 9);
-            let prompt = format!(
-                "Write a recursive function `{fname} n` that returns `1` when `n <= 1` and `n * {fname} (n - 1)` otherwise."
-            );
+            let fname = *rng.pick(&[
+                "fact",
+                "factorial",
+                "rec_fact",
+                "prod_down",
+                "fact_k",
+                "mul_rec",
+            ]);
+            let p_n = *rng.pick(&["n", "k", "x", "m"]);
+            let base_v = rng.irange(1, 7);
+            let n = rng.irange(3, 9);
+            let prompt = match style {
+                0 => format!(
+                    "Write a recursive function `{fname} {p_n}` that returns `{base_v}` when `{p_n} <= 1` and `{p_n} * {fname}({p_n} - 1)` otherwise."
+                ),
+                1 => format!(
+                    "Define `{fname}({p_n})` recursively with base case `{p_n} <= 1 -> {base_v}` and step `{p_n} * {fname}({p_n} - 1)`."
+                ),
+                _ => format!(
+                    "Implement scaled factorial `fn {fname} {p_n}` returning `{base_v}` for `{p_n} <= 1`, else `{p_n} * {fname}({p_n} - 1)`."
+                ),
+            };
             let dsl = format!(
-                "fn {fname} n\n  if n <= 1\n    ret 1\n  n * {fname}(n - 1)\n"
+                "fn {fname} {p_n}\n  if {p_n} <= 1\n    ret {base_v}\n  {p_n} * {fname}({p_n} - 1)\n"
             );
-            let mut fact = 1i64;
+            let mut fact = base_v;
             for i in 2..=n {
                 fact *= i;
             }
             let driver = format!("out {fname} {n}\n");
             Sample {
                 category: "recursion",
+                difficulty: "medium",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -496,98 +1060,250 @@ fn gen_recursion(rng: &mut Rng) -> Sample {
             }
         }
         1 => {
-            let fname = *rng.pick(&["fib", "fibonacci"]);
-            let n = rng.irange(5, 11);
-            let prompt = format!(
-                "Write a recursive function `{fname} n` that returns `n` when `n <= 1` and `{fname}(n - 1) + {fname}(n - 2)` otherwise."
-            );
+            let fname = *rng.pick(&[
+                "fib",
+                "fibonacci",
+                "rec_fib",
+                "seq_step",
+                "lucas_like",
+                "fib_add",
+            ]);
+            let p_n = *rng.pick(&["n", "k", "idx", "m"]);
+            let offset = rng.irange(0, 5);
+            let n = rng.irange(4, 10);
+            let step_expr = if offset == 0 {
+                format!("{fname}({p_n} - 1) + {fname}({p_n} - 2)")
+            } else {
+                format!("{fname}({p_n} - 1) + {fname}({p_n} - 2) + {offset}")
+            };
+            let prompt = match style {
+                0 => format!(
+                    "Write a recursive function `{fname} {p_n}` that returns `{p_n}` when `{p_n} <= 1` and `{step_expr}` otherwise."
+                ),
+                1 => format!(
+                    "Implement `{fname}({p_n})` recursively: if `{p_n} <= 1` return `{p_n}`, else `{step_expr}`."
+                ),
+                _ => format!(
+                    "Create recursive `fn {fname} {p_n}` with base `{p_n} <= 1` returning `{p_n}` and recurrence `{step_expr}`."
+                ),
+            };
             let dsl = format!(
-                "fn {fname} n\n  if n <= 1\n    ret n\n  {fname}(n - 1) + {fname}(n - 2)\n"
+                "fn {fname} {p_n}\n  if {p_n} <= 1\n    ret {p_n}\n  {step_expr}\n"
             );
-            let (mut a, mut b) = (0i64, 1i64);
-            for _ in 0..n {
-                let t = a + b;
-                a = b;
-                b = t;
+            fn eval_rec(n: i64, offset: i64) -> i64 {
+                if n <= 1 {
+                    n
+                } else {
+                    eval_rec(n - 1, offset) + eval_rec(n - 2, offset) + offset
+                }
             }
             let driver = format!("out {fname} {n}\n");
             Sample {
                 category: "recursion",
+                difficulty: "medium",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![a.to_string()],
+                expected_stdout: vec![eval_rec(n, offset).to_string()],
+            }
+        }
+        2 => {
+            let fname = *rng.pick(&[
+                "qsort",
+                "quick_sort",
+                "sort_rec",
+                "qsort_nums",
+                "divide_sort",
+                "order_rec",
+            ]);
+            let p_xs = *rng.pick(&["xs", "nums", "arr", "items"]);
+            let v_piv = *rng.pick(&["pivot", "piv", "p"]);
+            let desc = rng.range(0, 2) == 1;
+            let a = rng.irange(5, 12);
+            let b = rng.irange(1, 5);
+            let c = rng.irange(13, 25);
+            let (op_lo, op_hi, dir_word) = if desc {
+                (">", "<=", "descending")
+            } else {
+                ("<", ">=", "ascending")
+            };
+            let prompt = format!(
+                "Write a recursive {dir_word} quicksort `{fname} {p_xs}` using `drop 1`, `keep`, and `concat` (pivot `{v_piv} = {p_xs}[0]`)."
+            );
+            let dsl = format!(
+                "fn {fname} {p_xs}\n  if len {p_xs} <= 1\n    ret {p_xs}\n  {v_piv} = {p_xs}[0]\n  rest = {p_xs} | drop 1\n  lo = {fname}(rest | keep it {op_lo} {v_piv})\n  hi = {fname}(rest | keep it {op_hi} {v_piv})\n  concat lo [{v_piv}] hi\n"
+            );
+            let mut vals = [a, b, c, 0, a - 1];
+            let list_s = vals
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            vals.sort();
+            if desc {
+                vals.reverse();
+            }
+            let exp = format!(
+                "[{}]",
+                vals.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let driver = format!("out {fname} [{list_s}]\n");
+            Sample {
+                category: "recursion",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp],
             }
         }
         _ => {
-            let fname = *rng.pick(&["qsort", "quick_sort"]);
-            let prompt = format!(
-                "Write a recursive quicksort `{fname} xs` using `drop 1`, `keep`, and `concat`."
-            );
+            let fname = *rng.pick(&[
+                "gcd",
+                "euclid_gcd",
+                "greatest_div",
+                "calc_gcd",
+                "hcf",
+                "common_div",
+            ]);
+            let p_a = *rng.pick(&["a", "x", "u", "m"]);
+            let p_b = *rng.pick(&["b", "y", "v", "n"]);
+            let k = rng.irange(2, 12);
+            let a = k * rng.irange(3, 11);
+            let b = k * rng.irange(2, 9);
+            let prompt = match style {
+                0 => format!(
+                    "Write a recursive Euclidean GCD function `{fname} {p_a} {p_b}` returning `{p_a}` when `{p_b} == 0` and `{fname}({p_b}, {p_a} % {p_b})` otherwise."
+                ),
+                1 => format!(
+                    "Implement `{fname}({p_a}, {p_b})` using Euclid's recursive remainder algorithm."
+                ),
+                _ => format!(
+                    "Define recursive `fn {fname} {p_a} {p_b}` that returns `{p_a}` if `{p_b} == 0`, else `{fname}({p_b}, {p_a} % {p_b})`."
+                ),
+            };
             let dsl = format!(
-                "fn {fname} xs\n  if len xs <= 1\n    ret xs\n  pivot = xs[0]\n  rest = xs | drop 1\n  lo = {fname}(rest | keep it < pivot)\n  hi = {fname}(rest | keep it >= pivot)\n  concat lo [pivot] hi\n"
+                "fn {fname} {p_a} {p_b}\n  if {p_b} == 0\n    ret {p_a}\n  {fname}({p_b}, {p_a} % {p_b})\n"
             );
-            let driver = format!("out {fname} [6 2 9 1 5]\n");
+            let (mut x, mut y) = (a, b);
+            while y != 0 {
+                let t = x % y;
+                x = y;
+                y = t;
+            }
+            let driver = format!("out {fname} {a} {b}\n");
             Sample {
                 category: "recursion",
+                difficulty: "medium",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec!["[1, 2, 5, 6, 9]".to_string()],
+                expected_stdout: vec![x.to_string()],
             }
         }
     }
 }
 
 fn gen_json_task(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["extract_field", "read_json_key", "parse_val"]);
-    let key = *rng.pick(&["name", "status", "role", "city"]);
-    let fallback = *rng.pick(&["none", "default", "guest"]);
+    let variant = rng.range(0, 2);
+    if variant == 0 {
+        let fname = *rng.pick(&[
+            "extract_field",
+            "read_json_key",
+            "parse_val",
+            "get_json_str",
+            "decode_prop",
+        ]);
+        let key = *rng.pick(&["name", "status", "role", "city", "env", "tier", "region"]);
+        let fallback = *rng.pick(&["none", "default", "guest", "unknown", "unset", "n/a"]);
 
-    let prompt = format!(
-        "Write `fn {fname} raw` that parses `raw` with `json.parse` and returns `obj?.{key} ?? \"{fallback}\"`."
-    );
-    let dsl = format!(
-        "fn {fname} raw\n  obj = json.parse raw\n  obj?.{key} ?? \"{fallback}\"\n"
-    );
-    let driver = format!(
-        "out {fname} \"{{\\\"{key}\\\": \\\"ok\\\"}}\"\n\
-         out {fname} \"invalid\"\n"
-    );
-    Sample {
-        category: "json",
-        prompt,
-        dsl,
-        test_driver: driver,
-        expected_stdout: vec!["ok".to_string(), fallback.to_string()],
+        let prompt = format!(
+            "Write `fn {fname} raw` that parses `raw` with `json.parse` and returns `obj?.{key} ?? \"{fallback}\"`."
+        );
+        let dsl = format!(
+            "fn {fname} raw\n  obj = json.parse raw\n  obj?.{key} ?? \"{fallback}\"\n"
+        );
+        let driver = format!(
+            "out {fname} \"{{\\\"{key}\\\": \\\"ok\\\"}}\"\n\
+             out {fname} \"invalid\"\n"
+        );
+        Sample {
+            category: "json",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec!["ok".to_string(), fallback.to_string()],
+        }
+    } else {
+        let fname = *rng.pick(&[
+            "roundtrip_rec",
+            "serialize_item",
+            "encode_and_read",
+            "json_tag",
+            "dump_parse",
+        ]);
+        let f1 = *rng.pick(&["id", "code", "seq", "num"]);
+        let f2 = *rng.pick(&["tag", "kind", "label", "group"]);
+        let sep = *rng.pick(&[":", "-", "=", "/"]);
+        let n = rng.irange(10, 99);
+        let prompt = format!(
+            "Write `fn {fname} id tag` that builds `{{{f1}: id {f2}: tag}}`, serializes it with `json.dump`, parses it back with `json.parse`, and returns `\"${{parsed.{f2}}}{sep}${{parsed.{f1}}}\"`."
+        );
+        let dsl = format!(
+            "fn {fname} id tag\n  raw = json.dump {{{f1}: id {f2}: tag}}\n  parsed = json.parse raw\n  \"${{parsed.{f2}}}{sep}${{parsed.{f1}}}\"\n"
+        );
+        let driver = format!("out {fname} {n} \"blue\"\n");
+        Sample {
+            category: "json",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![format!("blue{sep}{n}")],
+        }
     }
 }
 
 fn gen_http_route_task(rng: &mut Rng) -> Sample {
-    let res = *rng.pick(&["items", "tasks", "notes", "books"]);
-    let field = *rng.pick(&["name", "title"]);
+    let res = *rng.pick(&[
+        "items", "tasks", "notes", "books", "jobs", "events", "tickets", "orders", "users",
+    ]);
+    let field = *rng.pick(&["name", "title", "label", "summary", "body"]);
+    let err_msg = *rng.pick(&["not found", "missing record", "unknown id", "no such item"]);
+    let store_var = *rng.pick(&["store", "db", "state", "repo"]);
+    let start_id = rng.irange(1, 10);
     let prompt = format!(
-        "Write a small HTTP module using `use http` with an in-memory `store = {{next_id: 1 items: []}}`, a `get \"/{res}/:id:int\" req` route that finds by `id` (or returns 404), and a `post \"/{res}\" {{{field}: str}} req` route that appends a new record and returns `http.send 201`."
+        "Write a small HTTP module using `use http` with an in-memory `{store_var} = {{next_id: {start_id} items: []}}`, a `get \"/{res}/:id:int\" req` route that finds by `id` (or returns 404 `\"{err_msg}\"`), and a `post \"/{res}\" {{{field}: str}} req` route that appends a new record and returns `http.send 201`."
     );
     let dsl = format!(
         "use http\n\n\
-         store = {{next_id: 1 items: []}}\n\n\
+         {store_var} = {{next_id: {start_id} items: []}}\n\n\
          get \"/{res}/:id:int\" req\n  \
            id = req.params.id\n  \
-           hit = store.items | find it.id == id\n  \
+           hit = {store_var}.items | find it.id == id\n  \
            if not hit\n    \
-             ret http.err 404 \"not found\"\n  \
+             ret http.err 404 \"{err_msg}\"\n  \
            http.send 200 hit\n\n\
          post \"/{res}\" {{{field}: str}} req\n  \
-           rec = {{id: store.next_id {field}: req.json.{field}}}\n  \
-           store.next_id += 1\n  \
-           store.items.push rec\n  \
+           rec = {{id: {store_var}.next_id {field}: req.json.{field}}}\n  \
+           {store_var}.next_id += 1\n  \
+           {store_var}.items.push rec\n  \
            http.send 201 rec\n"
     );
-    // Test driver verifies route registration runs cleanly without errors
-    let driver = "out len store.items\n".to_string();
+    let driver = format!("out len {store_var}.items\n");
     Sample {
         category: "http_routes",
+        difficulty: "medium",
+        task_type: "generate",
         prompt,
         dsl,
         test_driver: driver,
@@ -596,126 +1312,237 @@ fn gen_http_route_task(rng: &mut Rng) -> Sample {
 }
 
 fn gen_math_clamp_sqrt(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["bound_val", "safe_norm", "clamped_hypot", "limit_score"]);
-    let variant = rng.range(0, 2);
-    if variant == 0 {
-        let lo = rng.irange(0, 15);
-        let hi = rng.irange(30, 100);
-        let prompt = format!(
-            "Write `fn {fname} xs` that clamps every integer in `xs` to `[{lo}, {hi}]` using `clamp` and returns their sum."
-        );
-        let dsl = format!(
-            "fn {fname} xs\n  xs | map clamp(it, {lo}, {hi}) | sum\n"
-        );
-        let a = lo - 8;
-        let b = (lo + hi) / 2;
-        let c = hi + 20;
-        let driver = format!("out {fname} [{a} {b} {c}]\n");
-        let exp = (lo + b + hi).to_string();
-        Sample {
-            category: "clamp_sqrt",
-            prompt,
-            dsl,
-            test_driver: driver,
-            expected_stdout: vec![exp],
+    let fname = *rng.pick(&[
+        "bound_val",
+        "safe_norm",
+        "clamped_hypot",
+        "limit_score",
+        "clip_total",
+        "norm_calc",
+    ]);
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let lo = rng.irange(0, 25);
+            let hi = rng.irange(30, 150);
+            let prompt = format!(
+                "Write `fn {fname} xs` that clamps every integer in `xs` to `[{lo}, {hi}]` using `clamp` and returns their sum."
+            );
+            let dsl = format!("fn {fname} xs\n  xs | map clamp(it, {lo}, {hi}) | sum\n");
+            let a = lo - 8;
+            let b = (lo + hi) / 2;
+            let c = hi + 20;
+            let driver = format!("out {fname} [{a} {b} {c}]\n");
+            let exp = (lo + b + hi).to_string();
+            Sample {
+                category: "clamp_sqrt",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp],
+            }
         }
-    } else {
-        let (a, b, h) = *rng.pick(&[(3, 4, 5), (5, 12, 13), (6, 8, 10), (8, 15, 17)]);
-        let prompt = format!(
-            "Write `fn {fname} a b` that computes the Euclidean hypotenuse `round(sqrt(a * a + b * b))`."
-        );
-        let dsl = format!("fn {fname} a b\n  round(sqrt(a * a + b * b))\n");
-        let driver = format!("out {fname} {a} {b}\n");
-        Sample {
-            category: "clamp_sqrt",
-            prompt,
-            dsl,
-            test_driver: driver,
-            expected_stdout: vec![h.to_string()],
+        1 => {
+            let (a, b, h) = *rng.pick(&[
+                (3, 4, 5),
+                (5, 12, 13),
+                (6, 8, 10),
+                (8, 15, 17),
+                (9, 12, 15),
+                (7, 24, 25),
+            ]);
+            let bonus = rng.irange(0, 25);
+            let p_a = *rng.pick(&["a", "dx", "x"]);
+            let p_b = *rng.pick(&["b", "dy", "y"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_a} {p_b}` that computes `round(sqrt({p_a} * {p_a} + {p_b} * {p_b})) + {bonus}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_a} {p_b}\n  round(sqrt({p_a} * {p_a} + {p_b} * {p_b})) + {bonus}\n"
+            );
+            let driver = format!("out {fname} {a} {b}\n");
+            Sample {
+                category: "clamp_sqrt",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(h + bonus).to_string()],
+            }
+        }
+        _ => {
+            let step = rng.irange(2, 17);
+            let add = rng.irange(0, 10);
+            let n = rng.irange(10, 50);
+            let prompt = format!(
+                "Write `fn {fname} n` that computes `ceil(n / {step}) + floor(n / {step}) + {add}`."
+            );
+            let dsl = format!("fn {fname} n\n  ceil(n / {step}) + floor(n / {step}) + {add}\n");
+            let f = n as f64 / step as f64;
+            let exp = (f.ceil() as i64) + (f.floor() as i64) + add;
+            let driver = format!("out {fname} {n}\n");
+            Sample {
+                category: "clamp_sqrt",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
         }
     }
 }
 
 fn gen_records_merge_copy(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["override_cfg", "sorted_keys", "clone_and_push", "merge_defaults"]);
-    let variant = rng.range(0, 2);
-    if variant == 0 {
-        let k1 = *rng.pick(&["host", "env", "mode"]);
-        let k2 = *rng.pick(&["port", "retries", "limit"]);
-        let v_def = rng.irange(1, 20);
-        let v_ov = rng.irange(30, 90);
-        let prompt = format!(
-            "Write `fn {fname} base over` that merges two records with `merge` and returns the sorted list of keys joined by `\",\"`."
-        );
-        let dsl = format!(
-            "fn {fname} base over\n  merged = merge base over\n  merged | keys | sort | join \",\"\n"
-        );
-        let driver = format!(
-            "out {fname} {{{k1}: \"a\" {k2}: {v_def}}} {{{k2}: {v_ov} ok: true}}\n"
-        );
-        let mut ks = [k1, k2, "ok"];
-        ks.sort();
-        Sample {
-            category: "records_merge",
-            prompt,
-            dsl,
-            test_driver: driver,
-            expected_stdout: vec![ks.join(",")],
+    let fname = *rng.pick(&[
+        "override_cfg",
+        "sorted_keys",
+        "clone_and_push",
+        "merge_defaults",
+        "sum_rec_vals",
+        "patch_record",
+    ]);
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let k1 = *rng.pick(&["host", "env", "mode", "region"]);
+            let k2 = *rng.pick(&["port", "retries", "limit", "workers"]);
+            let p1 = *rng.pick(&["base", "defaults", "left"]);
+            let p2 = *rng.pick(&["over", "patch", "right"]);
+            let sep = *rng.pick(&[",", "|", "-", ":", "/"]);
+            let v_def = rng.irange(1, 20);
+            let v_ov = rng.irange(30, 90);
+            let prompt = format!(
+                "Write `fn {fname} {p1} {p2}` that merges two records with `merge` and returns the sorted list of keys joined by `\"{sep}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p1} {p2}\n  merged = merge {p1} {p2}\n  merged | keys | sort | join \"{sep}\"\n"
+            );
+            let driver = format!(
+                "out {fname} {{{k1}: \"a\" {k2}: {v_def}}} {{{k2}: {v_ov} ok: true}}\n"
+            );
+            let mut ks = [k1, k2, "ok"];
+            ks.sort();
+            Sample {
+                category: "records_merge",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![ks.join(sep)],
+            }
         }
-    } else {
-        let extra = rng.irange(10, 99);
-        let prompt = format!(
-            "Write `fn {fname} rec val` that deep-copies `rec` with `copy`, pushes `val` onto the copy's `items` list, and returns `len(rec.items) + len(cloned.items)` (proving the original was untouched)."
-        );
-        let dsl = format!(
-            "fn {fname} rec val\n  cloned = copy rec\n  cloned.items.push val\n  len rec.items + len cloned.items\n"
-        );
-        let driver = format!("out {fname} {{items: [1 2 3]}} {extra}\n");
-        Sample {
-            category: "records_merge",
-            prompt,
-            dsl,
-            test_driver: driver,
-            expected_stdout: vec!["7".to_string()],
+        1 => {
+            let extra = rng.irange(10, 99);
+            let field = *rng.pick(&["items", "logs", "entries", "tags", "notes", "events"]);
+            let p_rec = *rng.pick(&["rec", "obj", "doc", "state"]);
+            let v_copy = *rng.pick(&["cloned", "dup", "out_rec"]);
+            let mult = rng.irange(1, 5);
+            let prompt = format!(
+                "Write `fn {fname} {p_rec} val` that deep-copies `{p_rec}` with `copy` into `{v_copy}`, pushes `val` onto `{v_copy}.{field}`, and returns `(len {p_rec}.{field} + len {v_copy}.{field}) * {mult}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_rec} val\n  {v_copy} = copy {p_rec}\n  {v_copy}.{field}.push val\n  (len {p_rec}.{field} + len {v_copy}.{field}) * {mult}\n"
+            );
+            let driver = format!("out {fname} {{{field}: [1 2 3]}} {extra}\n");
+            Sample {
+                category: "records_merge",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(7 * mult).to_string()],
+            }
+        }
+        _ => {
+            let mult = rng.irange(2, 11);
+            let bias = rng.irange(0, 15);
+            let p_rec = *rng.pick(&["rec", "scores", "metrics", "cfg"]);
+            let a = rng.irange(1, 15);
+            let b = rng.irange(1, 15);
+            let c = rng.irange(1, 15);
+            let prompt = format!(
+                "Write `fn {fname} {p_rec}` that extracts all values with `vals`, multiplies each by `{mult}`, sums them, and adds `{bias}`."
+            );
+            let dsl = format!("fn {fname} {p_rec}\n  ({p_rec} | vals | map it * {mult} | sum) + {bias}\n");
+            let driver = format!("out {fname} {{a: {a} b: {b} c: {c}}}\n");
+            Sample {
+                category: "records_merge",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![((a + b + c) * mult + bias).to_string()],
+            }
         }
     }
 }
 
 fn gen_seq_rev_zip_enum_str(rng: &mut Rng) -> Sample {
-    let fname = *rng.pick(&["tag_items", "pair_sum", "rev_banner", "find_needle"]);
+    let fname = *rng.pick(&[
+        "tag_items",
+        "pair_sum",
+        "rev_banner",
+        "find_needle",
+        "label_rev",
+        "zip_combine",
+        "index_pad",
+    ]);
     let variant = rng.range(0, 3);
     match variant {
         0 => {
+            let p_xs = *rng.pick(&["xs", "items", "vals", "list"]);
+            let sep = *rng.pick(&[":", "=", "->", "#", "|"]);
+            let pfx = *rng.pick(&["", "r", "i", "#"]);
             let prompt = format!(
-                "Write `fn {fname} xs` that reverses `xs` with `rev`, enumerates it with `enum`, and formats each item as `\"${{it.i}}:${{it.val}}\"`."
+                "Write `fn {fname} {p_xs}` that reverses `{p_xs}` with `rev`, enumerates it with `enum`, and formats each item as `\"{pfx}${{it.i}}{sep}${{it.val}}\"`."
             );
             let dsl = format!(
-                "fn {fname} xs\n  xs | rev | enum | map \"${{it.i}}:${{it.val}}\"\n"
+                "fn {fname} {p_xs}\n  {p_xs} | rev | enum | map \"{pfx}${{it.i}}{sep}${{it.val}}\"\n"
             );
             let driver = format!("out {fname} [\"a\" \"b\" \"c\"]\n");
             Sample {
                 category: "seq_utils",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec!["[\"0:c\", \"1:b\", \"2:a\"]".to_string()],
+                expected_stdout: vec![format!(
+                    "[\"{pfx}0{sep}c\", \"{pfx}1{sep}b\", \"{pfx}2{sep}a\"]"
+                )],
             }
         }
         1 => {
-            let a1 = rng.irange(1, 9);
-            let a2 = rng.irange(1, 9);
-            let b1 = rng.irange(1, 9);
-            let b2 = rng.irange(1, 9);
+            let p_a = *rng.pick(&["xs", "left", "a", "u"]);
+            let p_b = *rng.pick(&["ys", "right", "b", "v"]);
+            let mult = rng.irange(1, 6);
+            let a1 = rng.irange(1, 15);
+            let a2 = rng.irange(1, 15);
+            let b1 = rng.irange(1, 15);
+            let b2 = rng.irange(1, 15);
+            let expr = if mult == 1 {
+                "it[0] + it[1]".to_string()
+            } else {
+                format!("it[0] * {mult} + it[1]")
+            };
             let prompt = format!(
-                "Write `fn {fname} xs ys` that pairs elements with `zip` and returns a list of pairwise sums (`it[0] + it[1]`)."
+                "Write `fn {fname} {p_a} {p_b}` that pairs elements with `zip` and returns a list of `({expr})`."
             );
-            let dsl = format!(
-                "fn {fname} xs ys\n  xs | zip ys | map (it[0] + it[1])\n"
-            );
+            let dsl = format!("fn {fname} {p_a} {p_b}\n  {p_a} | zip {p_b} | map ({expr})\n");
             let driver = format!("out {fname} [{a1} {a2}] [{b1} {b2}]\n");
-            let exp = format!("[{}, {}]", a1 + b1, a2 + b2);
+            let exp = format!("[{}, {}]", a1 * mult + b1, a2 * mult + b2);
             Sample {
                 category: "seq_utils",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
@@ -723,28 +1550,1235 @@ fn gen_seq_rev_zip_enum_str(rng: &mut Rng) -> Sample {
             }
         }
         _ => {
-            let ch = *rng.pick(&["*", "#", "-", "="]);
-            let n = rng.irange(2, 5);
+            let ch = *rng.pick(&["*", "#", "-", "=", "+", "~"]);
+            let miss = *rng.pick(&["missing", "none", "absent", "not_found"]);
+            let n = rng.irange(2, 8);
             let prompt = format!(
-                "Write `fn {fname} text needle` that returns the character index of `needle` in `text` via `index`, or `-1` if absent, and repeats `\"{ch}\"` {n} times if found (`\"{ch}\" | repeat {n}`)."
+                "Write `fn {fname} text needle` that finds the index of `needle` in `text` via `index`, returns `\"{miss}\"` if `none`, and otherwise returns `\"{ch}\"` repeated {n} times followed by the index."
             );
             let dsl = format!(
-                "fn {fname} text needle\n  pos = text | index needle\n  if pos == none\n    ret \"missing\"\n  pad = \"{ch}\" | repeat {n}\n  \"$pad$pos\"\n"
+                "fn {fname} text needle\n  pos = text | index needle\n  if pos == none\n    ret \"{miss}\"\n  pad = \"{ch}\" | repeat {n}\n  \"$pad$pos\"\n"
             );
-            let driver = format!(
-                "out {fname} \"hello rust\" \"rust\"\nout {fname} \"hello\" \"zzz\"\n"
-            );
+            let driver =
+                format!("out {fname} \"hello rust\" \"rust\"\nout {fname} \"hello\" \"zzz\"\n");
             let pad = ch.repeat(n as usize);
             Sample {
                 category: "seq_utils",
+                difficulty: "easy",
+                task_type: "generate",
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("{pad}6"), "missing".to_string()],
+                expected_stdout: vec![format!("{pad}6"), miss.to_string()],
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// NEW Family 17: `defer` LIFO cleanup + `try`/`catch`/`fail` rollback
+// ---------------------------------------------------------------------------
+
+fn gen_defer_try(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 2);
+    let fname = *rng.pick(&[
+        "run_with_cleanup",
+        "guarded_work",
+        "scoped_tx",
+        "with_lock",
+        "tracked_op",
+        "safe_scope",
+    ]);
+    let tag1 = *rng.pick(&["unlock", "close", "flush", "release", "cleanup"]);
+    let tag2 = *rng.pick(&["audit", "metric", "done", "commit_log", "trace"]);
+    let body_tag = *rng.pick(&["work", "exec", "step", "run", "body"]);
+
+    if variant == 0 {
+        let thresh = rng.irange(5, 45);
+        let mult = rng.irange(2, 5);
+        let prompt = format!(
+            "Write `fn {fname} log n` that schedules `defer log.push \"{tag1}\"` then `defer log.push \"{tag2}\"` (LIFO cleanup). If `n < {thresh}`, push `\"early\"` and return early with `ret 0`; otherwise push `\"{body_tag}\"` and return `n * {mult}`."
+        );
+        let dsl = format!(
+            "fn {fname} log n\n  defer log.push \"{tag1}\"\n  defer log.push \"{tag2}\"\n  if n < {thresh}\n    log.push \"early\"\n    ret 0\n  log.push \"{body_tag}\"\n  n * {mult}\n"
+        );
+        let low = thresh - 2;
+        let high = thresh + 4;
+        let driver = format!(
+            "l1 = []\n\
+             out {fname} l1 {low}\n\
+             out l1 | join \",\"\n\
+             l2 = []\n\
+             out {fname} l2 {high}\n\
+             out l2 | join \",\"\n"
+        );
+        Sample {
+            category: "defer_try",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![
+                "0".to_string(),
+                format!("early,{tag2},{tag1}"),
+                (high * mult).to_string(),
+                format!("{body_tag},{tag2},{tag1}"),
+            ],
+        }
+    } else {
+        let err_msg = *rng.pick(&["aborted", "boom", "bad_state", "denied", "fault"]);
+        let open_tag = *rng.pick(&["open", "begin", "start"]);
+        let prompt = format!(
+            "Write `fn {fname} log ok_flag` that runs a `try`/`catch e` block. Inside `try`, push `\"{open_tag}\"`, register `defer log.push \"{tag1}\"`, fail with `\"{err_msg}\"` when `not ok_flag`, otherwise push `\"{body_tag}\"` and return `\"ok\"`. In `catch e`, push `\"err:$e\"` and return `\"failed\"`."
+        );
+        let dsl = format!(
+            "fn {fname} log ok_flag\n  try\n    log.push \"{open_tag}\"\n    defer log.push \"{tag1}\"\n    if not ok_flag\n      fail \"{err_msg}\"\n    log.push \"{body_tag}\"\n    \"ok\"\n  catch e\n    log.push \"err:$e\"\n    \"failed\"\n"
+        );
+        let driver = format!(
+            "l1 = []\n\
+             out {fname} l1 true\n\
+             out l1 | join \",\"\n\
+             l2 = []\n\
+             out {fname} l2 false\n\
+             out l2 | join \",\"\n"
+        );
+        Sample {
+            category: "defer_try",
+            difficulty: "medium",
+            task_type: "generate",
+            prompt,
+            dsl,
+            test_driver: driver,
+            expected_stdout: vec![
+                "ok".to_string(),
+                format!("{open_tag},{body_tag},{tag1}"),
+                "failed".to_string(),
+                format!("{open_tag},{tag1},err:{err_msg}"),
+            ],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 18: `while` loops, slicing `xs[a..b]`, and membership `x in col`
+// ---------------------------------------------------------------------------
+
+fn gen_while_slice(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    let style = rng.range(0, 2);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "max_window",
+                "best_slice_sum",
+                "rolling_peak",
+                "window_max",
+                "peak_span",
+                "slice_peak",
+            ]);
+            let p_xs = *rng.pick(&["xs", "nums", "vals", "series"]);
+            let v_best = *rng.pick(&["best", "peak", "hi"]);
+            let w = rng.range(2, 6);
+            let bonus = rng.irange(0, 5);
+            let a = rng.irange(1, 9);
+            let b = rng.irange(2, 12);
+            let c = rng.irange(1, 9);
+            let d = rng.irange(3, 15);
+            let e = rng.irange(1, 9);
+            let f = rng.irange(2, 11);
+            let arr = [a, b, c, d, e, f];
+            let mut best = i64::MIN;
+            for i in 0..=(arr.len() - w) {
+                let s: i64 = arr[i..i + w].iter().sum();
+                if s > best {
+                    best = s;
+                }
+            }
+            let prompt = if style == 0 {
+                format!(
+                    "Write `fn {fname} {p_xs}` using a `while` loop and list slicing `{p_xs}[i..i + {w}]` to find the maximum sum of any contiguous window of length `{w}` plus `{bonus}` (assuming `len {p_xs} >= {w}`)."
+                )
+            } else {
+                format!(
+                    "Implement sliding-window max `{fname}({p_xs})` of width `{w}` with `while` and `{p_xs}[i..i + {w}]`, returning `{v_best} + {bonus}`."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_xs}\n  {v_best} = {p_xs}[0..{w}] | sum\n  i = 1\n  while i + {w} <= len {p_xs}\n    cur = {p_xs}[i..i + {w}] | sum\n    if cur > {v_best}\n      {v_best} = cur\n    i += 1\n  {v_best} + {bonus}\n"
+            );
+            let arr_s = arr
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = format!("out {fname} [{arr_s}]\n");
+            Sample {
+                category: "while_slice",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(best + bonus).to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "bsearch",
+                "binary_find",
+                "sorted_index",
+                "find_sorted",
+                "bin_lookup",
+                "search_arr",
+            ]);
+            let p_xs = *rng.pick(&["xs", "arr", "nums", "sorted"]);
+            let p_tgt = *rng.pick(&["target", "key", "needle", "val"]);
+            let miss_ret = *rng.pick(&[-1, -2, -99]);
+            let prompt = if style == 0 {
+                format!(
+                    "Write `fn {fname} {p_xs} {p_tgt}` implementing binary search on a sorted list `{p_xs}` using a `while lo <= hi` loop and integer division `// 2`. Return the index if found, or `{miss_ret}` if absent."
+                )
+            } else {
+                format!(
+                    "Define binary search `{fname}({p_xs}, {p_tgt})` with `lo = 0`, `hi = len {p_xs} - 1`, and `mid = (lo + hi) // 2`, returning `{miss_ret}` when missing."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_xs} {p_tgt}\n  lo = 0\n  hi = len {p_xs} - 1\n  while lo <= hi\n    mid = (lo + hi) // 2\n    v = {p_xs}[mid]\n    if v == {p_tgt}\n      ret mid\n    elif v < {p_tgt}\n      lo = mid + 1\n    else\n      hi = mid - 1\n  {miss_ret}\n"
+            );
+            let step = rng.irange(2, 6);
+            let base = rng.irange(1, 8);
+            let vals: Vec<i64> = (0..7).map(|i| base + i * step).collect();
+            let hit_idx = rng.range(1, 6);
+            let hit_val = vals[hit_idx];
+            let miss_val = hit_val + 1;
+            let list_s = vals
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = format!(
+                "arr = [{list_s}]\nout {fname} arr {hit_val}\nout {fname} arr {miss_val}\n"
+            );
+            Sample {
+                category: "while_slice",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![hit_idx.to_string(), miss_ret.to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "extract_present",
+                "slice_and_check",
+                "keep_in_allow",
+                "filter_window",
+                "prefix_match",
+                "allow_slice",
+            ]);
+            let p_xs = *rng.pick(&["xs", "items", "tags", "vals"]);
+            let p_allow = *rng.pick(&["allowed", "valid", "keep_set", "ok_list"]);
+            let start = rng.range(0, 2);
+            let stop = rng.range(3, 7);
+            let prompt = format!(
+                "Write `fn {fname} {p_xs} {p_allow}` that takes the slice `{p_xs}[{start}..min(len {p_xs}, {stop})]` and keeps only elements where `it in {p_allow}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_xs} {p_allow}\n  head = {p_xs}[{start}..min(len {p_xs}, {stop})]\n  head | keep it in {p_allow}\n"
+            );
+            let driver =
+                format!("out {fname} [\"a\" \"b\" \"c\" \"d\" \"e\" \"f\"] [\"b\" \"d\" \"f\"]\n");
+            let src = ["a", "b", "c", "d", "e", "f"];
+            let allow = ["b", "d", "f"];
+            let kept: Vec<String> = src[start..stop.min(src.len())]
+                .iter()
+                .filter(|s| allow.contains(s))
+                .map(|s| format!("\"{s}\""))
+                .collect();
+            Sample {
+                category: "while_slice",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("[{}]", kept.join(", "))],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 19: Bitwise operations (`band`, `bor`, `bxor`, `bnot`, `shl`, `shr`)
+// ---------------------------------------------------------------------------
+
+fn gen_bitwise(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    let style = rng.range(0, 2);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "update_flags",
+                "edit_perms",
+                "apply_mask",
+                "patch_bits",
+                "toggle_perms",
+            ]);
+            let p_f = *rng.pick(&["flags", "mask", "bits", "perms"]);
+            let grant = 1i64 << rng.range(0, 5);
+            let revoke = 1i64 << rng.range(5, 10);
+            let flip = rng.irange(0, 4);
+            let prompt = if flip == 0 {
+                format!(
+                    "Write `fn {fname} {p_f}` that sets bit `{grant}` using `bor` and clears bit `{revoke}` using `band (bnot {revoke})`."
+                )
+            } else {
+                format!(
+                    "Write `fn {fname} {p_f}` that sets bit `{grant}` via `bor`, clears bit `{revoke}` via `band (bnot {revoke})`, and XORs with `{flip}` via `bxor`."
+                )
+            };
+            let dsl = if flip == 0 {
+                format!("fn {fname} {p_f}\n  ({p_f} bor {grant}) band (bnot {revoke})\n")
+            } else {
+                format!(
+                    "fn {fname} {p_f}\n  (({p_f} bor {grant}) band (bnot {revoke})) bxor {flip}\n"
+                )
+            };
+            let init = revoke | 2;
+            let expected = ((init | grant) & (!revoke)) ^ flip;
+            let driver = format!("out {fname} {init}\n");
+            Sample {
+                category: "bitwise",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "pack_pair",
+                "encode_bits",
+                "pack_hi_lo",
+                "bit_pack",
+                "merge_fields",
+            ]);
+            let unpack_fn = *rng.pick(&["unpack_hi", "read_hi", "extract_hi"]);
+            let shift = rng.range(3, 12);
+            let mask = (1i64 << shift) - 1;
+            let hi = rng.irange(1, 20);
+            let lo = rng.irange(1, mask.min(30));
+            let prompt = format!(
+                "Write `fn {fname} hi lo` that packs `(hi shl {shift}) bor (lo band {mask})`, then write `fn {unpack_fn} v` returning `v shr {shift}`."
+            );
+            let dsl = format!(
+                "fn {fname} hi lo\n  (hi shl {shift}) bor (lo band {mask})\n\nfn {unpack_fn} v\n  v shr {shift}\n"
+            );
+            let packed = (hi << shift) | (lo & mask);
+            let driver = format!("p = {fname} {hi} {lo}\nout p\nout {unpack_fn} p\n");
+            Sample {
+                category: "bitwise",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![packed.to_string(), hi.to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "popcount",
+                "count_bits",
+                "ones_in",
+                "hamming_wt",
+                "set_bits",
+            ]);
+            let p_n = *rng.pick(&["n", "val", "num", "word"]);
+            let v_cnt = *rng.pick(&["bits", "cnt", "ones"]);
+            let v_cur = *rng.pick(&["x", "cur", "rem"]);
+            let weight = rng.irange(1, 5);
+            let x1 = rng.irange(10, 255);
+            let x2 = rng.irange(256, 1023);
+            let prompt = if style == 0 {
+                format!(
+                    "Write `fn {fname} {p_n}` that counts the 1-bits in non-negative `{p_n}` using a `while {v_cur} > 0` loop with `band 1` and `shr 1`, and returns `{v_cnt} * {weight}`."
+                )
+            } else {
+                format!(
+                    "Implement weighted popcount `{fname}({p_n})` accumulating `{v_cnt} += {v_cur} band 1` while shifting `{v_cur} = {v_cur} shr 1`, returning `{v_cnt} * {weight}`."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_n}\n  {v_cnt} = 0\n  {v_cur} = {p_n}\n  while {v_cur} > 0\n    {v_cnt} += {v_cur} band 1\n    {v_cur} = {v_cur} shr 1\n  {v_cnt} * {weight}\n"
+            );
+            let driver = format!("out {fname} {x1}\nout {fname} {x2}\n");
+            Sample {
+                category: "bitwise",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![
+                    ((x1.count_ones() as i64) * weight).to_string(),
+                    ((x2.count_ones() as i64) * weight).to_string(),
+                ],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 20: `fold`, `any`, `all`, `group`, `sort` by key, `type`
+// ---------------------------------------------------------------------------
+
+fn gen_fold_group(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&["group_totals", "sum_per_group", "cat_report"]);
+            let gkey = *rng.pick(&["cat", "dept", "team", "region"]);
+            let vkey = *rng.pick(&["val", "amount", "score", "cost"]);
+            let a = rng.irange(5, 40);
+            let b = rng.irange(5, 40);
+            let c = rng.irange(5, 40);
+            let prompt = format!(
+                "Write `fn {fname} items` that groups `items` by `it.{gkey}` using `group`, then returns a `dict{{}}` mapping each group key to the sum of `it.{vkey}` in that group."
+            );
+            let dsl = format!(
+                "fn {fname} items\n  grouped = items | group it.{gkey}\n  out_d = dict{{}}\n  for k in grouped | keys\n    out_d[k] = grouped[k] | map it.{vkey} | sum\n  out_d\n"
+            );
+            let driver = format!(
+                "d = {fname} [{{{gkey}: \"a\" {vkey}: {a}}} {{{gkey}: \"b\" {vkey}: {b}}} {{{gkey}: \"a\" {vkey}: {c}}}]\n\
+                 out d[\"a\"]\n\
+                 out d[\"b\"]\n"
+            );
+            Sample {
+                category: "fold_group",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(a + c).to_string(), b.to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&["check_batch", "audit_scores", "validate_nums"]);
+            let min_ok = rng.irange(1, 10);
+            let high_bar = rng.irange(50, 95);
+            let prompt = format!(
+                "Write `fn {fname} xs` that checks `all_pos = xs | all it >= {min_ok}` and `has_star = xs | any it >= {high_bar}` and returns `\"pass\"` if both are true, `\"ok\"` if only `all_pos`, else `\"fail\"`."
+            );
+            let dsl = format!(
+                "fn {fname} xs\n  all_pos = xs | all it >= {min_ok}\n  has_star = xs | any it >= {high_bar}\n  if all_pos and has_star\n    ret \"pass\"\n  if all_pos\n    ret \"ok\"\n  \"fail\"\n"
+            );
+            let driver = format!(
+                "out {fname} [{min_ok} {high_bar}]\n\
+                 out {fname} [{min_ok} {}]\n\
+                 out {fname} [0 {high_bar}]\n",
+                min_ok + 5
+            );
+            Sample {
+                category: "fold_group",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["pass".to_string(), "ok".to_string(), "fail".to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&["weighted_fold", "product_plus", "fold_rank"]);
+            let init = rng.irange(1, 10);
+            let mult = rng.irange(2, 4);
+            let a = rng.irange(1, 8);
+            let b = rng.irange(1, 8);
+            let c = rng.irange(1, 8);
+            let prompt = format!(
+                "Write `fn {fname} xs` using `fold` starting at `{init}` with closure `fn acc x -> acc * {mult} + x`."
+            );
+            let dsl = format!("fn {fname} xs\n  xs | fold {init} fn acc x -> acc * {mult} + x\n");
+            let exp = ((init * mult + a) * mult + b) * mult + c;
+            let driver = format!("out {fname} [{a} {b} {c}]\n");
+            Sample {
+                category: "fold_group",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 21: Parallel Structured Concurrency (`task.all`, `task.race`)
+// ---------------------------------------------------------------------------
+
+fn gen_concurrency(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&["parallel_stats", "fanout_metrics", "run_branches"]);
+            let m1 = rng.irange(2, 8);
+            let m2 = rng.irange(2, 8);
+            let prompt = format!(
+                "Write `fn {fname} xs` that uses `task.all` with three zero-arg closures (comma-separated in the list) to compute in parallel: (1) `xs | sum`, (2) `xs | map it * {m1} | sum`, and (3) `xs | keep it % 2 == 0 | map it * {m2} | sum`, returning the resulting 3-element list."
+            );
+            let dsl = format!(
+                "fn {fname} xs\n  task.all [\n    fn -> xs | sum,\n    fn -> xs | map it * {m1} | sum,\n    fn -> xs | keep it % 2 == 0 | map it * {m2} | sum\n  ]\n"
+            );
+            let nums = [1i64, 2, 3, 4, 5, 6];
+            let s1: i64 = nums.iter().sum();
+            let s2: i64 = nums.iter().map(|v| v * m1).sum();
+            let s3: i64 = nums.iter().filter(|&&v| v % 2 == 0).map(|v| v * m2).sum();
+            let driver = format!("out {fname} [1 2 3 4 5 6]\n");
+            Sample {
+                category: "concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("[{s1}, {s2}, {s3}]")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&["parallel_totals", "split_compute", "concurrent_sum"]);
+            let a = rng.irange(2, 15);
+            let b = rng.irange(2, 15);
+            let c = rng.irange(2, 15);
+            let prompt = format!(
+                "Write `fn {fname} a b c` that runs `task.all` over three zero-arg closures returning `a * a`, `b * b`, and `c * c`, and returns their `sum`."
+            );
+            let dsl = format!(
+                "fn {fname} a b c\n  parts = task.all [\n    fn -> a * a,\n    fn -> b * b,\n    fn -> c * c\n  ]\n  parts | sum\n"
+            );
+            let driver = format!("out {fname} {a} {b} {c}\n");
+            Sample {
+                category: "concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(a * a + b * b + c * c).to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&["first_ready", "race_compute", "fastest_answer"]);
+            let fast_val = *rng.pick(&["fast", "cache_hit", "primary", "quick"]);
+            let slow_val = *rng.pick(&["slow", "fallback", "backup"]);
+            let delay = rng.irange(35, 65);
+            let prompt = format!(
+                "Write `fn {fname}` that uses `task.race` to race a slow branch (which calls `time.sleep {delay}` and returns `\"{slow_val}\"`) against a fast branch returning `\"{fast_val}\"`."
+            );
+            let dsl = format!(
+                "fn {fname}\n  task.race [\n    fn ->\n      time.sleep {delay}\n      \"{slow_val}\",\n    fn -> \"{fast_val}\"\n  ]\n"
+            );
+            let driver = format!("out {fname}()\n");
+            Sample {
+                category: "concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![fast_val.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 22: Real HTTP Client (`http.fetch` + parallel `task.all` fan-out)
+// ---------------------------------------------------------------------------
+
+fn gen_http_fetch(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    let style = rng.range(0, 2);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "fetch_item",
+                "get_remote_score",
+                "load_item",
+                "read_item",
+                "query_item",
+                "fetch_entry",
+            ]);
+            let p_base = *rng.pick(&["base", "host", "api", "url_base"]);
+            let p_id = *rng.pick(&["id", "item_id", "key"]);
+            let sep = *rng.pick(&[":", "-", "=", "|", "/"]);
+            let fallback = *rng.pick(&["none", "\"err\"", "\"missing\""]);
+            let id = rng.irange(1, 20);
+            let prompt = if style == 0 {
+                format!(
+                    "Write `fn {fname} {p_base} {p_id}` that fetches `\"${p_base}/item/${p_id}\"` using `http.fetch`, returns `{fallback}` if `not res.ok`, otherwise returns `\"${{res.json.name}}{sep}${{res.json.score}}\"`."
+                )
+            } else {
+                format!(
+                    "Implement `{fname}({p_base}, {p_id})` calling `http.fetch \"${p_base}/item/${p_id}\"`; return `{fallback}` when `not res.ok`, else `\"${{res.json.name}}{sep}${{res.json.score}}\"`."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_base} {p_id}\n  res = http.fetch \"${p_base}/item/${p_id}\"\n  if not res.ok\n    ret {fallback}\n  \"${{res.json.name}}{sep}${{res.json.score}}\"\n"
+            );
+            let driver = format!("base = env.get \"MOCK_URL\"\nout {fname} base {id}\n");
+            Sample {
+                category: "http_fetch",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("item_{id}{sep}{}", id * 10 + 5)],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "post_signed",
+                "send_event",
+                "push_payload",
+                "submit_json",
+                "post_record",
+                "emit_event",
+            ]);
+            let p_base = *rng.pick(&["base", "api", "endpoint", "host"]);
+            let p_tok = *rng.pick(&["token", "tok", "secret"]);
+            let sep = *rng.pick(&[":", "|", "-", "/"]);
+            let timeout = *rng.pick(&[1000, 1500, 2000, 3000, 5000]);
+            let tok = *rng.pick(&["sec42", "tok_alpha", "key_99", "bearer_1"]);
+            let score = rng.irange(10, 99);
+            let user = *rng.pick(&["ada", "linus", "grace", "alan"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_base} {p_tok} name score` that sends a `POST` request to `\"${p_base}/echo\"` via `http.fetch` with header `\"X-Token\": {p_tok}`, JSON body `{{name score}}`, and `timeout_ms: {timeout}`, returning `\"${{res.status}}{sep}${{res.json.token}}{sep}${{res.json.received.score}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_base} {p_tok} name score\n  res = http.fetch \"${p_base}/echo\" {{method: \"POST\" headers: dict{{\"X-Token\": {p_tok}}} json: {{name score}} timeout_ms: {timeout}}}\n  \"${{res.status}}{sep}${{res.json.token}}{sep}${{res.json.received.score}}\"\n"
+            );
+            let driver = format!(
+                "base = env.get \"MOCK_URL\"\nout {fname} base \"{tok}\" \"{user}\" {score}\n"
+            );
+            Sample {
+                category: "http_fetch",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("201{sep}{tok}{sep}{score}")],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "fetch_total_score",
+                "parallel_fetch",
+                "fanout_items",
+                "batch_scores",
+                "fetch_three",
+                "sum_remote",
+            ]);
+            let p_base = *rng.pick(&["base", "api", "host", "url"]);
+            let v_res = *rng.pick(&["res", "replies", "rows"]);
+            let mult = rng.irange(1, 5);
+            let id1 = rng.irange(1, 8);
+            let id2 = rng.irange(9, 16);
+            let id3 = rng.irange(17, 25);
+            let score_expr = if mult == 1 {
+                "it.json.score".to_string()
+            } else {
+                format!("it.json.score * {mult}")
+            };
+            let prompt = if style == 0 {
+                format!(
+                    "Write `fn {fname} {p_base} a b c` that uses `task.all` to fetch `\"${p_base}/item/$a\"`, `\"${p_base}/item/$b\"`, and `\"${p_base}/item/$c\"` in parallel via `http.fetch`, and returns the sum of `{score_expr}` across the replies."
+                )
+            } else {
+                format!(
+                    "Implement parallel HTTP fan-out `{fname}({p_base}, a, b, c)` using `task.all` and `http.fetch`, returning `{v_res} | map {score_expr} | sum`."
+                )
+            };
+            let dsl = format!(
+                "fn {fname} {p_base} a b c\n  {v_res} = task.all [\n    fn -> http.fetch \"${p_base}/item/$a\",\n    fn -> http.fetch \"${p_base}/item/$b\",\n    fn -> http.fetch \"${p_base}/item/$c\"\n  ]\n  {v_res} | map {score_expr} | sum\n"
+            );
+            let driver =
+                format!("base = env.get \"MOCK_URL\"\nout {fname} base {id1} {id2} {id3}\n");
+            let exp = ((id1 * 10 + 5) + (id2 * 10 + 5) + (id3 * 10 + 5)) * mult;
+            Sample {
+                category: "http_fetch",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 23: Bug-Fix / Code-Repair Tasks
+// ---------------------------------------------------------------------------
+
+fn gen_bugfix(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 5);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "greet",
+                "make_label",
+                "format_tag",
+                "badge",
+                "tag_str",
+                "build_key",
+            ]);
+            let p1 = *rng.pick(&["kind", "prefix", "role", "tag"]);
+            let p2 = *rng.pick(&["id", "num", "code"]);
+            let sep = *rng.pick(&[": ", "-", " #", "/", "="]);
+            let a = *rng.pick(&["user", "node", "svc", "job"]);
+            let b = rng.irange(1, 99);
+            let buggy = format!("fn {fname} {p1} {p2}\n  {p1} + \"{sep}\" + str({p2})\n");
+            let fixed = format!("fn {fname} {p1} {p2}\n  \"${p1}{sep}${p2}\"\n");
+            let prompt = format!(
+                "Fix the runtime error in this v0.1 DSL function (remember `+` is strictly numeric in v0.1 DSL; use string interpolation instead):\n\n{buggy}"
+            );
+            let driver = format!("out {fname} \"{a}\" {b}\n");
+            Sample {
+                category: "bugfix",
+                difficulty: "hard",
+                task_type: "bugfix",
+                prompt,
+                dsl: fixed,
+                test_driver: driver,
+                expected_stdout: vec![format!("{a}{sep}{b}")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "safe_rate",
+                "div_or_zero",
+                "calc_ratio",
+                "guard_div",
+                "checked_quot",
+            ]);
+            let p_a = *rng.pick(&["a", "num", "x"]);
+            let p_b = *rng.pick(&["b", "den", "y"]);
+            let fallback = rng.irange(0, 15);
+            let num = rng.irange(20, 80);
+            let den = rng.irange(2, 8);
+            let buggy = format!("fn {fname} {p_a} {p_b}\n  if {p_b} == 0\n    {fallback}\n  {p_a} // {p_b}\n");
+            let fixed = format!(
+                "fn {fname} {p_a} {p_b}\n  if {p_b} == 0\n    ret {fallback}\n  {p_a} // {p_b}\n"
+            );
+            let prompt = format!(
+                "Fix the bug in this v0.1 DSL function: when `{p_b} == 0` it still falls through and divides by zero instead of returning `{fallback}` early.\n\n{buggy}"
+            );
+            let driver = format!("out {fname} {num} {den}\nout {fname} {num} 0\n");
+            Sample {
+                category: "bugfix",
+                difficulty: "hard",
+                task_type: "bugfix",
+                prompt,
+                dsl: fixed,
+                test_driver: driver,
+                expected_stdout: vec![(num / den).to_string(), fallback.to_string()],
+            }
+        }
+        2 => {
+            let fname = *rng.pick(&[
+                "with_tag",
+                "append_copy",
+                "add_item_pure",
+                "clone_push",
+                "pure_add",
+            ]);
+            let p_rec = *rng.pick(&["rec", "doc", "obj", "entry"]);
+            let field = *rng.pick(&["tags", "items", "roles", "labels", "flags"]);
+            let extra = *rng.pick(&["new", "vip", "beta", "v2"]);
+            let buggy = format!("fn {fname} {p_rec} tag\n  {p_rec}.{field}.push tag\n  {p_rec}\n");
+            let fixed = format!(
+                "fn {fname} {p_rec} tag\n  cloned = copy {p_rec}\n  cloned.{field}.push tag\n  cloned\n"
+            );
+            let prompt = format!(
+                "Fix this v0.1 DSL function so it does NOT mutate the caller's `{p_rec}` in place—clone `{p_rec}` with `copy` before pushing `tag` onto `{field}`.\n\n{buggy}"
+            );
+            let driver = format!(
+                "orig = {{{field}: [\"a\"]}}\n\
+                 upd = {fname} orig \"{extra}\"\n\
+                 out len orig.{field}\n\
+                 out len upd.{field}\n"
+            );
+            Sample {
+                category: "bugfix",
+                difficulty: "hard",
+                task_type: "bugfix",
+                prompt,
+                dsl: fixed,
+                test_driver: driver,
+                expected_stdout: vec!["1".to_string(), "2".to_string()],
+            }
+        }
+        3 => {
+            let fname = *rng.pick(&[
+                "get_email",
+                "read_city",
+                "user_handle",
+                "safe_prop",
+                "lookup_attr",
+            ]);
+            let p_u = *rng.pick(&["user", "acct", "ctx", "rec"]);
+            let sub = *rng.pick(&["profile", "meta", "info"]);
+            let field = *rng.pick(&["email", "city", "handle", "plan", "tier"]);
+            let def = *rng.pick(&["unknown", "free", "none_set", "guest", "n/a"]);
+            let buggy = format!("fn {fname} {p_u}\n  {p_u}.{sub}.{field}\n");
+            let fixed = format!("fn {fname} {p_u}\n  {p_u}?.{sub}?.{field} ?? \"{def}\"\n");
+            let prompt = format!(
+                "Fix this v0.1 DSL function so it safely handles `{p_u} == none` or `{sub} == none` using `?.` and defaults to `\"{def}\"` via `??`.\n\n{buggy}"
+            );
+            let driver = format!(
+                "out {fname} {{{sub}: {{{field}: \"pro\"}}}}\n\
+                 out {fname} {{{sub}: none}}\n\
+                 out {fname} none\n"
+            );
+            Sample {
+                category: "bugfix",
+                difficulty: "hard",
+                task_type: "bugfix",
+                prompt,
+                dsl: fixed,
+                test_driver: driver,
+                expected_stdout: vec!["pro".to_string(), def.to_string(), def.to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "sum_to",
+                "tri_num",
+                "inclusive_sum",
+                "sum_up_to",
+                "total_upto",
+            ]);
+            let p_n = *rng.pick(&["n", "limit", "max_i", "k"]);
+            let v_tot = *rng.pick(&["total", "acc", "sum_v"]);
+            let start = rng.irange(0, 4);
+            let n = rng.irange(5, 22);
+            let buggy = format!(
+                "fn {fname} {p_n}\n  {v_tot} = 0\n  for i in {start}..{p_n}\n    {v_tot} += i\n  {v_tot}\n"
+            );
+            let fixed = format!(
+                "fn {fname} {p_n}\n  {v_tot} = 0\n  for i in {start}..({p_n} + 1)\n    {v_tot} += i\n  {v_tot}\n"
+            );
+            let prompt = format!(
+                "Fix the off-by-one bug in this v0.1 DSL function: it should sum integers from `{start}` through `{p_n}` inclusive (remember `{start}..{p_n}` is half-open).\n\n{buggy}"
+            );
+            let exp: i64 = (start..=n).sum();
+            let driver = format!("out {fname} {n}\n");
+            Sample {
+                category: "bugfix",
+                difficulty: "hard",
+                task_type: "bugfix",
+                prompt,
+                dsl: fixed,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 24: Refactoring Tasks (imperative -> idiomatic pipes)
+// ---------------------------------------------------------------------------
+
+fn gen_refactor(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "active_total",
+                "sum_valid",
+                "filtered_score",
+                "pipe_accum",
+                "scale_kept",
+            ]);
+            let p_xs = *rng.pick(&["xs", "nums", "vals"]);
+            let thresh = rng.irange(10, 50);
+            let mult = rng.irange(2, 7);
+            let before = format!(
+                "fn {fname} {p_xs}\n  total = 0\n  for x in {p_xs}\n    if x >= {thresh}\n      total += x * {mult}\n  total\n"
+            );
+            let after = format!(
+                "fn {fname} {p_xs}\n  {p_xs} | keep it >= {thresh} | map it * {mult} | sum\n"
+            );
+            let prompt = format!(
+                "Refactor this imperative v0.1 DSL function into a concise single-line collection pipeline using `|`, `keep`, `map`, and `sum`:\n\n{before}"
+            );
+            let nums = [5i64, thresh, thresh + 7, 2, thresh - 1, thresh + 12];
+            let exp: i64 = nums
+                .iter()
+                .copied()
+                .filter(|&x| x >= thresh)
+                .map(|x| x * mult)
+                .sum();
+            let list_s = nums
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = format!("out {fname} [{list_s}]\n");
+            Sample {
+                category: "refactor",
+                difficulty: "hard",
+                task_type: "refactor",
+                prompt,
+                dsl: after,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "names_above",
+                "top_labels",
+                "high_titles",
+                "select_names",
+                "sorted_top",
+            ]);
+            let field = *rng.pick(&["name", "title", "label", "slug"]);
+            let score_f = *rng.pick(&["score", "price", "rank", "rating"]);
+            let cut = rng.irange(20, 80);
+            let before = format!(
+                "fn {fname} rows\n  res = []\n  for r in rows\n    if r.{score_f} > {cut}\n      res.push r.{field}\n  res | sort\n"
+            );
+            let after = format!(
+                "fn {fname} rows\n  rows | keep it.{score_f} > {cut} | map it.{field} | sort\n"
+            );
+            let prompt = format!(
+                "Refactor this loop into a single idiomatic pipe chain (`keep | map | sort`):\n\n{before}"
+            );
+            let driver = format!(
+                "out {fname} [{{{field}: \"z\" {score_f}: {}}} {{{field}: \"a\" {score_f}: {}}} {{{field}: \"m\" {score_f}: {}}}]\n",
+                cut + 10,
+                cut + 5,
+                cut - 3
+            );
+            Sample {
+                category: "refactor",
+                difficulty: "hard",
+                task_type: "refactor",
+                prompt,
+                dsl: after,
+                test_driver: driver,
+                expected_stdout: vec!["[\"a\", \"z\"]".to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "normalize_names",
+                "clean_list",
+                "prep_tags",
+                "dedup_words",
+                "join_clean",
+            ]);
+            let p_xs = *rng.pick(&["xs", "tags", "words", "items"]);
+            let sep = *rng.pick(&[",", "|", " ", ";", "-"]);
+            let min_len = rng.irange(0, 3);
+            let before = format!(
+                "fn {fname} {p_xs}\n  out_xs = []\n  for s in {p_xs}\n    t = s | trim | lower\n    if len t > {min_len}\n      out_xs.push t\n  out_xs | uniq | join \"{sep}\"\n"
+            );
+            let after = format!(
+                "fn {fname} {p_xs}\n  {p_xs} | map (it | trim | lower) | keep len it > {min_len} | uniq | join \"{sep}\"\n"
+            );
+            let prompt = format!(
+                "Refactor this function into a single pipeline expression using `map`, `keep`, `uniq`, and `join`:\n\n{before}"
+            );
+            let driver = format!("out {fname} [\"  Alpha \" \"\" \"beta\" \"ALPHA\" \"  \"]\n");
+            Sample {
+                category: "refactor",
+                difficulty: "hard",
+                task_type: "refactor",
+                prompt,
+                dsl: after,
+                test_driver: driver,
+                expected_stdout: vec![format!("alpha{sep}beta")],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 25: Multi-Function Real-World Micro-Programs (25–55 lines, HARD)
+// ---------------------------------------------------------------------------
+
+fn gen_multi_fn_app(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 5);
+    match variant {
+        0 => {
+            let col = *rng.pick(&["docs", "records", "items", "entries", "rows"]);
+            let f_mk = *rng.pick(&["make_store", "new_store", "init_db"]);
+            let f_ins = *rng.pick(&["insert_doc", "add_doc", "put_doc"]);
+            let tag = *rng.pick(&["urgent", "vip", "core", "prod"]);
+            let bonus = rng.irange(1, 20);
+            let start_id = rng.irange(1, 5);
+            let prompt = format!(
+                "Build a mini in-memory document store in v0.1 DSL with 4 functions:\n\
+                 1. `{f_mk}` returning `{{next_id: {start_id} {col}: []}}`\n\
+                 2. `{f_ins} store cat score tags` assigning `id: store.next_id`, incrementing `store.next_id`, pushing the doc to `store.{col}`, and returning it\n\
+                 3. `query_by_tag store tag` returning all docs where `tag in it.tags`\n\
+                 4. `sum_cat_scores store cat` returning the sum of `score + {bonus}` for docs matching `cat`."
+            );
+            let dsl = format!(
+                "fn {f_mk}\n  {{next_id: {start_id} {col}: []}}\n\n\
+                 fn {f_ins} store cat score tags\n  \
+                   doc = {{id: store.next_id cat score tags}}\n  \
+                   store.next_id += 1\n  \
+                   store.{col}.push doc\n  \
+                   doc\n\n\
+                 fn query_by_tag store tag\n  \
+                   store.{col} | keep tag in it.tags\n\n\
+                 fn sum_cat_scores store cat\n  \
+                   store.{col} | keep it.cat == cat | map (it.score + {bonus}) | sum\n"
+            );
+            let s1 = rng.irange(10, 40);
+            let s2 = rng.irange(10, 40);
+            let s3 = rng.irange(10, 40);
+            let driver = format!(
+                "st = {f_mk}()\n\
+                 {f_ins} st \"eng\" {s1} [\"{tag}\" \"v1\"]\n\
+                 {f_ins} st \"ops\" {s2} [\"v1\"]\n\
+                 {f_ins} st \"eng\" {s3} [\"{tag}\"]\n\
+                 out len(query_by_tag st \"{tag}\")\n\
+                 out sum_cat_scores st \"eng\"\n\
+                 out st.next_id\n"
+            );
+            Sample {
+                category: "multi_fn_app",
+                difficulty: "hard",
+                task_type: "multi_fn",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![
+                    "2".to_string(),
+                    (s1 + bonus + s3 + bonus).to_string(),
+                    (start_id + 3).to_string(),
+                ],
+            }
+        }
+        1 => {
+            let f_mk = *rng.pick(&["make_bucket", "new_limiter", "init_bucket", "create_quota"]);
+            let f_ref = *rng.pick(&["refill", "top_up", "refresh_tokens"]);
+            let f_allow = *rng.pick(&["allow", "try_take", "consume", "check_limit"]);
+            let min_tok = rng.irange(0, 2);
+            let cap = rng.irange(6, 14);
+            let rate = rng.irange(1, 4);
+            let cost1 = rng.irange(2, cap - 2);
+            let cost2 = cap + 2;
+            let dt = rng.irange(2, 4);
+            let prompt = format!(
+                "Write a token-bucket rate limiter in v0.1 DSL with 3 functions:\n\
+                 1. `{f_mk} cap rate` returning `{{cap rate tokens: cap last_t: 0}}`\n\
+                 2. `{f_ref} b now` adding `(now - b.last_t) * b.rate` tokens (when `now > b.last_t`), clamping `b.tokens` to `[{min_tok}, b.cap]`, and setting `b.last_t = now`\n\
+                 3. `{f_allow} b now cost` calling `{f_ref} b now`, returning `false` if `b.tokens < cost`, else subtracting `cost` from `b.tokens` and returning `true`."
+            );
+            let dsl = format!(
+                "fn {f_mk} cap rate\n  {{cap rate tokens: cap last_t: 0}}\n\n\
+                 fn {f_ref} b now\n  \
+                   if now > b.last_t\n    \
+                     added = (now - b.last_t) * b.rate\n    \
+                     b.tokens = clamp(b.tokens + added, {min_tok}, b.cap)\n    \
+                     b.last_t = now\n  \
+                   b.tokens\n\n\
+                 fn {f_allow} b now cost\n  \
+                   {f_ref} b now\n  \
+                   if b.tokens < cost\n    \
+                     ret false\n  \
+                   b.tokens -= cost\n  \
+                   true\n"
+            );
+            let rem_after_1 = cap - cost1;
+            let after_refill = (rem_after_1 + dt * rate).clamp(min_tok, cap);
+            let ok3 = after_refill >= cost1;
+            let final_tok = if ok3 { after_refill - cost1 } else { after_refill };
+            let driver = format!(
+                "b = {f_mk} {cap} {rate}\n\
+                 out {f_allow} b 0 {cost1}\n\
+                 out {f_allow} b 0 {cost2}\n\
+                 out {f_allow} b {dt} {cost1}\n\
+                 out b.tokens\n"
+            );
+            Sample {
+                category: "multi_fn_app",
+                difficulty: "hard",
+                task_type: "multi_fn",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![
+                    "true".to_string(),
+                    "false".to_string(),
+                    ok3.to_string(),
+                    final_tok.to_string(),
+                ],
+            }
+        }
+        2 => {
+            let f_parse = *rng.pick(&["parse_log", "decode_line", "read_entry", "split_log"]);
+            let f_agg = *rng.pick(&["error_latency", "sum_err_ms", "fault_totals", "err_stats"]);
+            let sep = *rng.pick(&[",", "|", ";", "\t"]);
+            let err_min = *rng.pick(&[400, 500]);
+            let err_code = *rng.pick(&[500, 502, 503]);
+            let sep_lit = if sep == "\t" { "\\t" } else { sep };
+            let prompt = format!(
+                "Write a log analyzer in v0.1 DSL with 2 functions:\n\
+                 1. `{f_parse} line` splitting `line` by `\"{sep_lit}\"` into `svc`, `status` (parsed with `int`), and `ms` (parsed with `int`), returning `{{svc status ms}}`\n\
+                 2. `{f_agg} lines` parsing every line, keeping entries with `status >= {err_min}`, and returning a `dict{{}}` mapping each `svc` to its total error latency `ms`."
+            );
+            let dsl = format!(
+                "fn {f_parse} line\n  \
+                   parts = line | trim | split \"{sep_lit}\"\n  \
+                   {{svc: parts[0] status: int(parts[1]) ms: int(parts[2])}}\n\n\
+                 fn {f_agg} lines\n  \
+                   errs = lines | map {f_parse}(it) | keep it.status >= {err_min}\n  \
+                   totals = dict{{}}\n  \
+                   for e in errs\n    \
+                     totals[e.svc] = (totals[e.svc] ?? 0) + e.ms\n  \
+                   totals\n"
+            );
+            let m1 = rng.irange(20, 90);
+            let m2 = rng.irange(15, 70);
+            let m3 = rng.irange(30, 85);
+            let driver = format!(
+                "logs = [\"auth{sep_lit}{err_code}{sep_lit}{m1}\" \"auth{sep_lit}200{sep_lit}10\" \"pay{sep_lit}{err_code}{sep_lit}{m2}\" \"auth{sep_lit}504{sep_lit}{m3}\"]\n\
+                 t = {f_agg} logs\n\
+                 out t[\"auth\"]\n\
+                 out t[\"pay\"]\n"
+            );
+            Sample {
+                category: "multi_fn_app",
+                difficulty: "hard",
+                task_type: "multi_fn",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(m1 + m3).to_string(), m2.to_string()],
+            }
+        }
+        3 => {
+            let fname = *rng.pick(&[
+                "shortest_hops",
+                "bfs_dist",
+                "min_steps",
+                "graph_hops",
+                "find_dist",
+                "path_len",
+            ]);
+            let p_g = *rng.pick(&["graph", "adj", "edges"]);
+            let p_s = *rng.pick(&["start", "src", "from"]);
+            let p_t = *rng.pick(&["goal", "dst", "target"]);
+            let miss = *rng.pick(&[-1, -2, -99]);
+            let prompt = format!(
+                "Write a directed-graph BFS shortest-path function `fn {fname} {p_g} {p_s} {p_t}` in v0.1 DSL (where `{p_g}` is a `dict` mapping node names to lists of neighbor names). Use a queue list with a `head` index pointer and a `dist = dict{{}}` map; return the minimum hop count or `{miss}` if unreachable."
+            );
+            let dsl = format!(
+                "fn {fname} {p_g} {p_s} {p_t}\n  \
+                   dist = dict{{}}\n  \
+                   dist[{p_s}] = 0\n  \
+                   queue = [{p_s}]\n  \
+                   head = 0\n  \
+                   while head < len queue\n    \
+                     cur = queue[head]\n    \
+                     head += 1\n    \
+                     if cur == {p_t}\n      \
+                       ret dist[cur]\n    \
+                     nbrs = {p_g}[cur] ?? []\n    \
+                     for nxt in nbrs\n      \
+                       if dist[nxt] == none\n        \
+                         dist[nxt] = dist[cur] + 1\n        \
+                         queue.push nxt\n  \
+                   {miss}\n"
+            );
+            let driver = format!(
+                "g = dict{{\"a\": [\"b\" \"c\"] \"b\": [\"d\"] \"c\": [\"d\" \"e\"] \"e\": [\"f\"]}}\n\
+                 out {fname} g \"a\" \"f\"\n\
+                 out {fname} g \"d\" \"a\"\n"
+            );
+            Sample {
+                category: "multi_fn_app",
+                difficulty: "hard",
+                task_type: "multi_fn",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["3".to_string(), miss.to_string()],
+            }
+        }
+        _ => {
+            let f_op = *rng.pick(&["apply_op", "run_op", "exec_op", "bin_op"]);
+            let f_ev = *rng.pick(&["eval_rpn", "calc_rpn", "run_postfix", "solve_rpn"]);
+            let err_s = *rng.pick(&["bad_op", "unknown_op", "invalid_op"]);
+            let v_st = *rng.pick(&["stack", "st", "vals"]);
+            let a = rng.irange(2, 12);
+            let b = rng.irange(2, 9);
+            let c = rng.irange(2, 7);
+            let prompt = format!(
+                "Write a stack-based Reverse Polish Notation evaluator in v0.1 DSL with 2 functions:\n\
+                 1. `{f_op} op a b` using `match op` supporting `\"+\"`, `\"-\"`, `\"*\"`, `\"//\"`, and calling `fail \"{err_s}\"` otherwise\n\
+                 2. `{f_ev} expr` splitting `expr` on `\" \"`, pushing integers onto `{v_st}`, popping the top two on operators via slices `{v_st}[0..n - 2]`, and returning `{v_st}[0]`."
+            );
+            let dsl = format!(
+                "fn {f_op} op a b\n  \
+                   match op\n    \
+                     \"+\" -> a + b\n    \
+                     \"-\" -> a - b\n    \
+                     \"*\" -> a * b\n    \
+                     \"//\" -> a // b\n    \
+                     _ -> fail \"{err_s}\"\n\n\
+                 fn {f_ev} expr\n  \
+                   {v_st} = []\n  \
+                   for tok in expr | trim | split \" \"\n    \
+                     num = int tok\n    \
+                     if num != none\n      \
+                       {v_st}.push num\n    \
+                     else\n      \
+                       n = len {v_st}\n      \
+                       a = {v_st}[n - 2]\n      \
+                       b = {v_st}[n - 1]\n      \
+                       {v_st} = {v_st}[0..n - 2]\n      \
+                       {v_st}.push {f_op}(tok, a, b)\n  \
+                   {v_st}[0]\n"
+            );
+            let exp = (a + b) * c;
+            let driver = format!("out {f_ev} \"{a} {b} + {c} *\"\n");
+            Sample {
+                category: "multi_fn_app",
+                difficulty: "hard",
+                task_type: "multi_fn",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSONL Serialization & Main Driver
+// ---------------------------------------------------------------------------
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -788,8 +2822,10 @@ fn write_ir_jsonl(
         .collect();
     writeln!(
         w,
-        "{{\"category\":{},\"prompt\":{},\"dsl\":{},\"flat_ir\":{},\"vocab_ids\":[{}],\"ir_tokens\":{},\"test_driver\":{},\"expected_stdout\":[{}]}}",
+        "{{\"category\":{},\"difficulty\":{},\"task_type\":{},\"prompt\":{},\"dsl\":{},\"flat_ir\":{},\"vocab_ids\":[{}],\"ir_tokens\":{},\"test_driver\":{},\"expected_stdout\":[{}]}}",
         json_escape(sample.category),
+        json_escape(sample.difficulty),
+        json_escape(sample.task_type),
         json_escape(&sample.prompt),
         json_escape(sample.dsl.trim_end()),
         json_escape(flat_ir),
@@ -803,7 +2839,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 2550;
+    let mut count: usize = 5200;
     let mut seed: u64 = 42;
 
     let mut i = 1;
@@ -825,6 +2861,13 @@ fn main() {
         }
     }
 
+    // Start local zero-dependency loopback HTTP mock server for live `http.fetch` verification
+    let mock = MockHttpServer::start();
+    // Safe: single-threaded main loop before any VM execution reads MOCK_URL
+    unsafe {
+        env::set_var("MOCK_URL", &mock.base_url);
+    }
+
     fs::create_dir_all(&out_dir).expect("create output directory");
     let out_path = Path::new(&out_dir);
 
@@ -832,6 +2875,7 @@ fn main() {
     let mut f_valid = BufWriter::new(File::create(out_path.join("valid.jsonl")).unwrap());
     let mut f_test = BufWriter::new(File::create(out_path.join("test.jsonl")).unwrap());
     let mut f_eval = BufWriter::new(File::create(out_path.join("eval_suite.jsonl")).unwrap());
+    let mut f_eval_hard = BufWriter::new(File::create(out_path.join("eval_hard.jsonl")).unwrap());
     let mut f_ir_train = BufWriter::new(File::create(out_path.join("ir_train.jsonl")).unwrap());
     let mut f_ir_valid = BufWriter::new(File::create(out_path.join("ir_valid.jsonl")).unwrap());
 
@@ -839,14 +2883,41 @@ fn main() {
     let mut train_n = 0usize;
     let mut valid_n = 0usize;
     let mut test_n = 0usize;
+    let mut hard_eval_n = 0usize;
     let mut total_ir_tokens = 0usize;
+    let mut diff_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut type_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+
+    // Strict global deduplication across ALL splits (zero intra-split duplicates, zero leakage)
+    let mut seen_all: HashSet<String> = HashSet::with_capacity(count);
+    let mut dedup_retries = 0usize;
 
     for idx in 0..count {
-        let sample = gen_sample(&mut rng, idx);
+        let bucket = (idx / NUM_FAMILIES) % 10;
+
+        let mut sample = gen_sample(&mut rng, idx);
+        let mut unique = false;
+        for _ in 0..256 {
+            let sig = format!("{}\x1f{}", sample.prompt, sample.dsl);
+            if seen_all.insert(sig) {
+                unique = true;
+                break;
+            }
+            dedup_retries += 1;
+            sample = gen_sample(&mut rng, idx);
+        }
+        assert!(
+            unique,
+            "family {} exhausted unique combinations at idx={idx}; expand its combinatorial space",
+            sample.category
+        );
 
         // 1. Compile & grammar-verify the standalone solution DSL
         let sol_mod = compile(&sample.dsl).unwrap_or_else(|e| {
-            panic!("generator produced invalid DSL ({}): {e}\n{}", sample.category, sample.dsl)
+            panic!(
+                "generator produced invalid DSL ({}): {e}\n{}",
+                sample.category, sample.dsl
+            )
         });
         verify_module(&sol_mod).unwrap_or_else(|e| {
             panic!("generator failed grammar verify ({}): {e}", sample.category)
@@ -859,16 +2930,24 @@ fn main() {
             .collect();
         let flat_ir = sol_mod.format_flat();
         total_ir_tokens += vocab_ids.len();
+        *diff_counts.entry(sample.difficulty).or_insert(0) += 1;
+        *type_counts.entry(sample.task_type).or_insert(0) += 1;
 
         // 2. Compile + verify + execute solution + test driver in VM
         let combined = format!("{}\n{}", sample.dsl, sample.test_driver);
         let run_mod = compile(&combined).unwrap_or_else(|e| {
-            panic!("combined test failed compile ({}): {e}\n{combined}", sample.category)
+            panic!(
+                "combined test failed compile ({}): {e}\n{combined}",
+                sample.category
+            )
         });
         verify_module(&run_mod).expect("verify combined");
         let mut vm = Vm::new(run_mod).expect("init vm");
         vm.run_main().unwrap_or_else(|e| {
-            panic!("VM execution failed ({}): {e}\n{combined}", sample.category)
+            panic!(
+                "VM execution failed ({}): {e}\n{combined}",
+                sample.category
+            )
         });
         assert_eq!(
             vm.stdout, sample.expected_stdout,
@@ -877,7 +2956,7 @@ fn main() {
         );
 
         // 3. Deterministic 80 / 10 / 10 split stratified evenly across all NUM_FAMILIES
-        match (idx / NUM_FAMILIES) % 10 {
+        match bucket {
             8 => {
                 write_chat_jsonl(&mut f_valid, &sample.prompt, &sample.dsl).unwrap();
                 write_ir_jsonl(&mut f_ir_valid, &sample, &flat_ir, &vocab_ids).unwrap();
@@ -886,6 +2965,10 @@ fn main() {
             9 => {
                 write_chat_jsonl(&mut f_test, &sample.prompt, &sample.dsl).unwrap();
                 write_ir_jsonl(&mut f_eval, &sample, &flat_ir, &vocab_ids).unwrap();
+                if sample.difficulty == "hard" {
+                    write_ir_jsonl(&mut f_eval_hard, &sample, &flat_ir, &vocab_ids).unwrap();
+                    hard_eval_n += 1;
+                }
                 test_n += 1;
             }
             _ => {
@@ -896,11 +2979,30 @@ fn main() {
         }
     }
 
+    assert_eq!(seen_all.len(), count);
     println!(
-        "Generated {count} 100%-verified examples into `{out_dir}` across {NUM_FAMILIES} families (avg {:.1} IR tokens/example):",
+        "Generated {count} 100%-verified, 100%-unique examples into `{out_dir}` across {NUM_FAMILIES} families (avg {:.1} IR tokens/example):",
         total_ir_tokens as f64 / count as f64
     );
     println!("  • train.jsonl / ir_train.jsonl: {train_n}");
     println!("  • valid.jsonl / ir_valid.jsonl: {valid_n}");
     println!("  • test.jsonl  / eval_suite.jsonl: {test_n}");
+    println!("  • eval_hard.jsonl (hard holdout): {hard_eval_n}");
+    println!(
+        "  • Difficulty mix: easy={}, medium={}, hard={}",
+        diff_counts.get("easy").copied().unwrap_or(0),
+        diff_counts.get("medium").copied().unwrap_or(0),
+        diff_counts.get("hard").copied().unwrap_or(0),
+    );
+    println!(
+        "  • Task formats:   generate={}, bugfix={}, refactor={}, multi_fn={}",
+        type_counts.get("generate").copied().unwrap_or(0),
+        type_counts.get("bugfix").copied().unwrap_or(0),
+        type_counts.get("refactor").copied().unwrap_or(0),
+        type_counts.get("multi_fn").copied().unwrap_or(0),
+    );
+    println!(
+        "  • Split hygiene:  {}/{count} globally unique, 0 cross-split collisions ({dedup_retries} dedup redraws)",
+        seen_all.len()
+    );
 }

@@ -3,13 +3,15 @@
 
 Scores every generated solution directly against the Rust `prefix-compiler` binary:
   - Compile + Grammar-Mask Verification Rate (`check`)
-  - Functional Execution Pass@1 (`run` against each task's hidden test_driver)
+  - Functional Execution Pass@1 (`run` against each task's hidden test_driver, with automatic
+    local loopback HTTP mock server for `http.fetch` tasks)
   - Mean compiled Prefix IR token count
-  - Per-category pass breakdown
+  - Per-difficulty (`easy`/`medium`/`hard`), per-task-type, and per-category pass breakdown
 
 Examples:
   # 1. Sanity-check the eval suite against ground-truth solutions (works anywhere, no GPU):
   python3 training/eval_model.py --backend gold
+  python3 training/eval_model.py --backend gold --eval-file training/data/eval_hard.jsonl
 
   # 2. Evaluate a local MLX model (base or fine-tuned) on your MacBook Pro:
   python3 training/eval_model.py --backend mlx --model mlx-community/Qwen3.5-9B-4bit --limit 50
@@ -25,12 +27,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import http.server
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -38,22 +42,81 @@ from pathlib import Path
 SYSTEM_PROMPT = (
     "You are an expert programmer in the v0.1 Prefix DSL (indentation-based English DSL). "
     "Output ONLY valid v0.1 DSL code with no markdown fences or explanation.\n"
-    "Core rules: indentation blocks (2 spaces); `use mod` / `pub fn` / `pub type` for modules; `fn name p0 p1` for functions; `fn x -> expr` for closures; "
-    "`x = val` binds/reassigns; `+=` etc. mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), "
-    "`for x in iter`, `while cond`, `try`/`catch e`/`fail`, `defer`; `say raw text` and `out expr`; "
-    "arithmetic `+ - * / // % ** -` is strictly numeric; string interpolation `\"$a\"` / `\"${a + b}\"`; "
-    "lists `[a b]`, records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `obj?.k`, `a ?? b`; "
-    "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | sort | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; "
+    "Core rules: indentation blocks (2 spaces); `use mod` / `pub fn` / `pub type` for modules; `fn name p0 p1` for functions; `fn x -> expr` or `fn -> expr` for closures; "
+    "`x = val` binds/reassigns; `+=` `-=` `*=` mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), "
+    "`for x in iter`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; "
+    "arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`; string interpolation `\"$a\"` / `\"${a + b}\"`; "
+    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `obj?.k`, `a ?? b`; "
+    "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; "
     "records/dicts `keys`, `vals`, `copy`, `merge`; "
     "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`; "
     "http routes `get \"/path/:id:int\" req`, `post \"/path\" {name: str} req`, `http.send 200 body`, `http.err 400 \"msg\"`; "
-    "json `json.parse`, `json.dump`; math/conversions `int`, `float`, `str`, `bool`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
+    "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body json}`; "
+    "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; "
+    "json `json.parse`, `json.dump`; env/time `env.get`, `time.now`, `time.sleep`, `time.fmt`; "
+    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`."
 )
+
+
+class _MockHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args) -> None:  # silence stderr logs
+        return
+
+    def _send_json(self, code: int, payload: str) -> None:
+        raw = payload.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path.startswith("/item/"):
+            try:
+                item_id = int(self.path[len("/item/") :])
+            except ValueError:
+                item_id = 0
+            score = item_id * 10 + 5
+            self._send_json(200, json.dumps({"id": item_id, "name": f"item_{item_id}", "score": score}))
+        elif self.path.startswith("/status/"):
+            try:
+                code = int(self.path[len("/status/") :])
+            except ValueError:
+                code = 404
+            self._send_json(code, json.dumps({"code": code}))
+        else:
+            self._send_json(404, json.dumps({"error": "not found"}))
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        if self.path == "/echo":
+            token = self.headers.get("X-Token", "")
+            try:
+                received = json.loads(body)
+            except json.JSONDecodeError:
+                received = {}
+            self._send_json(201, json.dumps({"token": token, "received": received}))
+        else:
+            self._send_json(404, json.dumps({"error": "not found"}))
+
+
+class MockHttpServer:
+    def __init__(self) -> None:
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = self._srv.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
 
 
 def strip_code_fences(text: str) -> str:
     """Strip optional thinking tags or markdown fences if a base model emits them."""
-    # Strip <think>...</think> blocks if Qwen reasoning mode is active
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     m = re.search(r"```[a-zA-Z0-9_-]*\n(.*?)```", text, flags=re.DOTALL)
     if m:
@@ -72,9 +135,17 @@ def find_compiler_bin(root: Path) -> Path:
 
 
 def verify_and_run_solution(
-    compiler_bin: Path, code: str, test_driver: str, expected_stdout: list[str]
+    compiler_bin: Path,
+    code: str,
+    test_driver: str,
+    expected_stdout: list[str],
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[bool, bool, int, str]:
     """Returns (compiled_ok, vm_passed, ir_tokens, error_msg)."""
+    run_env = os.environ.copy()
+    if extra_env:
+        run_env.update(extra_env)
+
     with tempfile.TemporaryDirectory() as tmp:
         sol_path = Path(tmp) / "solution.plang"
         sol_path.write_text(code, encoding="utf-8")
@@ -84,9 +155,14 @@ def verify_and_run_solution(
             capture_output=True,
             text=True,
             timeout=5,
+            env=run_env,
         )
         if chk.returncode != 0:
-            err = (chk.stderr or chk.stdout).strip().splitlines()[0] if (chk.stderr or chk.stdout) else "compile error"
+            err = (
+                (chk.stderr or chk.stdout).strip().splitlines()[0]
+                if (chk.stderr or chk.stdout)
+                else "compile error"
+            )
             return False, False, 0, err
 
         m = re.search(r"\((\d+) tokens verified\)", chk.stdout)
@@ -98,16 +174,26 @@ def verify_and_run_solution(
             [str(compiler_bin), "run", str(full_path)],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=10,
+            env=run_env,
         )
         if run.returncode != 0:
-            err = (run.stderr or run.stdout).strip().splitlines()[0] if (run.stderr or run.stdout) else "runtime error"
+            err = (
+                (run.stderr or run.stdout).strip().splitlines()[0]
+                if (run.stderr or run.stdout)
+                else "runtime error"
+            )
             return True, False, ir_tokens, f"runtime: {err}"
 
         actual = run.stdout.splitlines()
         if actual == expected_stdout:
             return True, True, ir_tokens, ""
-        return True, False, ir_tokens, f"output mismatch: got {actual!r}, expected {expected_stdout!r}"
+        return (
+            True,
+            False,
+            ir_tokens,
+            f"output mismatch: got {actual!r}, expected {expected_stdout!r}",
+        )
 
 
 def make_generator(args: argparse.Namespace):
@@ -166,13 +252,15 @@ def make_generator(args: argparse.Namespace):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate LLM outputs against the Rust v0.1 compiler + VM.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate LLM outputs against the Rust v0.1 compiler + VM."
+    )
     parser.add_argument("--eval-file", default="training/data/eval_suite.jsonl")
     parser.add_argument("--backend", choices=["gold", "mlx", "openai"], default="gold")
     parser.add_argument("--model", default="mlx-community/Qwen3.5-9B-4bit")
     parser.add_argument("--adapter-path", default=None)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
-    parser.add_argument("--max-tokens", type=int, default=384)
+    parser.add_argument("--max-tokens", type=int, default=768)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=0, help="0 = evaluate all tasks")
     args = parser.parse_args()
@@ -184,67 +272,106 @@ def main() -> None:
         print(f"Eval file not found: {eval_path}. Run gen_dataset first.", file=sys.stderr)
         sys.exit(1)
 
-    rows = [json.loads(line) for line in eval_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [
+        json.loads(line)
+        for line in eval_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     if args.limit > 0:
         rows = rows[: args.limit]
 
-    generate_fn = make_generator(args)
+    needs_mock = any("MOCK_URL" in row.get("test_driver", "") for row in rows)
+    mock_srv = MockHttpServer() if needs_mock else None
+    extra_env = {"MOCK_URL": mock_srv.base_url} if mock_srv else None
 
-    total = len(rows)
-    compiled = 0
-    passed = 0
-    total_ir_tokens = 0
-    cat_total: dict[str, int] = collections.Counter()
-    cat_pass: dict[str, int] = collections.Counter()
-    sample_failures: list[tuple[str, str]] = []
+    try:
+        generate_fn = make_generator(args)
 
-    t0 = time.time()
-    for idx, row in enumerate(rows, 1):
-        cat = row["category"]
-        cat_total[cat] += 1
-        code = generate_fn(row)
-        ok_compile, ok_run, ir_toks, err = verify_and_run_solution(
-            compiler_bin, code, row["test_driver"], row["expected_stdout"]
-        )
-        if ok_compile:
-            compiled += 1
-            total_ir_tokens += ir_toks
-        if ok_run:
-            passed += 1
-            cat_pass[cat] += 1
-        elif len(sample_failures) < 5:
-            sample_failures.append((cat, err))
+        total = len(rows)
+        compiled = 0
+        passed = 0
+        total_ir_tokens = 0
+        cat_total: dict[str, int] = collections.Counter()
+        cat_pass: dict[str, int] = collections.Counter()
+        diff_total: dict[str, int] = collections.Counter()
+        diff_pass: dict[str, int] = collections.Counter()
+        type_total: dict[str, int] = collections.Counter()
+        type_pass: dict[str, int] = collections.Counter()
+        sample_failures: list[tuple[str, str]] = []
 
-        if idx % 25 == 0 or idx == total:
-            print(
-                f"  [{idx:4d}/{total}] compile={100*compiled/idx:5.1f}%  pass@1={100*passed/idx:5.1f}%",
-                flush=True,
+        t0 = time.time()
+        for idx, row in enumerate(rows, 1):
+            cat = row["category"]
+            diff = row.get("difficulty", "unknown")
+            ttype = row.get("task_type", "generate")
+            cat_total[cat] += 1
+            diff_total[diff] += 1
+            type_total[ttype] += 1
+
+            code = generate_fn(row)
+            ok_compile, ok_run, ir_toks, err = verify_and_run_solution(
+                compiler_bin, code, row["test_driver"], row["expected_stdout"], extra_env
             )
+            if ok_compile:
+                compiled += 1
+                total_ir_tokens += ir_toks
+            if ok_run:
+                passed += 1
+                cat_pass[cat] += 1
+                diff_pass[diff] += 1
+                type_pass[ttype] += 1
+            elif len(sample_failures) < 5:
+                sample_failures.append((cat, err))
 
-    dt = time.time() - t0
-    print("\n=== Evaluation Summary ===")
-    print(f"Backend:            {args.backend} ({args.model if args.backend != 'gold' else 'ground-truth'})")
-    if args.adapter_path:
-        print(f"Adapter:            {args.adapter_path}")
-    print(f"Tasks evaluated:    {total} in {dt:.2f}s")
-    print(f"Compile+Verify:     {compiled}/{total} ({100.0 * compiled / total:.1f}%)")
-    print(f"VM Test Pass@1:     {passed}/{total} ({100.0 * passed / total:.1f}%)")
-    if compiled > 0:
-        print(f"Mean IR tokens:     {total_ir_tokens / compiled:.1f}")
+            if idx % 25 == 0 or idx == total:
+                print(
+                    f"  [{idx:4d}/{total}] compile={100*compiled/idx:5.1f}%  pass@1={100*passed/idx:5.1f}%",
+                    flush=True,
+                )
 
-    print("\nPer-category Pass@1:")
-    for cat in sorted(cat_total):
-        c_tot = cat_total[cat]
-        c_ok = cat_pass[cat]
-        print(f"  {cat:<14} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
+        dt = time.time() - t0
+        print("\n=== Evaluation Summary ===")
+        print(
+            f"Backend:            {args.backend} ({args.model if args.backend != 'gold' else 'ground-truth'})"
+        )
+        if args.adapter_path:
+            print(f"Adapter:            {args.adapter_path}")
+        print(f"Eval file:          {args.eval_file}")
+        print(f"Tasks evaluated:    {total} in {dt:.2f}s")
+        print(f"Compile+Verify:     {compiled}/{total} ({100.0 * compiled / total:.1f}%)")
+        print(f"VM Test Pass@1:     {passed}/{total} ({100.0 * passed / total:.1f}%)")
+        if compiled > 0:
+            print(f"Mean IR tokens:     {total_ir_tokens / compiled:.1f}")
 
-    if sample_failures:
-        print("\nFirst failure samples:")
-        for cat, err in sample_failures:
-            print(f"  [{cat}] {err}")
+        print("\nBy difficulty:")
+        for d in ("easy", "medium", "hard"):
+            if d in diff_total:
+                c_tot = diff_total[d]
+                c_ok = diff_pass[d]
+                print(f"  {d:<14} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
 
-    if args.backend == "gold" and passed != total:
-        sys.exit(1)
+        print("\nBy task format:")
+        for t in sorted(type_total):
+            c_tot = type_total[t]
+            c_ok = type_pass[t]
+            print(f"  {t:<14} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
+
+        print("\nPer-category Pass@1:")
+        for cat in sorted(cat_total):
+            c_tot = cat_total[cat]
+            c_ok = cat_pass[cat]
+            print(f"  {cat:<14} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
+
+        if sample_failures:
+            print("\nFirst failure samples:")
+            for cat, err in sample_failures:
+                print(f"  [{cat}] {err}")
+
+        if args.backend == "gold" and passed != total:
+            sys.exit(1)
+    finally:
+        if mock_srv:
+            mock_srv.close()
 
 
 if __name__ == "__main__":
