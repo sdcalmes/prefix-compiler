@@ -13,7 +13,7 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
   - Multi-threaded HTTP/1.1 I/O worker pool with persistent `Connection: keep-alive` support feeding the lock-free VM thread.
 - **Tier 3 AOT Native Compiler** ([`src/aot.rs`](src/aot.rs), [`src/aot_runtime.rs`](src/aot_runtime.rs)):
   - Lowers any verified `.plang` or `.plbc` module directly into standalone zero-dependency Rust (`#[inline]` `&Val` native functions, native loops/closures/pattern matching, fused `obj.field[idx]` & `obj.list.push` ops) and compiles via `rustc -O` into a compact, self-contained native executable (`~896 KB` ELF for MiniDocDB).
-- **Standard Library Intrinsics (`#0`–`#127`)** ([`src/intrinsics.rs`](src/intrinsics.rs)): Conversions & math (`int`..`ceil`, `sqrt`, `clamp`), collections/pipes (`keep`..`concat`, `rev`, `keys`, `vals`), strings (`split`..`ends`, `index`, `repeat`), `http`, `json`/`fs`/`env`/`time`, `task.all`/`task.race`, and value utilities (`copy`, `merge`, `zip`, `enum`). User functions always start at `#128`.
+- **Standard Library Intrinsics (`#0`–`#127`)** ([`src/intrinsics.rs`](src/intrinsics.rs)): Conversions & math (`int`..`ceil`, `sqrt`, `clamp`), collections/pipes (`keep`..`concat`, `rev`, `keys`, `vals`), strings (`split`..`ends`, `index`, `repeat`), HTTP server (`http.get`..`http.listen`) + zero-dep HTTP/1.1 client (`#56 http.fetch` with methods, headers, auto-JSON, chunked transfer decoding, and timeouts), `json`/`fs`/`env`/`time`, real parallel OS-thread structured concurrency (`#80 task.all`, `#81 task.race` via `std::thread::scope` with cooperative cancellation across both VM & AOT), and value utilities (`copy`, `merge`, `zip`, `enum`). User functions always start at `#128`.
 
 ## Quick Start
 
@@ -21,7 +21,7 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 # Build release binary + C-ABI mask library + all examples
 cargo build --release --bins --examples --lib
 
-# Run all 26 integration tests & Clippy
+# Run all 28 integration tests & Clippy
 cargo test
 cargo clippy --all-targets -- -D warnings
 

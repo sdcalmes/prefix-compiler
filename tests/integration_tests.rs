@@ -1679,6 +1679,317 @@ fn aot_compiles_docdb_and_serves_live_http() {
     let _ = std::fs::remove_file(&db_file);
 }
 
+#[test]
+fn http_fetch_get_post_headers_chunked_and_timeout_vm_and_aot() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break p;
+                            }
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                        let mut lines = head.split("\r\n");
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/");
+                        let mut cl: usize = 0;
+                        let mut x_token = String::new();
+                        for l in lines {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    cl = v.trim().parse().unwrap_or(0);
+                                } else if k.trim().eq_ignore_ascii_case("x-token") {
+                                    x_token = v.trim().to_string();
+                                }
+                            }
+                        }
+                        let body_start = header_end + 4;
+                        while buf.len() < body_start + cl {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let req_body = String::from_utf8_lossy(&buf[body_start..(body_start + cl).min(buf.len())]).into_owned();
+
+                        match (method, path) {
+                            ("GET", "/json") => {
+                                let payload = r#"{"msg":"hello","n":42}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Server: prefix-mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            ("POST", "/echo") => {
+                                let payload = format!(r#"{{"token":"{x_token}","received":{req_body}}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            ("GET", "/chunked") => {
+                                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nchunked-\r\n9\r\nresponse-\r\n2\r\nok\r\n0\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            ("GET", "/slow") => {
+                                std::thread::sleep(Duration::from_millis(250));
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate");
+                            }
+                            _ => {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let src = format!(
+        r#"
+fn main
+  base = "http://127.0.0.1:{port}"
+
+  # 1. GET JSON + custom response header
+  r1 = http.fetch "$base/json"
+  out r1.status
+  out r1.ok
+  out r1.headers["x-server"]
+  out r1.json.msg
+  out r1.json.n
+
+  # 2. POST JSON + custom request header
+  r2 = http.fetch "$base/echo" {{method: "POST" headers: dict{{"X-Token": "sec123"}} json: {{name: "Ada" score: 99}}}}
+  out r2.status
+  out r2.json.token
+  out r2.json.received.name
+  out r2.json.received.score
+
+  # 3. Chunked Transfer-Encoding decoding
+  r3 = http.fetch "$base/chunked"
+  out r3.status
+  out r3.body
+
+  # 4. Client timeout caught cleanly via try/catch
+  timed_out = false
+  try
+    http.fetch "$base/slow" {{timeout_ms: 40}}
+  catch e
+    timed_out = "timed out" in str(e)
+  out timed_out
+"#
+    );
+
+    let expected = vec![
+        "200",
+        "true",
+        "prefix-mock",
+        "hello",
+        "42",
+        "201",
+        "sec123",
+        "Ada",
+        "99",
+        "200",
+        "chunked-response-ok",
+        "true",
+    ];
+
+    let module = compile(&src).expect("compile http.fetch test");
+    verify_module(&module).expect("verify http.fetch test");
+
+    // 1. Run on Tier 2 VM
+    let mut vm = Vm::new(module.clone()).expect("vm init");
+    vm.run_main().expect("vm run http.fetch");
+    assert_eq!(vm.stdout, expected, "VM http.fetch mismatch");
+
+    // 2. Run on Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_fetch_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&module, &out_bin, None).expect("AOT build http.fetch");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT http.fetch");
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert!(
+        output.status.success(),
+        "AOT http.fetch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT http.fetch mismatch");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn parallel_task_all_and_task_race_http_fanout_vm_and_aot() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        // `/delay/<ms>/<tag>`
+                        let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                        let delay_ms: u64 = segs.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let tag = segs.get(2).copied().unwrap_or("x");
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        let body = format!(r#"{{"tag":"{tag}","delay":{delay_ms}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Program runs:
+    //  1) `task.all` across 3 parallel 90ms HTTP requests (sequential >= 270ms, parallel ~95ms)
+    //  2) `task.race` between a 450ms HTTP request, a 450ms sleep, and a 25ms HTTP request
+    //     (winner is "fast" in ~35ms with losing threads cancelled cleanly before returning)
+    let src = format!(
+        r#"
+fn slow_sleep_task
+  time.sleep 450
+  {{json: {{tag: "slow_sleep"}}}}
+
+fn main
+  base = "http://127.0.0.1:{port}"
+  t0 = time.now()
+  res = task.all [
+    fn -> http.fetch "$base/delay/90/alpha",
+    fn -> http.fetch "$base/delay/90/beta",
+    fn -> http.fetch "$base/delay/90/gamma"
+  ]
+  all_ms = time.now() - t0
+  tags = res | map it.json.tag | join ","
+  out tags
+  out all_ms < 230
+
+  t1 = time.now()
+  win = task.race [
+    fn -> http.fetch "$base/delay/450/slow_http",
+    slow_sleep_task,
+    fn -> http.fetch "$base/delay/25/fast_http"
+  ]
+  race_ms = time.now() - t1
+  out win.json.tag
+  out race_ms < 200
+"#
+    );
+
+    let expected = vec!["alpha,beta,gamma", "true", "fast_http", "true"];
+
+    let module = compile(&src).expect("compile parallel task test");
+    verify_module(&module).expect("verify parallel task test");
+
+    // 1. Verify on Tier 2 VM
+    let t_vm = Instant::now();
+    let mut vm = Vm::new(module.clone()).expect("vm init");
+    vm.run_main().expect("vm run parallel tasks");
+    assert_eq!(
+        vm.stdout, expected,
+        "VM parallel task.all/task.race mismatch (elapsed {}ms)",
+        t_vm.elapsed().as_millis()
+    );
+
+    // 2. Verify on Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_tasks_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&module, &out_bin, None).expect("AOT build parallel tasks");
+    let t_aot = Instant::now();
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT parallel tasks");
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert!(
+        output.status.success(),
+        "AOT parallel task binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        aot_stdout, expected,
+        "AOT parallel task.all/task.race mismatch (elapsed {}ms)",
+        t_aot.elapsed().as_millis()
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
 
 
 

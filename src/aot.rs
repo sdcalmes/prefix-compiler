@@ -2,7 +2,7 @@
 //! directly into standalone, zero-dependency Rust source and compiles it via `rustc -O`
 //! into a native executable.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -559,7 +559,7 @@ impl<'a> Codegen<'a> {
             }
             Opcode::Fn => {
                 let arity = self.expect_arity(pos)?;
-                let clones = self.emit_clones_for_move(ctx);
+                let outer_locals_len = ctx.locals.len();
                 let mut pnames = Vec::with_capacity(arity);
                 for _ in 0..arity {
                     let pn = self.fresh("c");
@@ -599,8 +599,43 @@ impl<'a> Codegen<'a> {
                     format!("Ok({body})")
                 };
 
+                let clones_call = self.emit_clones_for_move(ctx);
+                if arity == 0 {
+                    let (free_params, free_locals) =
+                        collect_free_vars(self.tokens, body_start, outer_locals_len)?;
+                    let captures_box = free_locals.iter().any(|&idx| ctx.locals[idx].1);
+                    if !captures_box {
+                        let mut clones_par = String::new();
+                        let mut snap_stmts = String::new();
+                        let mut restore_stmts = String::new();
+                        for &pi in &free_params {
+                            let _ = write!(clones_par, "let p{pi}: Val = p{pi}.clone(); ");
+                            let _ = write!(snap_stmts, "let __sp{pi} = to_send_val(__rt, &p{pi})?; ");
+                            let _ = write!(
+                                restore_stmts,
+                                "let p{pi}: Val = from_send_val(rt, __sp{pi}); "
+                            );
+                        }
+                        for &idx in &free_locals {
+                            let name = &ctx.locals[idx].0;
+                            let _ = write!(clones_par, "let {name} = {name}.clone(); ");
+                            let _ = write!(
+                                snap_stmts,
+                                "let __sl{idx} = to_send_val(__rt, &{name})?; "
+                            );
+                            let _ = write!(
+                                restore_stmts,
+                                "let {name}: Val = from_send_val(rt, __sl{idx}); "
+                            );
+                        }
+                        return Ok(format!(
+                            "{{ let __call: Box<dyn Fn(&mut Rt, &[Val]) -> Res> = {{ {clones_call} Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if !__args.is_empty() {{ return Err(Sig::Err(format!(\"closure expects 0 args, got {{}}\", __args.len()))); }} {inner} }}) }}; let __par: Option<ParallelFactory> = {{ {clones_par} Some(Box::new(move |__rt: &Rt| -> Option<ParallelTask> {{ {snap_stmts} Some(Box::new(move |rt: &mut Rt| -> Res {{ {restore_stmts} {inner} }})) }})) }}; Val::Closure(Rc::new(AotClosure {{ call: __call, parallel: __par }})) }}"
+                        ));
+                    }
+                }
+
                 Ok(format!(
-                    "{{ {clones} Val::Closure(Rc::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if __args.len() != {arity} {{ return Err(Sig::Err(format!(\"closure expects {arity} args, got {{}}\", __args.len()))); }} {arg_binds} {inner} }})) }}"
+                    "{{ {clones_call} Val::Closure(Rc::new(AotClosure {{ call: Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if __args.len() != {arity} {{ return Err(Sig::Err(format!(\"closure expects {arity} args, got {{}}\", __args.len()))); }} {arg_binds} {inner} }}), parallel: None }})) }}"
                 ))
             }
             Opcode::Call => {
@@ -780,11 +815,11 @@ impl<'a> Codegen<'a> {
 
                 if body_needs_sig {
                     Ok(format!(
-                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
                     ))
                 } else {
                     Ok(format!(
-                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ let _ = {body}; }} Val::None }}"
+                        "{{ {binds}let {iter_vec} = rt_iter(rt, {iter_ref})?; for {item_var} in {iter_vec} {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} let _ = {body}; }} Val::None }}"
                     ))
                 }
             }
@@ -805,11 +840,11 @@ impl<'a> Codegen<'a> {
 
                 if body_needs_sig {
                     Ok(format!(
-                        "{{ while ({cond}).is_truthy() {{ match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
+                        "{{ while ({cond}).is_truthy() {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} match (|| -> Res {{ Ok({body}) }})() {{ Ok(_) | Err(Sig::Cont) => {{}}, Err(Sig::Break) => break, Err(e) => return Err(e) }} }} Val::None }}"
                     ))
                 } else {
                     Ok(format!(
-                        "{{ while ({cond}).is_truthy() {{ let _ = {body}; }} Val::None }}"
+                        "{{ while ({cond}).is_truthy() {{ if rt.is_cancelled() {{ return Err(Sig::Cancelled); }} let _ = {body}; }} Val::None }}"
                     ))
                 }
             }
@@ -1105,4 +1140,225 @@ fn slice_contains_any(tokens: &[Token], ops: &[Opcode]) -> bool {
     tokens
         .iter()
         .any(|t| matches!(t, Token::Op(op) if ops.contains(op)))
+}
+
+/// Collect the outer `%i` params and `ctx.locals` indices referenced freely inside the AST node at `start`.
+fn collect_free_vars(
+    tokens: &[Token],
+    start: usize,
+    outer_locals_len: usize,
+) -> Result<(BTreeSet<u8>, BTreeSet<usize>), String> {
+    fn visit(
+        tokens: &[Token],
+        pos: &mut usize,
+        depth: usize,
+        outer_len: usize,
+        params: &mut BTreeSet<u8>,
+        locals: &mut BTreeSet<usize>,
+    ) -> Result<(), String> {
+        let tok = *tokens
+            .get(*pos)
+            .ok_or_else(|| "unexpected EOF in free-var scan".to_string())?;
+        *pos += 1;
+        match tok {
+            Token::Param(i) => {
+                params.insert(i);
+                Ok(())
+            }
+            Token::Local(d) => {
+                let d = d as usize;
+                if d >= depth {
+                    let outer_d = d - depth;
+                    if let Some(idx) = outer_len.checked_sub(1 + outer_d) {
+                        locals.insert(idx);
+                    }
+                }
+                Ok(())
+            }
+            Token::Op(op) => match op {
+                Opcode::None | Opcode::True | Opcode::False | Opcode::Break | Opcode::Cont => Ok(()),
+                Opcode::Use | Opcode::Export => {
+                    *pos += 1;
+                    Ok(())
+                }
+                Opcode::Num => {
+                    let (_, c) = decode_num_payload(&tokens[*pos..])?;
+                    *pos += c;
+                    Ok(())
+                }
+                Opcode::Ret
+                | Opcode::Throw
+                | Opcode::Defer
+                | Opcode::Say
+                | Opcode::Out
+                | Opcode::Neg
+                | Opcode::Not
+                | Opcode::Bnot
+                | Opcode::Len => visit(tokens, pos, depth, outer_len, params, locals),
+                Opcode::GetK | Opcode::OptGet => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    *pos += 1;
+                    Ok(())
+                }
+                Opcode::Set => {
+                    if let Some(&Token::Local(d)) = tokens.get(*pos) {
+                        let d = d as usize;
+                        if d >= depth
+                            && let Some(idx) = outer_len.checked_sub(1 + (d - depth))
+                        {
+                            locals.insert(idx);
+                        }
+                    }
+                    *pos += 1;
+                    visit(tokens, pos, depth, outer_len, params, locals)
+                }
+                Opcode::SetK => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    *pos += 1;
+                    visit(tokens, pos, depth, outer_len, params, locals)
+                }
+                Opcode::Let | Opcode::Box | Opcode::For | Opcode::Try => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth + 1, outer_len, params, locals)
+                }
+                Opcode::While
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Idiv
+                | Opcode::Mod
+                | Opcode::Pow
+                | Opcode::Eq
+                | Opcode::Neq
+                | Opcode::Lt
+                | Opcode::Lte
+                | Opcode::Gt
+                | Opcode::Gte
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Band
+                | Opcode::Bor
+                | Opcode::Bxor
+                | Opcode::Shl
+                | Opcode::Shr
+                | Opcode::Range
+                | Opcode::GetI
+                | Opcode::Coalesce
+                | Opcode::Has
+                | Opcode::Push => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, params, locals)
+                }
+                Opcode::If | Opcode::SetI | Opcode::Slice => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    visit(tokens, pos, depth, outer_len, params, locals)
+                }
+                Opcode::Fn => {
+                    let arity = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <FN>, got {other:?}")),
+                    };
+                    visit(tokens, pos, depth + arity, outer_len, params, locals)
+                }
+                Opcode::Seq | Opcode::StrCat | Opcode::List => {
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in {op}, got {other:?}")),
+                    };
+                    for _ in 0..n {
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                    }
+                    Ok(())
+                }
+                Opcode::Call => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <CALL>, got {other:?}")),
+                    };
+                    for _ in 0..n {
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                    }
+                    Ok(())
+                }
+                Opcode::Rec => {
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <REC>, got {other:?}")),
+                    };
+                    for _ in 0..n {
+                        *pos += 1; // KeyId
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                    }
+                    Ok(())
+                }
+                Opcode::Dict => {
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <DICT>, got {other:?}")),
+                    };
+                    for _ in 0..n {
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                    }
+                    Ok(())
+                }
+                Opcode::Match => {
+                    visit(tokens, pos, depth, outer_len, params, locals)?;
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <MATCH>, got {other:?}")),
+                    };
+                    for _ in 0..n {
+                        skip_node(tokens, pos)?; // pattern
+                        visit(tokens, pos, depth, outer_len, params, locals)?;
+                    }
+                    Ok(())
+                }
+                Opcode::Type => {
+                    *pos += 1; // TypeId
+                    let n = match tokens.get(*pos) {
+                        Some(&Token::Arity(a)) => {
+                            *pos += 1;
+                            a as usize
+                        }
+                        other => return Err(format!("expected Arity in <TYPE>, got {other:?}")),
+                    };
+                    *pos += n * 2;
+                    Ok(())
+                }
+                Opcode::Def => {
+                    *pos += 2; // FnId + Arity
+                    skip_node(tokens, pos)
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+
+    let mut params = BTreeSet::new();
+    let mut locals = BTreeSet::new();
+    let mut pos = start;
+    visit(tokens, &mut pos, 0, outer_locals_len, &mut params, &mut locals)?;
+    Ok((params, locals))
 }

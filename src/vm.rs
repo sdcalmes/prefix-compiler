@@ -5,12 +5,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{BytecodeProgram, Inst, Pat, lower_module};
 use crate::intrinsics::{
@@ -410,6 +410,7 @@ impl std::error::Error for VmError {}
 enum Signal {
     Throw(Value),
     Error(String),
+    Cancelled,
 }
 
 type EvalResult = Result<Value, Signal>;
@@ -474,7 +475,7 @@ pub struct RegisteredRoute {
 
 pub struct Vm {
     pub module: CompiledModule,
-    program: Rc<BytecodeProgram>,
+    program: Arc<BytecodeProgram>,
     pub exports: HashSet<u16>,
     pub imports: Vec<String>,
     pub stdout: Vec<String>,
@@ -484,6 +485,8 @@ pub struct Vm {
     pub max_http_requests: Option<usize>,
     pub routes: Vec<RegisteredRoute>,
     defers: Vec<DeferEntry>,
+    /// Optional cooperative cancellation flag for structured concurrency (`task.all` / `task.race`).
+    cancel: Option<Arc<AtomicBool>>,
     // Pre-interned Rc<str> literal pool (zero heap alloc on Inst::PushStr)
     str_pool: Vec<Rc<str>>,
     // 4-slot pointer-equality inline cache for dynamic `rec[field_str]` lookups
@@ -512,7 +515,7 @@ impl Vm {
             .collect();
         Ok(Self {
             module,
-            program: Rc::new(program),
+            program: Arc::new(program),
             exports,
             imports,
             stdout: Vec::new(),
@@ -520,6 +523,7 @@ impl Vm {
             max_http_requests: None,
             routes: Vec::new(),
             defers: Vec::new(),
+            cancel: None,
             str_pool,
             key_cache: [None, None, None, None],
             key_cache_next: 0,
@@ -531,6 +535,42 @@ impl Vm {
             defer_scopes: Vec::with_capacity(16),
             empty_rc_vals: Rc::from(&[][..]),
         })
+    }
+
+    fn new_worker(
+        tables: SidecarTables,
+        program: Arc<BytecodeProgram>,
+        cancel: Arc<AtomicBool>,
+        live_stdout: bool,
+    ) -> Self {
+        let str_pool: Vec<Rc<str>> = tables.strs.iter().map(|s| Rc::from(s.as_str())).collect();
+        let module = CompiledModule {
+            tokens: Vec::new(),
+            tables,
+            source_map: None,
+        };
+        Self {
+            module,
+            program,
+            exports: HashSet::new(),
+            imports: Vec::new(),
+            stdout: Vec::new(),
+            live_stdout,
+            max_http_requests: None,
+            routes: Vec::new(),
+            defers: Vec::new(),
+            cancel: Some(cancel),
+            str_pool,
+            key_cache: [None, None, None, None],
+            key_cache_next: 0,
+            val_stack: Vec::with_capacity(64),
+            param_stack: Vec::with_capacity(32),
+            local_stack: Vec::with_capacity(32),
+            iter_stack: Vec::with_capacity(8),
+            try_stack: Vec::with_capacity(4),
+            defer_scopes: Vec::with_capacity(8),
+            empty_rc_vals: Rc::from(&[][..]),
+        }
     }
 
     #[inline]
@@ -842,6 +882,7 @@ impl Vm {
                 v.format_with_tables(&self.module.tables),
             )),
             Err(Signal::Error(e)) => Err(VmError::Runtime(e)),
+            Err(Signal::Cancelled) => Err(VmError::Runtime("task cancelled".to_string())),
         }
     }
 
@@ -983,7 +1024,7 @@ impl Vm {
         param_len: usize,
         local_base: usize,
     ) -> EvalResult {
-        let prog = Rc::clone(&self.program);
+        let prog = Arc::clone(&self.program);
         self.exec_chunk_with(&prog, chunk_id, param_base, param_len, local_base, local_base, true)
     }
 
@@ -1011,11 +1052,12 @@ impl Vm {
         macro_rules! unwind_or_err {
             ($sig:expr) => {{
                 let sig = $sig;
-                if self.try_stack.len() > try_base {
+                if !matches!(sig, Signal::Cancelled) && self.try_stack.len() > try_base {
                     let (handler_ip, s_len, l_len, i_len, d_len) = self.try_stack.pop().unwrap();
                     let caught = match sig {
                         Signal::Throw(v) => v,
                         Signal::Error(msg) => Value::Str(Rc::from(msg)),
+                        Signal::Cancelled => unreachable!(),
                     };
                     self.val_stack.truncate(s_len);
                     self.local_stack.truncate(l_len);
@@ -1263,7 +1305,18 @@ impl Vm {
                     return Ok(ret_val);
                 }
 
-                Inst::Jump(target) => ip = *target as usize,
+                Inst::Jump(target) => {
+                    let t = *target as usize;
+                    if t <= ip
+                        && self
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        unwind_or_err!(Signal::Cancelled);
+                    }
+                    ip = t;
+                }
                 Inst::JumpIfFalse(target) => {
                     let cond = self.val_stack.pop().unwrap();
                     if !cond.is_truthy() {
@@ -1347,6 +1400,13 @@ impl Vm {
                     self.iter_stack.push(state);
                 }
                 Inst::IterNext(exit_ip) => {
+                    if self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        unwind_or_err!(Signal::Cancelled);
+                    }
                     let it = self.iter_stack.last_mut().unwrap();
                     if let Some(item) = it.next() {
                         self.local_stack.push(Slot::Val(item));
@@ -1896,7 +1956,7 @@ impl Vm {
                     cl.arity
                 )));
             }
-            let prog = Rc::clone(&self.program);
+            let prog = Arc::clone(&self.program);
             let param_base = self.param_stack.len();
             let param_len = cl.captured_params.len();
             if param_len > 0 {
@@ -2159,7 +2219,7 @@ impl Vm {
                     .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))?;
                 return Ok(Value::None);
             }
-            // #80 task.all
+            // #80 task.all (structured parallel execution via thread::scope)
             80 => {
                 let col = if arg_len >= 1 {
                     std::mem::replace(&mut self.val_stack[arg_base], Value::None)
@@ -2168,13 +2228,93 @@ impl Vm {
                 };
                 self.val_stack.truncate(arg_base);
                 let tasks = collect_iterable(col)?;
-                let mut results = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    results.push(self.call_value(task, vec![])?);
+                if tasks.is_empty() {
+                    return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
+                }
+                if tasks.len() == 1 {
+                    let v = self.call_value(tasks.into_iter().next().unwrap(), vec![])?;
+                    return Ok(Value::List(Rc::new(RefCell::new(vec![v]))));
+                }
+                let send_tasks: Option<Vec<SendVal>> = tasks
+                    .iter()
+                    .map(|t| to_send_val(t, &self.module.tables))
+                    .collect();
+                let Some(send_tasks) = send_tasks else {
+                    // Graceful sequential fallback when a closure captures a mutable <BOX>
+                    let mut results = Vec::with_capacity(tasks.len());
+                    for task in tasks {
+                        results.push(self.call_value(task, vec![])?);
+                    }
+                    return Ok(Value::List(Rc::new(RefCell::new(results))));
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let program = Arc::clone(&self.program);
+                let tables_snap = self.module.tables.clone();
+                let live_stdout = self.live_stdout;
+                let n = send_tasks.len();
+
+                let outcomes: Vec<(Result<SendVal, SendSignal>, Vec<String>)> =
+                    thread::scope(|scope| {
+                        let handles: Vec<_> = send_tasks
+                            .into_iter()
+                            .map(|st| {
+                                let prog = Arc::clone(&program);
+                                let tbl = tables_snap.clone();
+                                let c = Arc::clone(&cancel);
+                                scope.spawn(move || {
+                                    let mut worker = Vm::new_worker(tbl, prog, Arc::clone(&c), live_stdout);
+                                    let task_val = from_send_val(st, &mut worker.module.tables);
+                                    let res = match worker.call_value(task_val, vec![]) {
+                                        Ok(v) => match to_send_val(&v, &worker.module.tables) {
+                                            Some(sv) => Ok(sv),
+                                            None => {
+                                                c.store(true, Ordering::Release);
+                                                Err(SendSignal::Error(
+                                                    "task.all result contains non-sendable mutable box".to_string(),
+                                                ))
+                                            }
+                                        },
+                                        Err(sig) => {
+                                            c.store(true, Ordering::Release);
+                                            Err(to_send_signal(sig, &worker.module.tables))
+                                        }
+                                    };
+                                    (res, worker.stdout)
+                                })
+                            })
+                            .collect();
+                        let mut out = Vec::with_capacity(n);
+                        for h in handles {
+                            match h.join() {
+                                Ok(pair) => out.push(pair),
+                                Err(_) => out.push((
+                                    Err(SendSignal::Error("task worker thread panicked".to_string())),
+                                    Vec::new(),
+                                )),
+                            }
+                        }
+                        out
+                    });
+
+                let mut results = Vec::with_capacity(n);
+                let mut first_err: Option<Signal> = None;
+                for (res, out_lines) in outcomes {
+                    self.stdout.extend(out_lines);
+                    match res {
+                        Ok(sv) => results.push(from_send_val(sv, &mut self.module.tables)),
+                        Err(sig) => {
+                            if first_err.is_none() {
+                                first_err = Some(from_send_signal(sig, &mut self.module.tables));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
                 return Ok(Value::List(Rc::new(RefCell::new(results))));
             }
-            // #81 task.race
+            // #81 task.race (parallel race with structured scope & cooperative cancellation)
             81 => {
                 let col = if arg_len >= 1 {
                     std::mem::replace(&mut self.val_stack[arg_base], Value::None)
@@ -2183,10 +2323,68 @@ impl Vm {
                 };
                 self.val_stack.truncate(arg_base);
                 let tasks = collect_iterable(col)?;
-                if let Some(first) = tasks.into_iter().next() {
-                    return self.call_value(first, vec![]);
+                if tasks.is_empty() {
+                    return Ok(Value::None);
                 }
-                return Ok(Value::None);
+                if tasks.len() == 1 {
+                    return self.call_value(tasks.into_iter().next().unwrap(), vec![]);
+                }
+                let send_tasks: Option<Vec<SendVal>> = tasks
+                    .iter()
+                    .map(|t| to_send_val(t, &self.module.tables))
+                    .collect();
+                let Some(send_tasks) = send_tasks else {
+                    return self.call_value(tasks.into_iter().next().unwrap(), vec![]);
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let program = Arc::clone(&self.program);
+                let tables_snap = self.module.tables.clone();
+                let live_stdout = self.live_stdout;
+
+                let winner: Option<(Result<SendVal, SendSignal>, Vec<String>)> =
+                    thread::scope(|scope| {
+                        let (tx, rx) = mpsc::channel();
+                        for st in send_tasks {
+                            let prog = Arc::clone(&program);
+                            let tbl = tables_snap.clone();
+                            let c = Arc::clone(&cancel);
+                            let tx = tx.clone();
+                            scope.spawn(move || {
+                                let mut worker = Vm::new_worker(tbl, prog, Arc::clone(&c), live_stdout);
+                                let task_val = from_send_val(st, &mut worker.module.tables);
+                                let res = match worker.call_value(task_val, vec![]) {
+                                    Ok(v) => match to_send_val(&v, &worker.module.tables) {
+                                        Some(sv) => Ok(sv),
+                                        None => Err(SendSignal::Error(
+                                            "task.race result contains non-sendable mutable box".to_string(),
+                                        )),
+                                    },
+                                    Err(sig) => Err(to_send_signal(sig, &worker.module.tables)),
+                                };
+                                // Only signal winner if this task actually completed (not cancelled)
+                                if !matches!(res, Err(SendSignal::Cancelled)) {
+                                    c.store(true, Ordering::Release);
+                                    let _ = tx.send((res, worker.stdout));
+                                }
+                            });
+                        }
+                        drop(tx);
+                        let first = rx.recv().ok();
+                        cancel.store(true, Ordering::Release);
+                        first
+                    });
+
+                match winner {
+                    Some((Ok(sv), out_lines)) => {
+                        self.stdout.extend(out_lines);
+                        return Ok(from_send_val(sv, &mut self.module.tables));
+                    }
+                    Some((Err(sig), out_lines)) => {
+                        self.stdout.extend(out_lines);
+                        return Err(from_send_signal(sig, &mut self.module.tables));
+                    }
+                    None => return Ok(Value::None),
+                }
             }
             _ => {}
         }
@@ -2703,10 +2901,20 @@ impl Vm {
                     (k_error, msg),
                 ]))))
             }
-            // #56 http.fetch
-            56 => Err(Signal::Throw(Value::Str(Rc::from(
-                "http.fetch is unavailable in offline VM mode",
-            )))),
+            // #56 http.fetch(url [, opts]) -> {status, ok, headers, body, json}
+            56 => {
+                let url = as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                    .map(str::to_string);
+                let opts = if arg_len >= 2 {
+                    Some(self.val_stack[arg_base + 1].clone())
+                } else {
+                    None
+                };
+                match url {
+                    Ok(url) => self.exec_http_fetch(&url, opts.as_ref()),
+                    Err(e) => Err(e),
+                }
+            }
 
             // #64 json.parse
             64 => {
@@ -2781,10 +2989,29 @@ impl Vm {
             // #73 time.sleep
             73 => {
                 let args = &self.val_stack[arg_base..arg_base + arg_len];
-                as_i64(args.first().unwrap_or(&Value::Int(0))).map(|ms| {
-                    std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
-                    Value::None
-                })
+                match as_i64(args.first().unwrap_or(&Value::Int(0))) {
+                    Ok(ms) => {
+                        let total = ms.max(0) as u64;
+                        if let Some(flag) = &self.cancel {
+                            let deadline = Instant::now() + Duration::from_millis(total);
+                            loop {
+                                if flag.load(Ordering::Relaxed) {
+                                    break Err(Signal::Cancelled);
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break Ok(Value::None);
+                                }
+                                let rem = deadline.saturating_duration_since(now);
+                                thread::sleep(rem.min(Duration::from_millis(5)));
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(total));
+                            Ok(Value::None)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             }
             // #74 time.fmt
             74 => {
@@ -3647,3 +3874,619 @@ impl<'a> JsonParser<'a> {
         Err("unterminated JSON string".to_string())
     }
 }
+
+// =============================================================================
+// Thread-Safe Value Snapshots (for Structured Parallel `task.all` / `task.race`)
+// =============================================================================
+
+enum SendVal {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<SendVal>),
+    Rec(Vec<(String, SendVal)>),
+    Dict(Vec<(SendVal, SendVal)>),
+    Range(i64, i64),
+    FnRef(u16),
+    TypeRef(u16),
+    Closure {
+        chunk_id: u32,
+        arity: u8,
+        captured_params: Vec<SendVal>,
+        captured_locals: Vec<SendVal>,
+    },
+}
+
+enum SendSignal {
+    Throw(SendVal),
+    Error(String),
+    Cancelled,
+}
+
+fn to_send_val(v: &Value, tables: &SidecarTables) -> Option<SendVal> {
+    Some(match v {
+        Value::None => SendVal::None,
+        Value::Bool(b) => SendVal::Bool(*b),
+        Value::Int(i) => SendVal::Int(*i),
+        Value::Float(f) => SendVal::Float(*f),
+        Value::Str(s) => SendVal::Str(s.to_string()),
+        Value::Range(a, b) => SendVal::Range(*a, *b),
+        Value::FnRef(id) => SendVal::FnRef(*id),
+        Value::TypeRef(tid) => SendVal::TypeRef(*tid),
+        Value::List(l) => {
+            let items = l.borrow();
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(to_send_val(item, tables)?);
+            }
+            SendVal::List(out)
+        }
+        Value::Rec(r) => {
+            let fields = r.borrow();
+            let mut out = Vec::with_capacity(fields.len());
+            for (kid, val) in fields.iter() {
+                let kname = tables
+                    .keys
+                    .get(*kid as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("k{kid}"));
+                out.push((kname, to_send_val(val, tables)?));
+            }
+            SendVal::Rec(out)
+        }
+        Value::Dict(d) => {
+            let borrow = d.borrow();
+            let mut out = Vec::with_capacity(borrow.len());
+            for (k, val) in borrow.iter() {
+                out.push((to_send_val(k, tables)?, to_send_val(val, tables)?));
+            }
+            SendVal::Dict(out)
+        }
+        Value::Closure(cl) => {
+            let mut c_params = Vec::with_capacity(cl.captured_params.len());
+            for p in cl.captured_params.iter() {
+                c_params.push(to_send_val(p, tables)?);
+            }
+            let mut c_locals = Vec::with_capacity(cl.captured_locals.len());
+            for slot in &cl.captured_locals {
+                match slot {
+                    Slot::Val(val) => c_locals.push(to_send_val(val, tables)?),
+                    // Mutable `<BOX>` shared with parent scope cannot safely execute concurrently
+                    Slot::Boxed(_) => return None,
+                }
+            }
+            SendVal::Closure {
+                chunk_id: cl.chunk_id,
+                arity: cl.arity,
+                captured_params: c_params,
+                captured_locals: c_locals,
+            }
+        }
+    })
+}
+
+fn from_send_val(sv: SendVal, tables: &mut SidecarTables) -> Value {
+    match sv {
+        SendVal::None => Value::None,
+        SendVal::Bool(b) => Value::Bool(b),
+        SendVal::Int(i) => Value::Int(i),
+        SendVal::Float(f) => Value::Float(f),
+        SendVal::Str(s) => Value::Str(Rc::from(s)),
+        SendVal::Range(a, b) => Value::Range(a, b),
+        SendVal::FnRef(id) => Value::FnRef(id),
+        SendVal::TypeRef(tid) => Value::TypeRef(tid),
+        SendVal::List(items) => {
+            let out: Vec<Value> = items
+                .into_iter()
+                .map(|x| from_send_val(x, tables))
+                .collect();
+            Value::List(Rc::new(RefCell::new(out)))
+        }
+        SendVal::Rec(fields) => {
+            let out: Vec<(u16, Value)> = fields
+                .into_iter()
+                .map(|(k, v)| {
+                    let kid = tables.intern_key(&k);
+                    (kid, from_send_val(v, tables))
+                })
+                .collect();
+            Value::Rec(Rc::new(RefCell::new(out)))
+        }
+        SendVal::Dict(pairs) => {
+            let mut d = OrderedDict::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                d.set(from_send_val(k, tables), from_send_val(v, tables));
+            }
+            Value::Dict(Rc::new(RefCell::new(d)))
+        }
+        SendVal::Closure {
+            chunk_id,
+            arity,
+            captured_params,
+            captured_locals,
+        } => {
+            let params: Vec<Value> = captured_params
+                .into_iter()
+                .map(|p| from_send_val(p, tables))
+                .collect();
+            let locals: Vec<Slot> = captured_locals
+                .into_iter()
+                .map(|l| Slot::Val(from_send_val(l, tables)))
+                .collect();
+            Value::Closure(Rc::new(ClosureObj {
+                chunk_id,
+                arity,
+                captured_params: Rc::from(params),
+                captured_locals: locals,
+            }))
+        }
+    }
+}
+
+fn to_send_signal(sig: Signal, tables: &SidecarTables) -> SendSignal {
+    match sig {
+        Signal::Throw(v) => SendSignal::Throw(
+            to_send_val(&v, tables).unwrap_or_else(|| SendVal::Str(v.format_with_tables(tables))),
+        ),
+        Signal::Error(e) => SendSignal::Error(e),
+        Signal::Cancelled => SendSignal::Cancelled,
+    }
+}
+
+fn from_send_signal(sig: SendSignal, tables: &mut SidecarTables) -> Signal {
+    match sig {
+        SendSignal::Throw(sv) => Signal::Throw(from_send_val(sv, tables)),
+        SendSignal::Error(e) => Signal::Error(e),
+        SendSignal::Cancelled => Signal::Cancelled,
+    }
+}
+
+// =============================================================================
+// Zero-Dependency HTTP/1.1 Client (`#56 http.fetch`)
+// =============================================================================
+
+struct HttpFetchReq {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    timeout_ms: u64,
+}
+
+struct HttpFetchResp {
+    status: i64,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+enum HttpFetchErr {
+    Failed(String),
+    Cancelled,
+}
+
+impl Vm {
+    fn exec_http_fetch(&mut self, url: &str, opts: Option<&Value>) -> EvalResult {
+        let mut method = "GET".to_string();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut body: Option<Vec<u8>> = None;
+        let mut auto_json_ct = false;
+        let mut timeout_ms: u64 = 10_000;
+
+        if let Some(opt_val) = opts {
+            let get_opt = |name: &str| -> Option<Value> {
+                match opt_val {
+                    Value::Rec(r) => {
+                        let kid = self.module.tables.lookup_key(name)?;
+                        r.borrow()
+                            .iter()
+                            .find(|(k, _)| *k == kid)
+                            .map(|(_, v)| v.clone())
+                    }
+                    Value::Dict(d) => d.borrow().get(&Value::str_val(name)).cloned(),
+                    _ => None,
+                }
+            };
+
+            if let Some(Value::Str(m)) = get_opt("method") {
+                method = m.to_ascii_uppercase();
+            }
+            if let Some(Value::Int(t)) = get_opt("timeout_ms") {
+                timeout_ms = t.max(1) as u64;
+            }
+            if let Some(hdrs) = get_opt("headers") {
+                match hdrs {
+                    Value::Rec(r) => {
+                        for (kid, v) in r.borrow().iter() {
+                            if let Some(kname) = self.module.tables.keys.get(*kid as usize) {
+                                headers.push((kname.clone(), v.format_with_tables(&self.module.tables)));
+                            }
+                        }
+                    }
+                    Value::Dict(d) => {
+                        for (k, v) in d.borrow().iter() {
+                            headers.push((
+                                k.format_with_tables(&self.module.tables),
+                                v.format_with_tables(&self.module.tables),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(jval) = get_opt("json")
+                && !matches!(jval, Value::None)
+            {
+                body = Some(dump_json(&jval, &self.module.tables).into_bytes());
+                auto_json_ct = true;
+            } else if let Some(bval) = get_opt("body") {
+                match bval {
+                    Value::None => {}
+                    Value::Str(s) => body = Some(s.as_bytes().to_vec()),
+                    other => {
+                        body = Some(dump_json(&other, &self.module.tables).into_bytes());
+                        auto_json_ct = true;
+                    }
+                }
+            }
+        }
+
+        if auto_json_ct
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+
+        let req = HttpFetchReq {
+            method,
+            url: url.to_string(),
+            headers,
+            body,
+            timeout_ms,
+        };
+        let resp = match http_fetch_raw(&req, self.cancel.as_deref()) {
+            Ok(r) => r,
+            Err(HttpFetchErr::Cancelled) => return Err(Signal::Cancelled),
+            Err(HttpFetchErr::Failed(msg)) => {
+                return Err(Signal::Throw(Value::Str(Rc::from(msg))));
+            }
+        };
+
+        let mut hdr_dict = OrderedDict::with_capacity(resp.headers.len());
+        for (k, v) in resp.headers {
+            hdr_dict.set(Value::Str(Rc::from(k)), Value::Str(Rc::from(v)));
+        }
+        let parsed_json = if resp.body.trim().is_empty() {
+            Value::None
+        } else {
+            parse_json(&resp.body, &mut self.module.tables).unwrap_or(Value::None)
+        };
+
+        let k_status = self.module.tables.intern_key("status");
+        let k_ok = self.module.tables.intern_key("ok");
+        let k_headers = self.module.tables.intern_key("headers");
+        let k_body = self.module.tables.intern_key("body");
+        let k_json = self.module.tables.intern_key("json");
+
+        Ok(Value::Rec(Rc::new(RefCell::new(vec![
+            (k_status, Value::Int(resp.status)),
+            (k_ok, Value::Bool((200..300).contains(&resp.status))),
+            (k_headers, Value::Dict(Rc::new(RefCell::new(hdr_dict)))),
+            (k_body, Value::Str(Rc::from(resp.body))),
+            (k_json, parsed_json),
+        ]))))
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
+    if url.starts_with("https://") {
+        return Err(
+            "https:// requires TLS (use http:// or a local TLS proxy in zero-dep std mode)"
+                .to_string(),
+        );
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("http.fetch requires an `http://` URL, got `{url}`"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => match rest.find('?') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        },
+    };
+    let req_target = if path.starts_with('?') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .ok_or_else(|| format!("invalid IPv6 host in URL `{url}`"))?;
+        let h = &after_bracket[..close];
+        let rem = &after_bracket[close + 1..];
+        let p = if let Some(ps) = rem.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| format!("invalid port in URL `{url}`"))?
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in URL `{url}`"))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in URL `{url}`"));
+    }
+    Ok((host, port, authority.to_string(), req_target))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let crlf = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "malformed chunked HTTP response".to_string())?;
+        let line = std::str::from_utf8(&raw[pos..pos + crlf])
+            .map_err(|e| format!("invalid chunk header: {e}"))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
+        pos += crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            return Err("truncated chunked HTTP response".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<HttpFetchResp, HttpFetchErr> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(HttpFetchErr::Cancelled);
+    }
+    let (host, port, authority, target) =
+        parse_http_url(&req.url).map_err(HttpFetchErr::Failed)?;
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
+
+    let addrs: Vec<_> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| HttpFetchErr::Failed(format!("DNS resolve `{host}:{port}` failed: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(HttpFetchErr::Failed(format!(
+            "no addresses found for `{host}:{port}`"
+        )));
+    }
+
+    let mut stream = None;
+    let mut last_err = String::new();
+    for addr in addrs {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(HttpFetchErr::Cancelled);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(HttpFetchErr::Failed("http.fetch timed out connecting".to_string()));
+        }
+        match TcpStream::connect_timeout(&addr, rem) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        HttpFetchErr::Failed(format!("http.fetch connect `{host}:{port}` failed: {last_err}"))
+    })?;
+    let _ = stream.set_nodelay(true);
+
+    let rem_write = deadline.saturating_duration_since(Instant::now());
+    let _ = stream.set_write_timeout(Some(rem_write.max(Duration::from_millis(1))));
+
+    // Build HTTP/1.1 request wire bytes
+    let mut wire = Vec::with_capacity(256 + req.body.as_ref().map_or(0, Vec::len));
+    wire.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, target).as_bytes());
+    let has_hdr = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    if !has_hdr("host") {
+        wire.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
+    }
+    if !has_hdr("user-agent") {
+        wire.extend_from_slice(b"User-Agent: prefix-compiler/0.1\r\n");
+    }
+    if !has_hdr("connection") {
+        wire.extend_from_slice(b"Connection: close\r\n");
+    }
+    for (k, v) in &req.headers {
+        wire.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if let Some(body) = &req.body {
+        if !has_hdr("content-length") {
+            wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(body);
+    } else {
+        if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") && !has_hdr("content-length") {
+            wire.extend_from_slice(b"Content-Length: 0\r\n");
+        }
+        wire.extend_from_slice(b"\r\n");
+    }
+
+    stream
+        .write_all(&wire)
+        .map_err(|e| HttpFetchErr::Failed(format!("http.fetch write failed: {e}")))?;
+
+    // Read response with cooperative cancel polling
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(HttpFetchErr::Cancelled);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(HttpFetchErr::Failed("http.fetch timed out reading headers".to_string()));
+        }
+        let slice = if cancel.is_some() {
+            rem.min(Duration::from_millis(20))
+        } else {
+            rem
+        };
+        let _ = stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return Err(HttpFetchErr::Failed(
+                    "http.fetch unexpected EOF before headers".to_string(),
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(HttpFetchErr::Failed(format!("http.fetch read failed: {e}"))),
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: i64 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            HttpFetchErr::Failed(format!("invalid HTTP status line `{status_line}`"))
+        })?;
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim().to_string();
+            if kl == "content-length" {
+                content_length = vl.parse().ok();
+            } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            headers.push((kl, vl));
+        }
+    }
+    drop(head_str);
+
+    let body_start = header_end + 4;
+    let no_body = req.method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+    let body_bytes = if no_body {
+        Vec::new()
+    } else if let Some(cl) = content_length {
+        let total = body_start + cl;
+        while buf.len() < total {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(HttpFetchErr::Cancelled);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(HttpFetchErr::Failed("http.fetch timed out reading body".to_string()));
+            }
+            let slice = if cancel.is_some() {
+                rem.min(Duration::from_millis(20))
+            } else {
+                rem
+            };
+            let _ = stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(HttpFetchErr::Failed(format!("http.fetch body read failed: {e}")));
+                }
+            }
+        }
+        let end = total.min(buf.len());
+        buf[body_start..end].to_vec()
+    } else {
+        // Chunked or Connection: close -> read until EOF or chunk terminator
+        loop {
+            if is_chunked && buf[body_start..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(HttpFetchErr::Cancelled);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(HttpFetchErr::Failed("http.fetch timed out reading body".to_string()));
+            }
+            let slice = if cancel.is_some() {
+                rem.min(Duration::from_millis(20))
+            } else {
+                rem
+            };
+            let _ = stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(HttpFetchErr::Failed(format!("http.fetch body read failed: {e}")));
+                }
+            }
+        }
+        if is_chunked {
+            decode_chunked_body(&buf[body_start..]).map_err(HttpFetchErr::Failed)?
+        } else {
+            buf[body_start..].to_vec()
+        }
+    };
+
+    Ok(HttpFetchResp {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+    })
+}
+
