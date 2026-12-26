@@ -15,7 +15,10 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::intrinsics::{FIRST_USER_FN_ID, FIRST_USER_TYPE_ID, intrinsic_name};
-use crate::ir::{CompiledModule, NumValue, SidecarTables, Token, decode_num_payload};
+use crate::ir::{
+    CompiledModule, ExternTable, NumValue, SidecarTables, Token, decode_num_payload,
+    read_resolved_token,
+};
 use crate::opcode::Opcode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +152,7 @@ enum Node {
 /// Decompile a `CompiledModule` (Prefix IR + sidecar tables) back into idiomatic English DSL.
 pub fn decompile(module: &CompiledModule) -> Result<String, DecompileError> {
     let nodes = parse_stream(&module.tokens)?;
-    let mut emitter = Emitter::new(&module.tables);
+    let mut emitter = Emitter::new(&module.tables, Some(&module.externs));
     emitter.emit_module(&nodes);
     Ok(emitter.finish())
 }
@@ -158,7 +161,7 @@ pub fn decompile(module: &CompiledModule) -> Result<String, DecompileError> {
 pub fn decompile_expr(tokens: &[Token], tables: &SidecarTables) -> Result<String, DecompileError> {
     let mut pos = 0;
     let node = parse_node(tokens, &mut pos)?;
-    let mut emitter = Emitter::new(tables);
+    let mut emitter = Emitter::new(tables, None);
     emitter.emit_stmt_node(&node, 0);
     Ok(emitter.finish())
 }
@@ -178,12 +181,10 @@ fn parse_stream(tokens: &[Token]) -> Result<Vec<Node>, DecompileError> {
 
 fn next_tok(tokens: &[Token], pos: &mut usize) -> Result<Token, DecompileError> {
     let idx = *pos;
-    let tok = *tokens.get(idx).ok_or_else(|| DecompileError {
+    read_resolved_token(tokens, pos).map_err(|message| DecompileError {
         token_index: idx,
-        message: "unexpected EOF in prefix token stream".to_string(),
-    })?;
-    *pos += 1;
-    Ok(tok)
+        message,
+    })
 }
 
 fn expect_arity(tokens: &[Token], pos: &mut usize) -> Result<u8, DecompileError> {
@@ -503,6 +504,7 @@ fn parse_op(
 
 struct Emitter<'a> {
     tables: &'a SidecarTables,
+    externs: Option<&'a ExternTable>,
     out: String,
     params: Vec<String>,
     locals: Vec<String>,
@@ -512,7 +514,7 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(tables: &'a SidecarTables) -> Self {
+    fn new(tables: &'a SidecarTables, externs: Option<&'a ExternTable>) -> Self {
         let mut reserved = HashSet::new();
         for name in &tables.fns {
             reserved.insert(name.clone());
@@ -524,7 +526,7 @@ impl<'a> Emitter<'a> {
             "use", "pub", "type", "fn", "if", "elif", "else", "match", "for", "in", "while",
             "break", "continue", "ret", "try", "catch", "fail", "defer", "say", "out", "none",
             "true", "false", "and", "or", "not", "band", "bor", "bxor", "bnot", "shl", "shr",
-            "len", "dict", "it",
+            "len", "dict", "extern", "it",
         ] {
             reserved.insert(kw.to_string());
         }
@@ -536,6 +538,7 @@ impl<'a> Emitter<'a> {
         }
         Self {
             tables,
+            externs,
             out: String::new(),
             params: Vec::new(),
             locals: Vec::new(),
@@ -647,6 +650,85 @@ impl<'a> Emitter<'a> {
 
         // Check whether there are any other top-level declarations alongside `#main`.
         let mut first = true;
+
+        // Emit `extern crate` and `extern fn` declarations from the sidecar ExternTable.
+        if let Some(ext) = self.externs {
+            for c in &ext.crates {
+                if !first {
+                    self.out.push('\n');
+                }
+                first = false;
+                self.out.push_str("extern crate ");
+                self.out.push_str(&c.name);
+                if c.path.is_none() && c.features.is_empty() {
+                    if let Some(v) = &c.version {
+                        self.out.push(' ');
+                        self.out.push_str(&quote_string(v));
+                    } else {
+                        self.out.push_str(" \"*\"");
+                    }
+                } else {
+                    self.out.push_str(" {");
+                    let mut need_sep = false;
+                    if let Some(v) = &c.version {
+                        self.out.push_str("version: ");
+                        self.out.push_str(&quote_string(v));
+                        need_sep = true;
+                    }
+                    if let Some(p) = &c.path {
+                        if need_sep {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str("path: ");
+                        self.out.push_str(&quote_string(p));
+                        need_sep = true;
+                    }
+                    if !c.features.is_empty() {
+                        if need_sep {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str("features: [");
+                        for (i, feat) in c.features.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.out.push_str(&quote_string(feat));
+                        }
+                        self.out.push(']');
+                    }
+                    self.out.push('}');
+                }
+                self.out.push('\n');
+            }
+            for f in &ext.fns {
+                if !first {
+                    self.out.push('\n');
+                }
+                first = false;
+                self.out.push_str("extern fn ");
+                self.out.push_str(&f.name);
+                self.out.push('(');
+                for (i, (pname, pty)) in f.params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(pname);
+                    self.out.push_str(": ");
+                    self.out.push_str(pty.as_dsl());
+                }
+                self.out.push_str(") -> ");
+                self.out.push_str(f.ret.as_dsl());
+                if f.fallible {
+                    self.out.push('?');
+                }
+                if f.rust_path != f.name.replace('.', "::") {
+                    self.out.push_str(" as ");
+                    self.out.push_str(&quote_string(&f.rust_path));
+                }
+                self.out.push('\n');
+            }
+        }
+
         for node in nodes {
             match node {
                 Node::ExportFn(_) | Node::ExportType(_) => continue,
@@ -935,6 +1017,7 @@ impl<'a> Emitter<'a> {
     fn spawn_inline(&self) -> Self {
         Self {
             tables: self.tables,
+            externs: self.externs,
             out: String::new(),
             params: self.params.clone(),
             locals: self.locals.clone(),

@@ -651,6 +651,7 @@ fn sample_guided_program(rng: &mut Rng, tables: &SidecarTables) -> CompiledModul
     CompiledModule {
         tokens,
         tables: tables.clone(),
+        externs: Default::default(),
         source_map: None,
     }
 }
@@ -877,6 +878,7 @@ fn main() {
         let m = CompiledModule {
             tokens,
             tables: sample_tables.clone(),
+            externs: Default::default(),
             source_map: None,
         };
         match verify_module(&m) {

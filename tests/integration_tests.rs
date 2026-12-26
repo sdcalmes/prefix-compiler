@@ -3195,6 +3195,735 @@ fn main
     assert_eq!(aot_stdout, expected, "AOT issue8 mismatch");
 }
 
+#[test]
+fn issue9_raw_tcp_sockets_vm_and_aot() {
+    let src = r#"
+fn main
+  # 1. Loopback echo server + client with defer cleanup & binary read/write
+  srv = net.tcp_listen "127.0.0.1" 0
+  defer net.close srv
+  port = srv.port
+  out (port > 0)
+
+  server = fn ->
+    conn = net.tcp_accept srv 3000
+    defer net.close conn
+    data = net.read conn 1024 3000
+    n = net.write conn (concat (bytes.from_str "echo:") data)
+    # Wait for client close -> EOF yields empty bytes
+    eof_buf = net.read conn 64 3000
+    "${n}:${len eof_buf}"
+
+  client = fn ->
+    c = net.tcp_connect "127.0.0.1" port 3000
+    defer net.close c
+    w = net.write c "hello_tcp"
+    reply = net.read c 1024 3000
+    "${w}:${bytes.to_str reply}"
+
+  res = task.all [server client]
+  out res[0]
+  out res[1]
+
+  # 2. Accept timeout raises catchable fault
+  srv2 = net.tcp_listen "127.0.0.1" 0
+  defer net.close srv2
+  acc_err = try
+    net.tcp_accept srv2 35
+    "unexpected"
+  catch e
+    if "timed out" in (str e)
+      "accept_timeout"
+    else
+      str e
+  out acc_err
+
+  # 3. Read timeout raises catchable fault on idle connected socket
+  srv3 = net.tcp_listen "127.0.0.1" 0
+  defer net.close srv3
+  p3 = srv3.port
+  hold_peer = fn ->
+    peer = net.tcp_accept srv3 2000
+    defer net.close peer
+    time.sleep 150
+    "held"
+  read_timeout_client = fn ->
+    c3 = net.tcp_connect "127.0.0.1" p3 2000
+    defer net.close c3
+    try
+      net.read c3 64 35
+      "unexpected"
+    catch e
+      if "timed out" in (str e)
+        "read_timeout"
+      else
+        str e
+  r3 = task.all [hold_peer read_timeout_client]
+  out r3[1]
+
+  # 4. Cooperative cancellation via task.race interrupts blocked net.tcp_accept promptly
+  t0 = time.now()
+  slow_acc = fn ->
+    c = net.tcp_accept srv2 5000
+    net.close c
+    "slow_accept"
+  fast_win = fn ->
+    time.sleep 30
+    "fast_cancel"
+  winner = task.race [slow_acc fast_win]
+  dt = time.now() - t0
+  out winner
+  out (dt < 800)
+"#;
+
+    let expected = vec![
+        "true",
+        "14:0",
+        "9:echo:hello_tcp",
+        "accept_timeout",
+        "read_timeout",
+        "fast_cancel",
+        "true",
+    ];
+
+    let m1 = compile(src).expect("compile issue9");
+    verify_module(&m1).expect("verify issue9");
+    let dsl = decompile(&m1).expect("decompile issue9");
+    let m2 = compile(&dsl).expect("recompile issue9");
+    verify_module(&m2).expect("verify recompiled issue9");
+    assert_eq!(m1.tokens, m2.tokens, "issue9 decompiler roundtrip mismatch");
+
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue9");
+    vm.run_main().expect("vm run issue9");
+    assert_eq!(vm.stdout, expected, "VM issue9 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue9_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue9");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue9");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue9 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue9 mismatch");
+}
+
+#[test]
+fn issue10_thompson_nfa_regex_vm_and_aot() {
+    let src = r#"
+fn main
+  # 1. Compiled regex type T:14, type check, match dispatch
+  rx = re.compile "([a-z]+)-(\\d{2,4})"
+  out (type rx == regex)
+  tag = match rx
+    regex -> "is_regex"
+    _ -> "other"
+  out tag
+
+  # 2. re.match with anchors, character classes, alternation, quantifiers
+  out (re.match rx "order abc-1234 done")
+  out (re.match "^[A-Z][^0-9]+\\s+\\w+$" "Hello world_9")
+  out (re.match "^cat|dog$" "my dog")
+  out (re.match "^cat|dog$" "bird")
+  out (re.match "a.?b" "axb")
+  out (re.match "a{3,5}z" "aaaz")
+  out (re.match "a{3,5}z" "aaz")
+
+  # 3. re.find returning {text, start, end, groups} or none
+  m = re.find rx "pre item-420 post"
+  out "${m.text}@${m.start}..${m.end}|${m.groups[0]}:${m.groups[1]}"
+  out (re.find rx "no match here")
+
+  # 4. re.find_all returning all non-overlapping matches
+  all_m = re.find_all "\\d+" "a12 b345 c6"
+  out (all_m | map it.text | join ",")
+
+  # 5. re.replace with capture group backreferences ($1, $2)
+  out (re.replace "(\\w+)=(\\d+)" "x=10 y=25" "$1:[$2]")
+
+  # 6. Invalid regex syntax raises catchable fault
+  bad = try
+    re.compile "[unclosed"
+    "ok"
+  catch e
+    "bad_regex"
+  out bad
+
+  # 7. Pathological ReDoS pattern (a+)+b must complete in linear time O(N * M)
+  evil_text = "a" | repeat 200
+  t0 = time.now()
+  matched = re.match "(a+)+b" evil_text
+  dt = time.now() - t0
+  out matched
+  out (dt < 200)
+"#;
+
+    let expected = vec![
+        "true",
+        "is_regex",
+        "true",
+        "true",
+        "true",
+        "false",
+        "true",
+        "true",
+        "false",
+        "item-420@4..12|item:420",
+        "none",
+        "12,345,6",
+        "x:[10] y:[25]",
+        "bad_regex",
+        "false",
+        "true",
+    ];
+
+    let m1 = compile(src).expect("compile issue10");
+    verify_module(&m1).expect("verify issue10");
+    let dsl = decompile(&m1).expect("decompile issue10");
+    let m2 = compile(&dsl).expect("recompile issue10");
+    verify_module(&m2).expect("verify recompiled issue10");
+    assert_eq!(m1.tokens, m2.tokens, "issue10 decompiler roundtrip mismatch");
+
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue10");
+    vm.run_main().expect("vm run issue10");
+    assert_eq!(vm.stdout, expected, "VM issue10 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue10_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue10");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue10");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue10 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue10 mismatch");
+}
+
+#[test]
+fn issue11_ext_table_overflow_vm_and_aot() {
+    use std::fmt::Write as _;
+
+    assert_eq!(VOCAB_SIZE, 4120);
+
+    // Build a valid .plang program exceeding all 4 direct table limits:
+    //   - >240 user types  (245 types -> T:16..=T:260)
+    //   - >512 keys        (520 keys  -> K:0..=K:519)
+    //   - >1,024 strings   (1,035 strs -> S:0..=S:1034)
+    //   - >1,024 user fns  (1,035 fns  -> #128..=#1162)
+    let mut src = String::with_capacity(64 * 1024);
+
+    for i in 0..245 {
+        let _ = writeln!(src, "type Ty{i} {{k{i}: int}}");
+    }
+    // Emit 1,034 helper functions; functions 0..520 also touch keys k0..k519 via record literals,
+    // and every function touches a distinct string literal s0..s1033.
+    for i in 0..1034 {
+        let _ = writeln!(src, "fn f{i}");
+        if i < 520 {
+            let _ = writeln!(src, "  r = {{k{i}: {i}}}");
+            let _ = writeln!(src, "  \"s{i}_${{r.k{i}}}\"");
+        } else {
+            let _ = writeln!(src, "  \"s{i}\"");
+        }
+    }
+    src.push_str(
+        "fn main\n\
+         \x20\x20out f0()\n\
+         \x20\x20out f518()\n\
+         \x20\x20out f1033()\n\
+         \x20\x20v = {k244: 99}\n\
+         \x20\x20tag = match v\n\
+         \x20\x20\x20\x20Ty244 -> \"matched_overflow_type\"\n\
+         \x20\x20\x20\x20_ -> \"miss\"\n\
+         \x20\x20out tag\n",
+    );
+
+    let m1 = compile(&src).expect("compile overflow module");
+    assert!(m1.tables.types.len() >= 245, "types={}", m1.tables.types.len());
+    assert!(m1.tables.keys.len() >= 520, "keys={}", m1.tables.keys.len());
+    assert!(m1.tables.strs.len() >= 1034, "strs={}", m1.tables.strs.len());
+    assert!(m1.tables.fns.len() >= 1035, "fns={}", m1.tables.fns.len());
+
+    // Verify <EXT> tokens were emitted and every token maps into the fixed 4,120 vocab.
+    let ext_count = m1
+        .tokens
+        .iter()
+        .filter(|t| matches!(t, Token::Ext(0)))
+        .count();
+    assert!(ext_count >= 30, "expected <EXT> tokens across all 4 tables, got {ext_count}");
+    for &tok in &m1.tokens {
+        let vid = VocabId::from_token(tok).expect("all emitted tokens must fit in 4120 vocab");
+        assert!((vid.0 as usize) < VOCAB_SIZE);
+    }
+
+    // Verify 520-byte PrefixDecoder accepts the entire overflow module.
+    verify_module(&m1).expect("PrefixDecoder must accept valid <EXT> overflow module");
+
+    // Negative check: PrefixDecoder must REJECT an out-of-bounds <EXT> string ID.
+    let mut bad_dec = PrefixDecoder::new_module(TableBounds::from_tables(&m1.tables));
+    // Feed <DEF> #128 <ARITY:0> <SAY> <EXT> 1 50 0  (S:50000 is out of bounds)
+    bad_dec.feed(Token::Op(Opcode::Def)).unwrap();
+    bad_dec.feed(Token::Fn(128)).unwrap();
+    bad_dec.feed(Token::Arity(0)).unwrap();
+    bad_dec.feed(Token::Op(Opcode::Say)).unwrap();
+    bad_dec.feed(Token::Ext(0)).unwrap();
+    bad_dec.feed(Token::SmallInt(1)).unwrap(); // EXT_CLASS_STR
+    assert!(
+        bad_dec.feed(Token::SmallInt(50)).is_err(),
+        "PrefixDecoder must reject out-of-bounds <EXT> hi chunk"
+    );
+
+    // Binary .plbc round-trip
+    let bytes = m1.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode overflow .plbc");
+    assert_eq!(decoded.tokens, m1.tokens);
+    assert_eq!(decoded.tables, m1.tables);
+
+    // Lossless decompiler round-trip
+    let dsl = decompile(&decoded).expect("decompile overflow module");
+    let m2 = compile(&dsl).expect("recompile overflow module");
+    verify_module(&m2).expect("verify recompiled overflow module");
+    assert_eq!(m1.tokens, m2.tokens, "overflow decompiler roundtrip mismatch");
+
+    let expected = vec![
+        "s0_0",
+        "s518_518",
+        "s1033",
+        "matched_overflow_type",
+    ];
+
+    // VM execution
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue11");
+    vm.run_main().expect("vm run issue11");
+    assert_eq!(vm.stdout, expected, "VM issue11 mismatch");
+
+    // AOT native execution
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue11_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue11");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue11");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue11 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue11 mismatch");
+}
+
+#[test]
+fn issue12_extern_cargo_ffi_bridge_vm_and_aot() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let example_path = manifest_dir.join("examples/extern-crate/main.plang");
+
+    let m1 = prefix_compiler::compile_file(&example_path).expect("compile extern example");
+    verify_module(&m1).expect("verify extern example (0 new opcodes)");
+    assert_eq!(m1.externs.crates.len(), 1);
+    assert_eq!(m1.externs.fns.len(), 5);
+
+    // .plbc round-trip preserves EXTN section
+    let plbc = m1.to_bytes();
+    let decoded = CompiledModule::from_bytes(&plbc).expect("decode extern .plbc");
+    assert_eq!(decoded.tokens, m1.tokens);
+    assert_eq!(decoded.externs, m1.externs);
+
+    // Decompiler round-trip preserves extern crate + extern fn + tokens
+    let dsl = decompile(&decoded).expect("decompile extern example");
+    let m2 = compile(&dsl).expect("recompile decompiled extern example");
+    verify_module(&m2).expect("verify recompiled extern example");
+    assert_eq!(m1.tokens, m2.tokens);
+    assert_eq!(m1.externs, m2.externs);
+
+    // VM behavior 1: calling an extern fn without a host callback yields a clean catchable fault
+    let catch_src = r#"
+extern crate my_native_crate {path: "./my_native_crate"}
+extern fn my_native_crate.hypotenuse(a: flt, b: flt) -> flt
+
+msg = try
+  my_native_crate.hypotenuse(3.0, 4.0)
+catch e
+  str e
+out ("--cargo" in msg)
+"#;
+    let (_, catch_out) = compile_and_run(catch_src).expect("vm catch extern fault");
+    assert_eq!(catch_out, vec!["true"]);
+
+    // VM behavior 2: host-registered callback via Vm::register_extern succeeds
+    let cb_src = r#"
+extern crate my_native_crate {path: "./my_native_crate"}
+extern fn my_native_crate.hypotenuse(a: flt, b: flt) -> flt
+out my_native_crate.hypotenuse(3.0, 4.0)
+"#;
+    let cb_mod = compile(cb_src).expect("compile cb_src");
+    let mut vm_cb = Vm::new(cb_mod).expect("vm init cb");
+    vm_cb.register_extern("my_native_crate.hypotenuse", |args| {
+        let a = match args.first() {
+            Some(Value::Float(f)) => *f,
+            Some(Value::Int(i)) => *i as f64,
+            _ => return Err("expected flt".to_string()),
+        };
+        let b = match args.get(1) {
+            Some(Value::Float(f)) => *f,
+            Some(Value::Int(i)) => *i as f64,
+            _ => return Err("expected flt".to_string()),
+        };
+        Ok(Value::Float(a.hypot(b)))
+    });
+    vm_cb.run_main().expect("run vm with register_extern");
+    assert_eq!(vm_cb.stdout, vec!["5.0"]);
+
+    // Tier 3 AOT `--cargo` build: verify Cargo.toml + src/main.rs + src/aot_runtime.rs generated & native binary runs
+    let cargo_dir = std::env::temp_dir().join(format!(
+        "prefix_issue12_cargo_{}",
+        std::process::id()
+    ));
+    let out_bin = std::env::temp_dir().join(format!(
+        "prefix_aot_issue12_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cargo_dir);
+    let _ = std::fs::remove_file(&out_bin);
+
+    let opts = prefix_compiler::AotBuildOptions {
+        cargo_mode: true,
+        cargo_dir: Some(cargo_dir.clone()),
+        enable_tls: false,
+        enable_sqlite: false,
+        source_dir: example_path.parent().map(std::path::Path::to_path_buf),
+    };
+    prefix_compiler::build_native_binary_with_options(&m1, &out_bin, None, &opts)
+        .expect("AOT --cargo build issue12");
+
+    assert!(cargo_dir.join("Cargo.toml").is_file(), "Cargo.toml must be generated");
+    assert!(cargo_dir.join("src/main.rs").is_file(), "src/main.rs must be generated");
+    assert!(
+        cargo_dir.join("src/aot_runtime.rs").is_file(),
+        "src/aot_runtime.rs must be generated"
+    );
+
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue12");
+    let _ = std::fs::remove_dir_all(&cargo_dir);
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue12 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        aot_stdout,
+        vec![
+            "5.0",
+            "hello",
+            "32",
+            "30:75",
+            "localhost:8080",
+            "malformed key=value segment: `bad-segment`",
+        ]
+    );
+}
+
+#[cfg(not(any(feature = "tls", feature = "sqlite")))]
+#[test]
+fn issue13_default_zero_dep_clean_errors_vm_and_aot() {
+    let src = r#"
+fn main
+  tls_err = try
+    http.fetch "https://127.0.0.1:443/"
+    "ok"
+  catch e
+    if "TLS" in (str e)
+      "tls_disabled"
+    else
+      str e
+  out tls_err
+
+  db_err = try
+    db.open ":memory:"
+    "ok"
+  catch e
+    if "SQLite" in (str e)
+      "sqlite_disabled"
+    else
+      str e
+  out db_err
+"#;
+    let m = compile(src).expect("compile issue13 zero-dep");
+    verify_module(&m).expect("verify issue13 zero-dep");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init");
+    vm.run_main().expect("vm run");
+    assert_eq!(vm.stdout, vec!["tls_disabled", "sqlite_disabled"]);
+
+    let out_bin =
+        std::env::temp_dir().join(format!("prefix_aot_issue13_nodep_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT pure build");
+    let output = std::process::Command::new(&out_bin).output().expect("run");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT pure zero-dep failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, vec!["tls_disabled", "sqlite_disabled"]);
+}
+
+#[cfg(all(feature = "tls", feature = "sqlite"))]
+#[test]
+fn issue13_https_tls_and_sqlite_vm_and_aot() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let uid = format!(
+        "prefix_issue13_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let work_dir = std::env::temp_dir().join(&uid);
+    std::fs::create_dir_all(&work_dir).expect("mkdir work_dir");
+    let cert_path = work_dir.join("cert.pem");
+    let key_path = work_dir.join("key.pem");
+    let db_path = work_dir.join("test.sqlite");
+
+    // 1. Generate a self-signed TLS certificate for 127.0.0.1 using system openssl
+    let openssl_out = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .output()
+        .expect("run openssl to generate loopback test cert");
+    assert!(
+        openssl_out.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&openssl_out.stderr)
+    );
+
+    // 2. Spawn loopback HTTPS server serving 6 connections (2 per run x {VM, AOT rustc, AOT cargo})
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS test server");
+    let port = listener.local_addr().unwrap().port();
+    let cert_srv = cert_path.to_string_lossy().to_string();
+    let key_srv = key_path.to_string_lossy().to_string();
+    let srv_handle = std::thread::spawn(move || {
+        for _ in 0..6 {
+            let Ok((tcp, _)) = listener.accept() else {
+                break;
+            };
+            let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+            match prefix_compiler::tls_native::TlsStream::accept(tcp, &cert_srv, &key_srv) {
+                Ok(mut tls) => {
+                    let mut buf = [0u8; 2048];
+                    let _ = tls.read(&mut buf);
+                    let body = r#"{"tls":"verified","ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                }
+                Err(_) => {
+                    // Expected when untrusted client rejects self-signed cert during handshake
+                }
+            }
+        }
+    });
+
+    let cert_str = cert_path.to_string_lossy().to_string();
+    let db_str = db_path.to_string_lossy().to_string();
+
+    let src = format!(
+        r#"
+fn main
+  # A. Native HTTPS/TLS via http.fetch
+  resp = http.fetch "https://127.0.0.1:{port}/hello" {{ca_cert: "{cert_str}" timeout_ms: 5000}}
+  out resp.status
+  out resp.ok
+  out resp.json.tls
+
+  # Untrusted self-signed cert must fail verification when ca_cert is omitted
+  untrusted = try
+    http.fetch "https://127.0.0.1:{port}/hello" {{timeout_ms: 5000}}
+    "unexpected_ok"
+  catch e
+    "cert_rejected"
+  out untrusted
+
+  # B. Embedded SQLite: in-memory CRUD + parameterized positional & named queries + BLOB/NULL + transactions
+  conn = db.open ":memory:"
+  defer db.close conn
+  out (type conn == db)
+  tag = match conn
+    db -> "is_db"
+    _ -> "other"
+  out tag
+
+  db.exec conn "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT)"
+  n1 = db.exec conn "INSERT INTO items (name, score, raw, note) VALUES (?, ?, ?, ?)" ["alpha" 9.5 (bytes.hex_dec "deadbeef") none]
+  n2 = db.exec conn "INSERT INTO items (name, score, raw, note) VALUES (:name, :score, :raw, :note)" {{name: "beta" score: 4.25 raw: (bytes.from_str "ok") note: "memo"}}
+  out "${{n1}}:${{n2}}"
+
+  rows = db.query conn "SELECT id, name, score, raw, note FROM items WHERE score > ? ORDER BY id" [4.0]
+  out (len rows)
+  out "${{rows[0].name}}:${{rows[0].score}}:${{bytes.hex_enc rows[0].raw}}:${{rows[0].note}}"
+  out "${{rows[1].name}}:${{rows[1].score}}:${{bytes.to_str rows[1].raw}}:${{rows[1].note}}"
+
+  # Update & Delete returning affected row counts
+  upd = db.exec conn "UPDATE items SET score = ? WHERE name = ?" [10.0 "alpha"]
+  del_n = db.exec conn "DELETE FROM items WHERE name = ?" ["beta"]
+  out "${{upd}}:${{del_n}}"
+
+  # Transactions: ROLLBACK reverts, COMMIT persists
+  db.exec conn "BEGIN"
+  db.exec conn "INSERT INTO items (name, score) VALUES (?, ?)" ["temp_row" 1.0]
+  db.exec conn "ROLLBACK"
+  after_rb = db.query conn "SELECT COUNT(*) AS cnt FROM items"
+  out after_rb[0].cnt
+
+  db.exec conn "BEGIN"
+  db.exec conn "INSERT INTO items (name, score) VALUES (?, ?)" ["committed_row" 7.0]
+  db.exec conn "COMMIT"
+  after_cm = db.query conn "SELECT name FROM items ORDER BY id"
+  out (after_cm | map it.name | join ",")
+
+  # File-backed SQLite persistence check
+  fdb = db.open "{db_str}"
+  db.exec fdb "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)"
+  db.exec fdb "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)" ["greeting" "hello_sqlite"]
+  db.close fdb
+
+  fdb2 = db.open "{db_str}"
+  defer db.close fdb2
+  kv_rows = db.query fdb2 "SELECT v FROM kv WHERE k = :k" {{k: "greeting"}}
+  out kv_rows[0].v
+"#
+    );
+
+    let expected = vec![
+        "200",
+        "true",
+        "verified",
+        "cert_rejected",
+        "true",
+        "is_db",
+        "1:1",
+        "2",
+        "alpha:9.5:deadbeef:none",
+        "beta:4.25:ok:memo",
+        "1:1",
+        "1",
+        "alpha,committed_row",
+        "hello_sqlite",
+    ];
+
+    let m = compile(&src).expect("compile issue13");
+    verify_module(&m).expect("verify issue13");
+
+    // 1. VM run
+    let mut vm = Vm::new(m.clone()).expect("vm init issue13");
+    vm.run_main().expect("vm run issue13");
+    assert_eq!(vm.stdout, expected, "VM issue13 mismatch");
+
+    // 2. AOT single-file rustc run (--tls --sqlite)
+    let out_bin_rustc = work_dir.join("issue13_rustc");
+    let opts_rustc = prefix_compiler::AotBuildOptions {
+        cargo_mode: false,
+        cargo_dir: None,
+        enable_tls: true,
+        enable_sqlite: true,
+        source_dir: None,
+    };
+    prefix_compiler::build_native_binary_with_options(&m, &out_bin_rustc, None, &opts_rustc)
+        .expect("AOT rustc --tls --sqlite build");
+    let out_r = std::process::Command::new(&out_bin_rustc)
+        .output()
+        .expect("run AOT rustc issue13");
+    assert!(
+        out_r.status.success(),
+        "AOT rustc issue13 failed: {}",
+        String::from_utf8_lossy(&out_r.stderr)
+    );
+    let r_stdout: Vec<String> = String::from_utf8_lossy(&out_r.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(r_stdout, expected, "AOT rustc issue13 mismatch");
+
+    // 3. AOT Cargo run (--cargo --tls --sqlite)
+    let out_bin_cargo = work_dir.join("issue13_cargo");
+    let opts_cargo = prefix_compiler::AotBuildOptions {
+        cargo_mode: true,
+        cargo_dir: None,
+        enable_tls: true,
+        enable_sqlite: true,
+        source_dir: None,
+    };
+    prefix_compiler::build_native_binary_with_options(&m, &out_bin_cargo, None, &opts_cargo)
+        .expect("AOT cargo --tls --sqlite build");
+    let out_c = std::process::Command::new(&out_bin_cargo)
+        .output()
+        .expect("run AOT cargo issue13");
+    assert!(
+        out_c.status.success(),
+        "AOT cargo issue13 failed: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    let c_stdout: Vec<String> = String::from_utf8_lossy(&out_c.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(c_stdout, expected, "AOT cargo issue13 mismatch");
+
+    let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
 
 
 

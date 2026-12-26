@@ -65,16 +65,28 @@ pub mod intrinsics;
 pub mod ir;
 pub mod lexer;
 pub mod modules;
+pub mod net_native;
 pub mod opcode;
 pub mod parser;
+pub mod regex_engine;
+#[cfg(feature = "sqlite")]
+pub mod sqlite_native;
+#[cfg(feature = "tls")]
+pub mod tls_native;
 pub mod vocab;
 pub mod vm;
 
-pub use aot::{build_native_binary, emit_rust};
+pub use aot::{
+    AotBuildOptions, build_native_binary, build_native_binary_with_options, emit_rust,
+    emit_rust_with_options,
+};
 pub use compiler::{CompileError, CompileOptions, compile, compile_with_options};
 pub use decoder::{DecodeError, PrefixDecoder, TableBounds, verify_expr, verify_module};
 pub use decompiler::{DecompileError, decompile, decompile_expr};
-pub use ir::{CompiledModule, NumFlag, NumValue, SidecarTables, SourceMap, Span, Token, TypeSchema};
+pub use ir::{
+    CompiledModule, ExternCrate, ExternFn, ExternTable, ExternType, NumFlag, NumValue,
+    SidecarTables, SourceMap, Span, Token, TypeSchema,
+};
 pub use modules::{compile_file, compile_file_with_options};
 pub use opcode::Opcode;
 pub use vocab::{VOCAB_SIZE, VocabId, VocabMask};

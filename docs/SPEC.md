@@ -31,6 +31,22 @@ Integers in `0..=999` encode as a single `SmallInt` token. Negative integers, in
 - `<NUM> <FLOAT_POS|FLOAT_NEG> <ARITY:int_n> i_0... <ARITY:frac_n> f_0...` — integer and fractional base-1000 chunks
 - `<NUM> <EXP_POS|EXP_NEG> ...` — scientific-notation floats
 
+### Table-Overflow Escape (`<EXT>`, Vocab ID `4111`)
+`VOCAB_SIZE = 4,120` and the 520-byte `VocabMask` remain fixed even for programs exceeding the v0.1 direct table ranges (`1,024` user functions, `1,024` strings, `512` keys, `240` user types). IDs inside the direct ranges always emit their single-token fast path; IDs beyond the direct range emit a fixed 4-token `<EXT>` sequence:
+
+```text
+<EXT>  <class: SmallInt(0..=3)>  <hi: SmallInt(0..=65)>  <lo: SmallInt(0..=999)>
+```
+
+| `class` | Sidecar Table | Direct Single-Token Range | `<EXT>` Overflow Range | Resolved ID |
+|---|---|---|---|---|
+| `0` | User function (`#fn`) | `#128`–`#1151` (`1,024` entries) | `#1152`–`#65535` | `hi * 1000 + lo` |
+| `1` | String literal (`S:id`) | `S:0`–`S:1023` (`1,024` entries) | `S:1024`–`S:65535` | `hi * 1000 + lo` |
+| `2` | Field key (`K:id`) | `K:0`–`K:511` (`512` entries) | `K:512`–`K:65535` | `hi * 1000 + lo` |
+| `3` | Type schema (`T:id`) | `T:16`–`T:255` (`240` user entries) | `T:256`–`T:65535` | `hi * 1000 + lo` |
+
+`PrefixDecoder` enforces exact sidecar table bounds during constrained decoding: `<EXT>` is only permitted in a slot when that slot's table overflows its direct range, and `<class>`, `<hi>`, and `<lo>` are masked so only strictly in-bounds overflow IDs can be sampled.
+
 ---
 
 ## 2. Core Instruction Set (64 Opcodes)
@@ -156,7 +172,7 @@ The English DSL uses **2-space indentation** for blocks (no braces or semicolons
     ]
     ```
 - **Declarative HTTP routes:**
-  - `get "/items/:id:int" req`, `post "/items" {name: str} req`, `put`, `del` lower into `#49`–`#52` calls carrying a hoisted `T:id` validator schema that automatically returns `400` (invalid path param) or `422` (missing/mismatched JSON field) before entering the handler closure.
+  - `get "/items/:id:int" req`, `post "/items" {name: str} req`, `put`, `patch`, `del` lower into `#49`–`#52` / `#57` calls carrying a hoisted `T:id` validator schema that automatically returns `400` (invalid path param) or `422` (missing/mismatched JSON field) before entering the handler closure.
 - **Shorthand records & compound assignments:**
   - `{id name done: false}` expands to `{id: id name: name done: false}`.
   - `x += 1`, `obj.k += 1`, `col[i] -= 1` desugar to `<SET>`, `<SET_K>`, `<SET_I>`.
@@ -165,6 +181,17 @@ The English DSL uses **2-space indentation** for blocks (no braces or semicolons
   - `say Hello, $name!` enters raw text mode until EOL and supports `$var` / `${expr}` interpolation.
 - **Multi-file modules (`use` / `pub`):**
   - `use math_ext` loads sibling `math_ext.plang` (relative to the importing file), detects circular imports, and enforces visibility: only `pub fn` and `pub type` declarations are callable/accessible via `math_ext.<sym>`. Private `fn` helpers remain module-local.
+- **Tier 3 AOT native Rust crates (`extern crate` / `extern fn`, 0 new opcodes):**
+  - Declare external Cargo dependencies and typed Rust entry points directly in `.plang`:
+    ```
+    extern crate my_crate {path: "./my_crate"}
+    extern crate serde_json {version: "1.0", features: ["std"]}
+    extern fn my_crate.hypotenuse(a: flt, b: flt) -> flt
+    extern fn my_crate.parse_kv(line: str) -> rec? as "my_crate::parse_kv_line"
+    ```
+  - Supported marshaled types: `int` (`i64`), `flt` (`f64`), `bool`, `str` (`&str` / `String`), `bytes` (`&[u8]` / `Vec<u8>`), `list<int>` (`&[i64]` / `Vec<i64>`), `list<flt>`, `list<str>` / `list`, `rec` (`BTreeMap<String, String>`), `dict` / `dict<str>` (`HashMap<String, String>`), `dict<int>`, `dict<flt>`, `none`, and trailing `?` for `Result<T, E>` (automatically mapped to a catchable `.plang` fault).
+  - Default `prefix-compiler build` stays single-file zero-dependency `rustc -O`; passing `--cargo` (or declaring `extern crate`) generates `Cargo.toml` + `src/main.rs` + `src/aot_runtime.rs` and builds via `cargo build --release`. Pass `--tls`, `--sqlite`, or `--full` to opt into native OpenSSL TLS and embedded SQLite.
+  - In the Tier 2 VM, calling an `extern fn` invokes a host callback registered via `Vm::register_extern(name, cb)` or raises a clean catchable fault if unregistered.
 
 ---
 
@@ -179,6 +206,7 @@ Compiled modules serialize via [`CompiledModule::to_bytes`](../src/ir.rs) into a
 [key table:  varint count, (varint len + UTF-8 bytes)*]
 [type table: varint count, (varint len + UTF-8 bytes, varint fields, (varint key_id, varint type_id)*)*]
 [tokens:     varint count, encoded Token stream...]
+[optional EXTN section (omitted when no externs): "EXTN", crate specs..., extern fn signatures...]
 ```
 
 All integers use unsigned LEB128 varints. For example, the entire 11-endpoint MiniDocDB database server ([`examples/docdb/docdb.plang`](../examples/docdb/docdb.plang)) compiles to **1,901 tokens / 5.3 KB `.plbc`**.

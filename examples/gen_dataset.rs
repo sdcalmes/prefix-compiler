@@ -44,6 +44,8 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "fs/cli/proc: `fs.read`, `fs.write`, `fs.read_bytes`, `fs.write_bytes`, `fs.exists`, `fs.list`, `fs.remove`, `fs.mkdir`, `fs.stat`, `io.stdin`, `io.read_line`, `proc.run`, `proc.exit`; ",
     "http routes `get \"/path/:id:int\" req`, `post`/`put`/`patch`/`del`, `http.use fn req next -> ...`, `http.send 200 body [headers]`, `http.err 400 \"msg\"` (`req.method`, `req.headers`, `req.query`, `req.bytes`); ",
     "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body bytes json}`; ",
+    "raw tcp: `net.tcp_listen host port`, `net.tcp_accept srv [timeout_ms]`, `net.tcp_connect host port [timeout_ms]`, `net.read sock max_bytes [timeout_ms]`, `net.write sock data`, `net.close handle`; ",
+    "regex (`regex` type): `re.compile pat`, `re.match pat_or_re text`, `re.find pat_or_re text` (`{text start end groups}`), `re.find_all pat_or_re text`, `re.replace pat_or_re text repl`; ",
     "concurrency: `task.all`, `task.race`, `task.timeout ms fn -> ...`, `chan.new`/`chan.send`/`chan.recv`/`chan.close` (`chan` type), `atom.new`/`atom.get`/`atom.set`/`atom.swap` (`atom` type); ",
     "json `json.parse`, `json.dump`; env/time `env.get`, `env.args`, `time.now`, `time.sleep`, `time.fmt`; ",
     "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`, `sin`, `cos`, `atan2`, `log`, `exp`, `rand`.\n",
@@ -99,7 +101,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 37;
+const NUM_FAMILIES: usize = 39;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
@@ -139,7 +141,9 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
         33 => gen_math_crypto(rng).into(),
         34 => gen_http_patch_url(rng).into(),
         35 => gen_hash_set(rng).into(),
-        _ => gen_shared_concurrency(rng).into(),
+        36 => gen_shared_concurrency(rng).into(),
+        37 => gen_net_tcp(rng).into(),
+        _ => gen_regex_nfa(rng).into(),
     }
 }
 
@@ -4575,6 +4579,196 @@ fn gen_shared_concurrency(rng: &mut Rng) -> Sample {
                 dsl,
                 test_driver: driver,
                 expected_stdout: vec![ok_val, fallback.to_string()],
+            }
+        }
+    }
+}
+
+fn gen_net_tcp(rng: &mut Rng) -> Sample {
+    match rng.range(0, 2) {
+        0 => {
+            let fname = *rng.pick(&[
+                "tcp_echo",
+                "tcp_roundtrip",
+                "loopback_echo",
+                "ping_tcp",
+                "echo_once",
+            ]);
+            let prefix = *rng.pick(&["echo:", "reply:", "pong:", "ok:", "ack:"]);
+            let word = *rng.pick(&["hello", "ping", "world", "alpha", "beta", "gamma", "delta"]);
+            let num = rng.range(10, 999);
+            let payload = format!("{word}_{num}");
+            let prompt = format!(
+                "Write `fn {fname} msg` that binds a loopback TCP listener on `127.0.0.1` port `0` (`defer net.close srv`), runs server & client concurrently via `task.all` where the server accepts a connection, reads up to 256 bytes, writes `\"{prefix}\"` + received text back, and the client connects to `srv.port`, writes `msg`, reads up to 256 bytes, and returns the decoded string."
+            );
+            let dsl = format!(
+                "fn {fname} msg\n\
+                 \x20\x20srv = net.tcp_listen \"127.0.0.1\" 0\n\
+                 \x20\x20defer net.close srv\n\
+                 \x20\x20port = srv.port\n\
+                 \x20\x20server = fn ->\n\
+                 \x20\x20\x20\x20conn = net.tcp_accept srv 2000\n\
+                 \x20\x20\x20\x20defer net.close conn\n\
+                 \x20\x20\x20\x20raw = net.read conn 256 2000\n\
+                 \x20\x20\x20\x20txt = bytes.to_str raw\n\
+                 \x20\x20\x20\x20net.write conn \"{prefix}$txt\"\n\
+                 \x20\x20client = fn ->\n\
+                 \x20\x20\x20\x20c = net.tcp_connect \"127.0.0.1\" port 2000\n\
+                 \x20\x20\x20\x20defer net.close c\n\
+                 \x20\x20\x20\x20net.write c msg\n\
+                 \x20\x20\x20\x20bytes.to_str (net.read c 256 2000)\n\
+                 \x20\x20res = task.all [server client]\n\
+                 \x20\x20res[1]\n"
+            );
+            let driver = format!("out ({fname} \"{payload}\")\n");
+            Sample {
+                category: "net_tcp",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{prefix}{payload}")],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "accept_with_timeout",
+                "tcp_timeout_guard",
+                "try_accept",
+                "probe_accept",
+            ]);
+            let timeout_ms = rng.irange(15, 45);
+            let fallback = format!(
+                "{}_{}",
+                *rng.pick(&["timeout", "idle", "no_peer", "expired"]),
+                rng.range(1, 999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} ()` that binds a loopback TCP listener on `127.0.0.1` port `0` with `defer net.close srv`, attempts `net.tcp_accept srv {timeout_ms}` inside `try`/`catch e`, and returns `\"{fallback}\"` when the accept times out."
+            );
+            let dsl = format!(
+                "fn {fname}\n\
+                 \x20\x20srv = net.tcp_listen \"127.0.0.1\" 0\n\
+                 \x20\x20defer net.close srv\n\
+                 \x20\x20try\n\
+                 \x20\x20\x20\x20c = net.tcp_accept srv {timeout_ms}\n\
+                 \x20\x20\x20\x20net.close c\n\
+                 \x20\x20\x20\x20\"connected\"\n\
+                 \x20\x20catch e\n\
+                 \x20\x20\x20\x20\"{fallback}\"\n"
+            );
+            let driver = format!("out {fname}()\n");
+            Sample {
+                category: "net_tcp",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![fallback],
+            }
+        }
+    }
+}
+
+fn gen_regex_nfa(rng: &mut Rng) -> Sample {
+    match rng.range(0, 3) {
+        0 => {
+            let fname = *rng.pick(&[
+                "extract_nums",
+                "find_numbers",
+                "scan_ints",
+                "parse_digits",
+                "collect_nums",
+            ]);
+            let a = rng.range(10, 99);
+            let b = rng.range(100, 999);
+            let c = rng.range(1, 9);
+            let tag = *rng.pick(&["id", "code", "item", "val", "num"]);
+            let prompt = format!(
+                "Write `fn {fname} text` that compiles `re.compile \"\\\\d+\"`, finds all matches in `text` via `re.find_all`, and returns the list of matched integer values."
+            );
+            let dsl = format!(
+                "fn {fname} text\n\
+                 \x20\x20rx = re.compile \"\\\\d+\"\n\
+                 \x20\x20re.find_all rx text | map int it.text\n"
+            );
+            let driver = format!("out ({fname} \"{tag}={a}, next={b}, last={c}\")\n");
+            Sample {
+                category: "regex_nfa",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("[{a}, {b}, {c}]")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "parse_pair",
+                "split_kv_re",
+                "extract_kv",
+                "match_kv",
+                "read_tag",
+            ]);
+            let k = *rng.pick(&["host", "user", "mode", "role", "env"]);
+            let v = format!(
+                "{}_{}",
+                *rng.pick(&["prod", "dev", "stage", "local", "edge"]),
+                rng.range(1, 99)
+            );
+            let prompt = format!(
+                "Write `fn {fname} s` that uses `re.find \"(\\\\w+)=(\\\\w+)\" s` and returns `\"${{m.groups[0]}}:${{m.groups[1]}}\"` if matched, or `\"none\"` otherwise."
+            );
+            let dsl = format!(
+                "fn {fname} s\n\
+                 \x20\x20m = re.find \"(\\\\w+)=(\\\\w+)\" s\n\
+                 \x20\x20if m == none\n\
+                 \x20\x20\x20\x20ret \"none\"\n\
+                 \x20\x20\"${{m.groups[0]}}:${{m.groups[1]}}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} \"[{k}={v}]\")\nout ({fname} \"no_equals_here\")\n"
+            );
+            Sample {
+                category: "regex_nfa",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{k}:{v}"), "none".to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "redact_digits",
+                "mask_numbers",
+                "scrub_nums",
+                "hide_digits",
+            ]);
+            let mask = *rng.pick(&["#", "*", "X", "?"]);
+            let n1 = rng.range(100, 999);
+            let n2 = rng.range(10, 99);
+            let w = *rng.pick(&["order", "ticket", "acct", "ref", "case"]);
+            let prompt = format!(
+                "Write `fn {fname} s` that uses `re.replace \"\\\\d+\" s \"{mask}\"` to replace all digit runs with `\"{mask}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} s\n\
+                 \x20\x20re.replace \"\\\\d+\" s \"{mask}\"\n"
+            );
+            let driver = format!("out ({fname} \"{w}-{n1}-{n2}\")\n");
+            Sample {
+                category: "regex_nfa",
+                difficulty: "easy",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{w}-{mask}-{mask}")],
             }
         }
     }

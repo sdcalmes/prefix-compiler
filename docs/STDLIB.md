@@ -24,6 +24,8 @@ User-defined `type` schemas start at `T:16`. Built-in types can be used in `type
 | `T:11` | `set` | — | Insertion-ordered hash set (`set()` / `set xs`) |
 | `T:12` | `chan` | — | Thread-safe bounded/unbounded MPMC channel (`chan.new`) |
 | `T:13` | `atom` | — | Thread-safe mutex-backed shared reference (`atom.new`) |
+| `T:14` | `regex` | — | Compiled Thompson NFA regular expression (`re.compile`) |
+| `T:15` | `db` | — | Embedded SQLite database connection handle (`db.open`) |
 
 ---
 
@@ -35,7 +37,7 @@ User-defined `type` schemas start at `T:16`. Built-in types can be used in `type
 | `#1` | `float` | `float x` | Convert `int`, `flt`, `bool`, or numeric `str` to `flt`; returns `none` on invalid string |
 | `#2` | `str` | `str x` | Format any value as a UTF-8 string (zero-alloc fast path if already `str`) |
 | `#3` | `bool` | `bool x` | Truthiness conversion (`none`, `false`, `0`, `0.0`, `""`, `[]`, empty `bytes`/`dict`/`set` are falsy) |
-| `#4` | `type` | `type x` | Return runtime type ref (`int`, `flt`, `str`, `bool`, `none`, `list`, `rec`, `dict`, `fn`, `bytes`, `set`, `chan`, `atom`) |
+| `#4` | `type` | `type x` | Return runtime type ref (`int`, `flt`, `str`, `bool`, `none`, `list`, `rec`, `dict`, `fn`, `bytes`, `set`, `chan`, `atom`, `regex`, `db`) |
 | `#5` | `abs` | `abs x` | Absolute value of `int` or `flt` |
 | `#6` | `min` | `min(a, b)` / `min xs` | Minimum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
 | `#7` | `max` | `max(a, b)` / `max xs` | Maximum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
@@ -77,7 +79,7 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 
 ---
 
-## `#32`–`#47` — Strings
+## `#32`–`#47` — Strings & Raw TCP I/O
 
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
@@ -94,10 +96,13 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#42` | `chr` | `chr code` | Convert Unicode scalar `int` to a 1-char UTF-8 string |
 | `#43` | `ord` | `ord s` | Return Unicode codepoint `int` of first char in `s`, or `none` if empty |
 | `#44` | `str.lines` | `s \| str.lines` | Split string into lines stripping `\r\n` and `\n` |
+| `#45` | `net.read` | `net.read sock max_bytes [timeout_ms]` | Read up to `max_bytes` from TCP stream into `bytes` (empty `bytes` on EOF; catchable fault on timeout; cooperative `task.race` cancellation) |
+| `#46` | `net.write` | `net.write sock data` | Write `bytes` or UTF-8 `str` to TCP stream, returning bytes written (`int`) |
+| `#47` | `net.close` | `net.close handle` | Shut down and close a TCP stream or listener (safe to call from `defer` and idempotent) |
 
 ---
 
-## `#48`–`#63` — HTTP Server, Middleware, Client & URL (`http`, `url`)
+## `#48`–`#63` — HTTP Server, Middleware, Client, URL & Raw TCP (`http`, `url`, `net`)
 
 ### Server & Middleware (`#48`–`#55`, `#57`–`#58`)
 | ID | Name | Signature | Behavior |
@@ -116,12 +121,15 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 **Request record passed to route handlers & middleware (`req`):**
 - `req.method` (`str`, e.g. `"GET"`, `"PATCH"`), `req.path` (`str`, path without query string), `req.query` (`str`, raw query string after `?`), `req.headers` (`dict` with lowercase header names), `req.params` (`rec` of typed path params), `req.body` (`str`), `req.bytes` (`bytes` lossless raw body), `req.json` (parsed JSON value or `none`).
 
-### Client & URL Encoding (`#56`, `#59`–`#60`)
+### Client, URL Encoding & Raw TCP Sockets (`#56`, `#59`–`#63`)
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
-| `#56` | `http.fetch` | `http.fetch url` / `http.fetch url opts` | Real zero-dependency HTTP/1.1 TCP client (supports `Content-Length`, `Transfer-Encoding: chunked`, custom headers, JSON/binary `bytes` bodies, timeouts) |
+| `#56` | `http.fetch` | `http.fetch url` / `http.fetch url opts` | HTTP/1.1 TCP client with optional native HTTPS/TLS (`--features tls` / `--tls`); supports `Content-Length`, `Transfer-Encoding: chunked`, custom headers, JSON/binary `bytes` bodies, timeouts |
 | `#59` | `url.encode` | `url.encode s` | RFC 3986 percent-encode UTF-8 string (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~` unescaped) |
 | `#60` | `url.decode` | `url.decode s` | Percent-decode string (`+` decoded as space; `fail` on malformed `%XX` or invalid UTF-8) |
+| `#61` | `net.tcp_connect` | `net.tcp_connect host port [timeout_ms]` | Open outbound TCP stream (`host` + `port`, optional connect timeout; supports `.local_addr`, `.peer_addr`, `.port`) |
+| `#62` | `net.tcp_listen` | `net.tcp_listen host port` | Bind TCP listener (`port == 0` picks ephemeral OS port exposed via `srv.port` and `srv.addr`) |
+| `#63` | `net.tcp_accept` | `net.tcp_accept listener [timeout_ms]` | Accept incoming TCP connection (respects timeout and cooperative `task.race` cancellation; handles share safely across `task.all`/`task.race` threads) |
 
 **`opts` record fields for `http.fetch` (all optional):**
 - `method`: `"GET"` (default), `"POST"`, `"PUT"`, `"DELETE"`, `"PATCH"`, `"HEAD"`
@@ -129,6 +137,8 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 - `json`: any value — auto-serialized via `json.dump` with `Content-Type: application/json`
 - `body`: raw UTF-8 `str` or `bytes` body (`bytes` sets `Content-Type: application/octet-stream` if unset)
 - `timeout_ms`: integer read/connect timeout in milliseconds (raises a catchable `fail` fault on timeout)
+- `ca_cert`: path to PEM CA certificate bundle for verifying custom/loopback `https://` endpoints (when TLS is enabled)
+- `insecure`: boolean (`true` disables TLS certificate verification for testing; defaults to `false`, full hostname/IP + CA verification)
 
 **Response record returned by `http.fetch`:**
 - `{status: int, ok: bool, headers: dict, body: str, bytes: bytes, json: any}`
@@ -161,14 +171,14 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 
 ---
 
-## `#80`–`#95` — Structured & Shared Concurrency (`task`, `chan`, `atom`)
+## `#80`–`#95` — Concurrency (`task`, `chan`, `atom`) & Thompson NFA Regex (`re`)
 
 All concurrency primitives execute on **real OS threads** (`std::thread::scope`) across both the Tier 2 VM and Tier 3 AOT native binaries, with zero `unsafe` and scoped lifetimes (no detached thread leaks). `chan` (`T:12`) and `atom` (`T:13`) share their underlying `Arc` across spawned workers.
 
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
 | `#80` | `task.all` | `task.all [fn -> e0, fn -> e1, ...]` | Run all zero-arg closures in parallel; return list of results in input order; propagate first fault if any branch fails |
-| `#81` | `task.race` | `task.race [fn -> e0, fn -> e1, ...]` | Run all zero-arg closures in parallel; return the first branch to complete and signal cooperative cancellation to slower branches (`time.sleep`, loops, `chan` ops wake promptly) |
+| `#81` | `task.race` | `task.race [fn -> e0, fn -> e1, ...]` | Run all zero-arg closures in parallel; return the first branch to complete and signal cooperative cancellation to slower branches (`time.sleep`, loops, `chan`, `net.*` ops wake promptly) |
 | `#82` | `task.timeout` | `task.timeout ms fn -> ...` | Run closure with deadline `ms` milliseconds; throw catchable `"task.timeout"` fault and cancel worker if deadline expires |
 | `#83` | `chan.new` | `chan.new()` / `chan.new cap` | Create unbounded (`cap` omitted or `0`) or bounded (`cap > 0`) thread-safe MPMC channel (`chan`) |
 | `#84` | `chan.send` | `chan.send ch val` | Send value into channel (blocks if bounded & full; respects cancellation); returns `true` on success or `false` if closed |
@@ -178,6 +188,13 @@ All concurrency primitives execute on **real OS threads** (`std::thread::scope`)
 | `#88` | `atom.get` | `atom.get a` | Read current value stored in `a` |
 | `#89` | `atom.set` | `atom.set a val` | Replace value stored in `a` and return `val` |
 | `#90` | `atom.swap` | `atom.swap a fn old -> new` | Atomically read `old`, compute `new = f(old)` under lock, store `new`, and return `new` (zero lost updates across threads) |
+| `#91` | `re.compile` | `re.compile pattern` | Compile pattern into a linear-time `O(N * M)` Thompson NFA `regex` (`T:14`) handle (`fail` on syntax error) |
+| `#92` | `re.match` | `re.match pat_or_re text` | Return `true` if pattern (or compiled `regex`) matches anywhere in `text` |
+| `#93` | `re.find` | `re.find pat_or_re text` | Return first match `{text: str, start: int, end: int, groups: list}` (UTF-8 char offsets; `groups[0..]` = capture groups `(...)` or `none`), or `none` |
+| `#94` | `re.find_all` | `re.find_all pat_or_re text` | Return list of all non-overlapping `{text, start, end, groups}` match records |
+| `#95` | `re.replace` | `re.replace pat_or_re text repl` | Replace all non-overlapping matches in `text` with `repl` (supports `$0`, `$1`..`$9`, `${n}`, and `$$`) |
+
+**Regex engine features (`re.*`):** zero external dependencies, guaranteed linear `O(N * M)` Pike VM (ReDoS-proof on patterns like `(a+)+b`); supports literals, `.`, `[...]` / `[^...]`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`, `*`/`+`/`?`/`{m,n}` (greedy & lazy), `|`, `(...)` capturing and `(?:...)` non-capturing groups, `^`, `$`, `\b`/`\B`.
 
 > **Syntax note:** Inside `[...]`, separate juxtaposed closure elements with commas (`task.all [fn -> a, fn -> b]`), or bind multi-line closures to local variables before passing them in (`task.all [prod cons]`).
 
@@ -217,3 +234,16 @@ All concurrency primitives execute on **real OS threads** (`std::thread::scope`)
 | `#123` | `set.union` | `set.union a b` | Return new `set` with all elements from `a` and `b` |
 | `#124` | `set.inter` | `set.inter a b` | Return new `set` with elements present in both `a` and `b` |
 | `#125` | `set.diff` | `set.diff a b` | Return new `set` with elements in `a` that are not in `b` |
+
+---
+
+## Optional Embedded SQLite (`db.*`, `T:15` = `db`)
+
+Enabled via `--features sqlite` (or `--features full`) in the VM and `--sqlite` (or `--full`) in `prefix-compiler build`. In default zero-dependency builds, calling `db.*` raises a clean catchable fault without linking `libsqlite3`.
+
+| Name | Signature | Behavior |
+|---|---|---|
+| `db.open` | `db.open path` | Open SQLite database file or `":memory:"` and return `db` (`T:15`) handle (supports `defer db.close conn` and thread-safe sharing) |
+| `db.exec` | `db.exec conn sql [params]` | Execute DDL/DML/transaction statement(s) (`BEGIN`, `COMMIT`, `ROLLBACK`, `INSERT`, `UPDATE`, `DELETE`) with optional positional `[...]` or named `{...}` / `dict{...}` params; returns affected row count (`int`) |
+| `db.query` | `db.query conn sql [params]` | Execute parameterized `SELECT` query; returns `list` of `rec` rows (`[{col: val, ...}]`) preserving SQLite types (`int`, `flt`, `str`, `bytes` BLOB, `none` NULL) |
+| `db.close` | `db.close conn` | Explicitly close SQLite connection (idempotent; safe in `defer`) |

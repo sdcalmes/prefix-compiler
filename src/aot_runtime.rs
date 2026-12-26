@@ -1,7 +1,7 @@
-#![allow(unused, dead_code, unused_variables, unused_mut, unused_parens, unreachable_code, clippy::all)]
+#![allow(unused, dead_code, unused_variables, unused_mut, unused_parens, unreachable_code, unexpected_cfgs, clippy::all)]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -26,7 +26,23 @@ const TYPE_BYTES: u16 = 10;
 const TYPE_SET: u16 = 11;
 const TYPE_CHAN: u16 = 12;
 const TYPE_ATOM: u16 = 13;
+const TYPE_REGEX: u16 = 14;
+const TYPE_DB: u16 = 15;
 const FIRST_USER_TYPE_ID: u16 = 16;
+
+#[cfg(not(any(plang_sqlite, feature = "plang_sqlite")))]
+#[derive(Clone)]
+struct SharedDb;
+#[cfg(not(any(plang_sqlite, feature = "plang_sqlite")))]
+impl SharedDb {
+    fn ptr_eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+#[cfg(any(plang_sqlite, feature = "plang_sqlite"))]
+use sqlite_native::{DbParams, DbVal, SharedDb};
+use net_native::{NetErr, SharedTcpListener, SharedTcpStream, tcp_connect};
+use regex_engine::{CompiledRegex, RegexMatch};
 
 // =============================================================================
 // Fast Zero-Dependency FxHashMap & O(1) OrderedDict
@@ -472,6 +488,10 @@ enum Val {
     Set(Rc<RefCell<OrderedSet>>),
     Chan(SharedChan),
     Atom(SharedAtom),
+    TcpStream(SharedTcpStream),
+    TcpListener(SharedTcpListener),
+    Regex(Arc<CompiledRegex>),
+    Db(SharedDb),
     Range(i64, i64),
     FnRef(u16),
     Closure(Rc<AotClosure>),
@@ -505,7 +525,15 @@ impl Val {
             Val::Dict(d) => !d.borrow().is_empty(),
             Val::Set(s) => !s.borrow().is_empty(),
             Val::Range(a, b) => a < b,
-            Val::Chan(_) | Val::Atom(_) | Val::FnRef(_) | Val::Closure(_) | Val::TypeRef(_) => true,
+            Val::Chan(_)
+            | Val::Atom(_)
+            | Val::TcpStream(_)
+            | Val::TcpListener(_)
+            | Val::Regex(_)
+            | Val::Db(_)
+            | Val::FnRef(_)
+            | Val::Closure(_)
+            | Val::TypeRef(_) => true,
         }
     }
 
@@ -523,8 +551,10 @@ impl Val {
             Val::Set(_) => TYPE_SET,
             Val::Chan(_) => TYPE_CHAN,
             Val::Atom(_) => TYPE_ATOM,
+            Val::Regex(_) => TYPE_REGEX,
+            Val::Db(_) => TYPE_DB,
             Val::FnRef(_) | Val::Closure(_) => TYPE_FN,
-            Val::TypeRef(_) => TYPE_ANY,
+            Val::TcpStream(_) | Val::TcpListener(_) | Val::TypeRef(_) => TYPE_ANY,
         }
     }
 
@@ -644,6 +674,10 @@ impl Val {
             (Val::Bytes(a), Val::Bytes(b)) => Rc::ptr_eq(a, b) || *a.borrow() == *b.borrow(),
             (Val::Chan(a), Val::Chan(b)) => Arc::ptr_eq(&a.inner, &b.inner),
             (Val::Atom(a), Val::Atom(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (Val::TcpStream(a), Val::TcpStream(b)) => a.ptr_eq(b),
+            (Val::TcpListener(a), Val::TcpListener(b)) => a.ptr_eq(b),
+            (Val::Regex(a), Val::Regex(b)) => a.pattern == b.pattern,
+            (Val::Db(a), Val::Db(b)) => a.ptr_eq(b),
             (Val::Range(a1, b1), Val::Range(a2, b2)) => a1 == a2 && b1 == b2,
             (Val::FnRef(a), Val::FnRef(b)) => a == b,
             (Val::TypeRef(a), Val::TypeRef(b)) => a == b,
@@ -837,6 +871,10 @@ impl Val {
             }
             Val::Chan(_) => "<chan>".to_string(),
             Val::Atom(_) => "<atom>".to_string(),
+            Val::TcpStream(_) => "<tcp:stream>".to_string(),
+            Val::TcpListener(_) => "<tcp:listener>".to_string(),
+            Val::Regex(r) => format!("<regex:/{}/>", r.pattern),
+            Val::Db(_) => "<db:sqlite>".to_string(),
             Val::Range(a, b) => format!("{a}..{b}"),
             Val::FnRef(id) => format!("#{id}"),
             Val::Closure(_) => "<fn>".to_string(),
@@ -1041,6 +1079,8 @@ impl Rt {
             TYPE_SET => "set",
             TYPE_CHAN => "chan",
             TYPE_ATOM => "atom",
+            TYPE_REGEX => "regex",
+            TYPE_DB => "db",
             u if u >= FIRST_USER_TYPE_ID => self
                 .types
                 .get((u - FIRST_USER_TYPE_ID) as usize)
@@ -1902,6 +1942,32 @@ fn rt_get_k(obj: &Val, kid: u16) -> Res {
                 .unwrap_or(Val::None);
             Ok(v)
         }
+        Val::TcpListener(l) => {
+            let kname = KEYS.get(kid as usize).copied().unwrap_or("");
+            Ok(match kname {
+                "port" => l.local_port().map(Val::Int).unwrap_or(Val::None),
+                "addr" | "local_addr" => l
+                    .local_addr()
+                    .map(|s| Val::Str(Rc::from(s)))
+                    .unwrap_or(Val::None),
+                _ => Val::None,
+            })
+        }
+        Val::TcpStream(s) => {
+            let kname = KEYS.get(kid as usize).copied().unwrap_or("");
+            Ok(match kname {
+                "port" => s.local_port().map(Val::Int).unwrap_or(Val::None),
+                "addr" | "local_addr" => s
+                    .local_addr()
+                    .map(|a| Val::Str(Rc::from(a)))
+                    .unwrap_or(Val::None),
+                "peer_addr" => s
+                    .peer_addr()
+                    .map(|a| Val::Str(Rc::from(a)))
+                    .unwrap_or(Val::None),
+                _ => Val::None,
+            })
+        }
         _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
     }
 }
@@ -1915,6 +1981,32 @@ fn rt_opt_get(obj: &Val, kid: u16) -> Val {
             .find(|(k, _)| *k == kid)
             .map(|(_, v)| v.clone())
             .unwrap_or(Val::None),
+        Val::TcpListener(l) => {
+            let kname = KEYS.get(kid as usize).copied().unwrap_or("");
+            match kname {
+                "port" => l.local_port().map(Val::Int).unwrap_or(Val::None),
+                "addr" | "local_addr" => l
+                    .local_addr()
+                    .map(|s| Val::Str(Rc::from(s)))
+                    .unwrap_or(Val::None),
+                _ => Val::None,
+            }
+        }
+        Val::TcpStream(s) => {
+            let kname = KEYS.get(kid as usize).copied().unwrap_or("");
+            match kname {
+                "port" => s.local_port().map(Val::Int).unwrap_or(Val::None),
+                "addr" | "local_addr" => s
+                    .local_addr()
+                    .map(|a| Val::Str(Rc::from(a)))
+                    .unwrap_or(Val::None),
+                "peer_addr" => s
+                    .peer_addr()
+                    .map(|a| Val::Str(Rc::from(a)))
+                    .unwrap_or(Val::None),
+                _ => Val::None,
+            }
+        }
         _ => Val::None,
     }
 }
@@ -2323,6 +2415,8 @@ fn rt_match_type(rt: &Rt, val: &Val, tid: u16) -> bool {
         TYPE_SET => matches!(val, Val::Set(_)),
         TYPE_CHAN => matches!(val, Val::Chan(_)),
         TYPE_ATOM => matches!(val, Val::Atom(_)),
+        TYPE_REGEX => matches!(val, Val::Regex(_)),
+        TYPE_DB => matches!(val, Val::Db(_)),
         u if u >= FIRST_USER_TYPE_ID => {
             let Some(schema) = rt.types.get((u - FIRST_USER_TYPE_ID) as usize) else {
                 return false;
@@ -2958,6 +3052,69 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             let items: Vec<Val> = s.lines().map(|l| Val::Str(Rc::from(l))).collect();
             Ok(Val::List(Rc::new(RefCell::new(items))))
         }
+        // #45 net.read(sock, max_bytes, timeout_ms?) -> bytes
+        45 => {
+            let sock = match args.first() {
+                Some(Val::TcpStream(s)) => s.clone(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "net.read expects a TCP socket handle",
+                    ))));
+                }
+            };
+            let max_bytes = match args.get(1) {
+                Some(v) => as_i64(v)?.max(0) as usize,
+                None => 4096,
+            };
+            let timeout_ms = match args.get(2) {
+                Some(Val::None) | None => None,
+                Some(v) => Some(as_i64(v)?.max(1) as u64),
+            };
+            match sock.read(max_bytes, timeout_ms, rt.cancel.as_deref()) {
+                Ok(buf) => Ok(Val::Bytes(Rc::new(RefCell::new(buf)))),
+                Err(NetErr::Cancelled) => Err(Sig::Cancelled),
+                Err(NetErr::Failed(msg)) => Err(Sig::Throw(Val::Str(Rc::from(msg)))),
+            }
+        }
+        // #46 net.write(sock, data) -> bytes written (int)
+        46 => {
+            let sock = match args.first() {
+                Some(Val::TcpStream(s)) => s.clone(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "net.write expects a TCP socket handle",
+                    ))));
+                }
+            };
+            let data: Vec<u8> = match args.get(1) {
+                Some(Val::Bytes(b)) => b.borrow().clone(),
+                Some(Val::Str(s)) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "net.write expects bytes or str data",
+                    ))));
+                }
+            };
+            match sock.write(&data, rt.cancel.as_deref()) {
+                Ok(n) => Ok(Val::Int(n as i64)),
+                Err(NetErr::Cancelled) => Err(Sig::Cancelled),
+                Err(NetErr::Failed(msg)) => Err(Sig::Throw(Val::Str(Rc::from(msg)))),
+            }
+        }
+        // #47 net.close(sock_or_listener) -> none
+        47 => match args.first() {
+            Some(Val::TcpStream(s)) => {
+                s.close();
+                Ok(Val::None)
+            }
+            Some(Val::TcpListener(l)) => {
+                l.close();
+                Ok(Val::None)
+            }
+            _ => Err(Sig::Throw(Val::Str(Rc::from(
+                "net.close expects a TCP socket or listener handle",
+            )))),
+        },
         // #48 http.app
         48 => {
             let k = rt.intern_key("routes");
@@ -3059,6 +3216,60 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
         60 => url_decode(as_str(args.first())?)
             .map(|dec| Val::Str(Rc::from(dec)))
             .map_err(|e| Sig::Throw(Val::Str(Rc::from(e)))),
+        // #61 net.tcp_connect(host, port, timeout_ms?)
+        61 => {
+            let host = as_str(args.first())?.to_string();
+            let port_i = as_i64(args.get(1).unwrap_or(&Val::None))?;
+            let port = u16::try_from(port_i).map_err(|_| {
+                Sig::Throw(Val::Str(Rc::from(format!(
+                    "net.tcp_connect: invalid port {port_i}"
+                ))))
+            })?;
+            let timeout_ms = match args.get(2) {
+                Some(Val::None) | None => None,
+                Some(v) => Some(as_i64(v)?.max(1) as u64),
+            };
+            match tcp_connect(&host, port, timeout_ms, rt.cancel.as_deref()) {
+                Ok(sock) => Ok(Val::TcpStream(sock)),
+                Err(NetErr::Cancelled) => Err(Sig::Cancelled),
+                Err(NetErr::Failed(msg)) => Err(Sig::Throw(Val::Str(Rc::from(msg)))),
+            }
+        }
+        // #62 net.tcp_listen(host, port)
+        62 => {
+            let host = as_str(args.first())?.to_string();
+            let port_i = as_i64(args.get(1).unwrap_or(&Val::None))?;
+            let port = u16::try_from(port_i).map_err(|_| {
+                Sig::Throw(Val::Str(Rc::from(format!(
+                    "net.tcp_listen: invalid port {port_i}"
+                ))))
+            })?;
+            match SharedTcpListener::listen(&host, port) {
+                Ok(l) => Ok(Val::TcpListener(l)),
+                Err(NetErr::Cancelled) => Err(Sig::Cancelled),
+                Err(NetErr::Failed(msg)) => Err(Sig::Throw(Val::Str(Rc::from(msg)))),
+            }
+        }
+        // #63 net.tcp_accept(listener, timeout_ms?)
+        63 => {
+            let listener = match args.first() {
+                Some(Val::TcpListener(l)) => l.clone(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "net.tcp_accept expects a TCP listener handle",
+                    ))));
+                }
+            };
+            let timeout_ms = match args.get(1) {
+                Some(Val::None) | None => None,
+                Some(v) => Some(as_i64(v)?.max(1) as u64),
+            };
+            match listener.accept(timeout_ms, rt.cancel.as_deref()) {
+                Ok(sock) => Ok(Val::TcpStream(sock)),
+                Err(NetErr::Cancelled) => Err(Sig::Cancelled),
+                Err(NetErr::Failed(msg)) => Err(Sig::Throw(Val::Str(Rc::from(msg)))),
+            }
+        }
         // #64 json.parse
         64 => {
             let s = as_str(args.first())?.to_string();
@@ -3523,6 +3734,86 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             }
             _ => Err(Sig::Err("atom.swap expects (atom, fn)".to_string())),
         },
+        // #91 re.compile(pattern) -> regex (T:14)
+        91 => {
+            let pat = as_str(args.first())?;
+            CompiledRegex::compile(pat)
+                .map(|r| Val::Regex(Arc::new(r)))
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))
+        }
+        // #92 re.match(pat_or_re, text) -> bool
+        92 => {
+            let re = match args.first() {
+                Some(Val::Regex(r)) => Arc::clone(r),
+                Some(Val::Str(p)) => Arc::new(
+                    CompiledRegex::compile(p).map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?,
+                ),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "re.match expects (regex_or_str, text)",
+                    ))));
+                }
+            };
+            let text = as_str(args.get(1))?;
+            Ok(Val::Bool(re.is_match(text)))
+        }
+        // #93 re.find(pat_or_re, text) -> {text, start, end, groups} or none
+        93 => {
+            let re = match args.first() {
+                Some(Val::Regex(r)) => Arc::clone(r),
+                Some(Val::Str(p)) => Arc::new(
+                    CompiledRegex::compile(p).map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?,
+                ),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "re.find expects (regex_or_str, text)",
+                    ))));
+                }
+            };
+            let text = as_str(args.get(1))?;
+            match re.find(text) {
+                Some(m) => Ok(regex_match_to_val(rt, m)),
+                None => Ok(Val::None),
+            }
+        }
+        // #94 re.find_all(pat_or_re, text) -> list of {text, start, end, groups}
+        94 => {
+            let re = match args.first() {
+                Some(Val::Regex(r)) => Arc::clone(r),
+                Some(Val::Str(p)) => Arc::new(
+                    CompiledRegex::compile(p).map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?,
+                ),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "re.find_all expects (regex_or_str, text)",
+                    ))));
+                }
+            };
+            let text = as_str(args.get(1))?;
+            let matches: Vec<Val> = re
+                .find_all(text)
+                .into_iter()
+                .map(|m| regex_match_to_val(rt, m))
+                .collect();
+            Ok(Val::List(Rc::new(RefCell::new(matches))))
+        }
+        // #95 re.replace(pat_or_re, text, replacement) -> str
+        95 => {
+            let re = match args.first() {
+                Some(Val::Regex(r)) => Arc::clone(r),
+                Some(Val::Str(p)) => Arc::new(
+                    CompiledRegex::compile(p).map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?,
+                ),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "re.replace expects (regex_or_str, text, replacement)",
+                    ))));
+                }
+            };
+            let text = as_str(args.get(1))?;
+            let repl = as_str(args.get(2))?;
+            Ok(Val::Str(Rc::from(re.replace_all(text, repl))))
+        }
         // #96 copy
         96 => Ok(args.first().map(Val::deep_copy).unwrap_or(Val::None)),
         // #97 merge
@@ -4100,7 +4391,12 @@ fn dump_json_inner(val: &Val, rt: &Rt, seen: &mut Vec<usize>) -> String {
             seen.pop();
             format!("{{{}}}", parts.join(","))
         }
-        Val::Chan(_) | Val::Atom(_) => "null".to_string(),
+        Val::Chan(_)
+        | Val::Atom(_)
+        | Val::TcpStream(_)
+        | Val::TcpListener(_)
+        | Val::Regex(_)
+        | Val::Db(_) => "null".to_string(),
         other => escape_json_str(&other.format_rt(rt)),
     }
 }
@@ -4343,6 +4639,10 @@ enum SendVal {
     Set(Vec<SendVal>),
     Chan(SharedChan),
     Atom(SharedAtom),
+    TcpStream(SharedTcpStream),
+    TcpListener(SharedTcpListener),
+    Regex(Arc<CompiledRegex>),
+    Db(SharedDb),
     Range(i64, i64),
     FnRef(u16),
     TypeRef(u16),
@@ -4373,6 +4673,10 @@ fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal>
         Val::Bytes(b) => SendVal::Bytes(b.borrow().clone()),
         Val::Chan(c) => SendVal::Chan(c.clone()),
         Val::Atom(a) => SendVal::Atom(a.clone()),
+        Val::TcpStream(s) => SendVal::TcpStream(s.clone()),
+        Val::TcpListener(l) => SendVal::TcpListener(l.clone()),
+        Val::Regex(r) => SendVal::Regex(Arc::clone(r)),
+        Val::Db(d) => SendVal::Db(d.clone()),
         Val::Range(a, b) => SendVal::Range(*a, *b),
         Val::FnRef(id) => SendVal::FnRef(*id),
         Val::TypeRef(tid) => SendVal::TypeRef(*tid),
@@ -4470,6 +4774,10 @@ fn from_send_val(rt: &mut Rt, sv: SendVal) -> Val {
         SendVal::Bytes(b) => Val::Bytes(Rc::new(RefCell::new(b))),
         SendVal::Chan(c) => Val::Chan(c),
         SendVal::Atom(a) => Val::Atom(a),
+        SendVal::TcpStream(s) => Val::TcpStream(s),
+        SendVal::TcpListener(l) => Val::TcpListener(l),
+        SendVal::Regex(r) => Val::Regex(r),
+        SendVal::Db(d) => Val::Db(d),
         SendVal::Range(a, b) => Val::Range(a, b),
         SendVal::FnRef(id) => Val::FnRef(id),
         SendVal::TypeRef(tid) => Val::TypeRef(tid),
@@ -4552,6 +4860,8 @@ struct HttpFetchReq {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     timeout_ms: u64,
+    ca_cert: Option<String>,
+    insecure: bool,
 }
 
 struct HttpFetchResp {
@@ -4574,6 +4884,8 @@ impl Rt {
         let mut auto_json_ct = false;
         let mut auto_bin_ct = false;
         let mut timeout_ms: u64 = 10_000;
+        let mut ca_cert: Option<String> = None;
+        let mut insecure = false;
 
         if let Some(opt_val) = opts {
             let get_opt = |rt_ref: &Rt, name: &str| -> Option<Val> {
@@ -4595,6 +4907,12 @@ impl Rt {
             }
             if let Some(Val::Int(t)) = get_opt(self, "timeout_ms") {
                 timeout_ms = t.max(1) as u64;
+            }
+            if let Some(Val::Str(ca)) = get_opt(self, "ca_cert") {
+                ca_cert = Some(ca.to_string());
+            }
+            if let Some(Val::Bool(ins)) = get_opt(self, "insecure") {
+                insecure = ins;
             }
             if let Some(hdrs) = get_opt(self, "headers") {
                 match hdrs {
@@ -4654,6 +4972,8 @@ impl Rt {
             headers,
             body,
             timeout_ms,
+            ca_cert,
+            insecure,
         };
         let resp = match http_fetch_raw(&req, self.cancel.as_deref()) {
             Ok(r) => r,
@@ -4691,16 +5011,27 @@ impl Rt {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
-    if url.starts_with("https://") {
-        return Err(
-            "https:// requires TLS (use http:// or a local TLS proxy in zero-dep std mode)"
-                .to_string(),
-        );
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("http.fetch requires an `http://` URL, got `{url}`"))?;
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), String> {
+    let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        #[cfg(not(any(plang_tls, feature = "plang_tls")))]
+        {
+            let _ = r;
+            return Err(
+                "https:// requires TLS (build with `--tls` / `--cargo`, or use http:// in zero-dep std mode)"
+                    .to_string(),
+            );
+        }
+        #[cfg(any(plang_tls, feature = "plang_tls"))]
+        {
+            (true, r, 443u16)
+        }
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err(format!(
+            "http.fetch requires an `http://` or `https://` URL, got `{url}`"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => match rest.find('?') {
@@ -4723,7 +5054,7 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
             ps.parse::<u16>()
                 .map_err(|_| format!("invalid port in URL `{url}`"))?
         } else {
-            80
+            default_port
         };
         (h.to_string(), p)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
@@ -4732,12 +5063,64 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
             .map_err(|_| format!("invalid port in URL `{url}`"))?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return Err(format!("missing host in URL `{url}`"));
     }
-    Ok((host, port, authority.to_string(), req_target))
+    Ok((is_https, host, port, authority.to_string(), req_target))
+}
+
+enum HttpTransport {
+    Plain(TcpStream),
+    #[cfg(any(plang_tls, feature = "plang_tls"))]
+    Tls(tls_native::TlsStream),
+}
+
+impl HttpTransport {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.set_read_timeout(dur),
+            #[cfg(any(plang_tls, feature = "plang_tls"))]
+            HttpTransport::Tls(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.set_write_timeout(dur),
+            #[cfg(any(plang_tls, feature = "plang_tls"))]
+            HttpTransport::Tls(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for HttpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HttpTransport::Plain(s) => s.read(buf),
+            #[cfg(any(plang_tls, feature = "plang_tls"))]
+            HttpTransport::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HttpTransport::Plain(s) => s.write(buf),
+            #[cfg(any(plang_tls, feature = "plang_tls"))]
+            HttpTransport::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.flush(),
+            #[cfg(any(plang_tls, feature = "plang_tls"))]
+            HttpTransport::Tls(s) => s.flush(),
+        }
+    }
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -4773,7 +5156,7 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(HttpFetchErr::Cancelled);
     }
-    let (host, port, authority, target) =
+    let (is_https, host, port, authority, target) =
         parse_http_url(&req.url).map_err(HttpFetchErr::Failed)?;
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
 
@@ -4787,7 +5170,7 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
         )));
     }
 
-    let mut stream = None;
+    let mut tcp = None;
     let mut last_err = String::new();
     for addr in addrs {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -4799,16 +5182,42 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
         }
         match TcpStream::connect_timeout(&addr, rem) {
             Ok(s) => {
-                stream = Some(s);
+                tcp = Some(s);
                 break;
             }
             Err(e) => last_err = e.to_string(),
         }
     }
-    let mut stream = stream.ok_or_else(|| {
+    let tcp = tcp.ok_or_else(|| {
         HttpFetchErr::Failed(format!("http.fetch connect `{host}:{port}` failed: {last_err}"))
     })?;
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+
+    let rem_hs = deadline.saturating_duration_since(Instant::now());
+    let _ = tcp.set_read_timeout(Some(rem_hs.max(Duration::from_millis(1))));
+    let _ = tcp.set_write_timeout(Some(rem_hs.max(Duration::from_millis(1))));
+
+    let mut stream = if is_https {
+        #[cfg(any(plang_tls, feature = "plang_tls"))]
+        {
+            let tls = tls_native::TlsStream::connect(
+                tcp,
+                &host,
+                req.ca_cert.as_deref(),
+                req.insecure,
+            )
+            .map_err(HttpFetchErr::Failed)?;
+            HttpTransport::Tls(tls)
+        }
+        #[cfg(not(any(plang_tls, feature = "plang_tls")))]
+        {
+            let _ = (&req.ca_cert, req.insecure);
+            unreachable!("parse_http_url rejects https:// without tls feature")
+        }
+    } else {
+        let _ = (&req.ca_cert, req.insecure);
+        HttpTransport::Plain(tcp)
+    };
 
     let rem_write = deadline.saturating_duration_since(Instant::now());
     let _ = stream.set_write_timeout(Some(rem_write.max(Duration::from_millis(1))));
@@ -5360,4 +5769,381 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     std::hint::black_box(diff) == 0
 }
+
+fn regex_match_to_val(rt: &mut Rt, m: RegexMatch) -> Val {
+    let k_text = rt.intern_key("text");
+    let k_start = rt.intern_key("start");
+    let k_end = rt.intern_key("end");
+    let k_groups = rt.intern_key("groups");
+    let groups: Vec<Val> = m
+        .groups
+        .into_iter()
+        .map(|g| match g {
+            Some(s) => Val::Str(Rc::from(s)),
+            None => Val::None,
+        })
+        .collect();
+    Val::Rec(Rc::new(RefCell::new(vec![
+        (k_text, Val::Str(Rc::from(m.text))),
+        (k_start, Val::Int(m.start as i64)),
+        (k_end, Val::Int(m.end as i64)),
+        (k_groups, Val::List(Rc::new(RefCell::new(groups)))),
+    ])))
+}
+
+// =============================================================================
+// Extended Stdlib: Embedded SQLite (`db.*`)
+// =============================================================================
+
+#[cfg(any(plang_sqlite, feature = "plang_sqlite"))]
+fn parse_db_params(rt: &Rt, val: Option<&Val>) -> Result<DbParams, Sig> {
+    let to_db_val = |v: &Val| -> Result<DbVal, Sig> {
+        match v {
+            Val::None => Ok(DbVal::Null),
+            Val::Bool(b) => Ok(DbVal::Int(i64::from(*b))),
+            Val::Int(i) => Ok(DbVal::Int(*i)),
+            Val::Float(f) => Ok(DbVal::Float(*f)),
+            Val::Str(s) => Ok(DbVal::Text(s.to_string())),
+            Val::Bytes(b) => Ok(DbVal::Blob(b.borrow().clone())),
+            other => Err(Sig::Throw(Val::Str(Rc::from(format!(
+                "unsupported SQL parameter value: {}",
+                other.format_rt(rt)
+            ))))),
+        }
+    };
+    match val {
+        None | Some(Val::None) => Ok(DbParams::Positional(Vec::new())),
+        Some(Val::List(l)) => {
+            let items = l.borrow();
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(to_db_val(item)?);
+            }
+            Ok(DbParams::Positional(out))
+        }
+        Some(Val::Rec(r)) => {
+            let fields = r.borrow();
+            let mut out = Vec::with_capacity(fields.len());
+            for (kid, v) in fields.iter() {
+                if let Some(kname) = rt.keys.get(*kid as usize) {
+                    out.push((kname.clone(), to_db_val(v)?));
+                }
+            }
+            Ok(DbParams::Named(out))
+        }
+        Some(Val::Dict(d)) => {
+            let mut out = Vec::new();
+            for (k, v) in d.borrow().iter() {
+                out.push((k.format_rt(rt), to_db_val(v)?));
+            }
+            Ok(DbParams::Named(out))
+        }
+        _ => Err(Sig::Throw(Val::Str(Rc::from(
+            "db params must be a list, record, dict, or none",
+        )))),
+    }
+}
+
+fn rt_ext_intrinsic(rt: &mut Rt, name: &str, args: &[Val]) -> Res {
+    #[cfg(any(plang_sqlite, feature = "plang_sqlite"))]
+    {
+        match name {
+            "db.open" => {
+                let path = as_str(args.first())?;
+                SharedDb::open(path)
+                    .map(Val::Db)
+                    .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))
+            }
+            "db.exec" => {
+                let Some(Val::Db(db)) = args.first() else {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "db.exec expects (db, sql, params?)",
+                    ))));
+                };
+                let sql = as_str(args.get(1))?;
+                let params = parse_db_params(rt, args.get(2))?;
+                db.exec(sql, &params)
+                    .map(Val::Int)
+                    .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))
+            }
+            "db.query" => {
+                let Some(Val::Db(db)) = args.first() else {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "db.query expects (db, sql, params?)",
+                    ))));
+                };
+                let sql = as_str(args.get(1))?;
+                let params = parse_db_params(rt, args.get(2))?;
+                let rows = db
+                    .query(sql, &params)
+                    .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))))?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut fields = Vec::with_capacity(row.len());
+                    for (col, v) in row {
+                        let kid = rt.intern_key(&col);
+                        let val = match v {
+                            DbVal::Null => Val::None,
+                            DbVal::Int(i) => Val::Int(i),
+                            DbVal::Float(f) => Val::Float(f),
+                            DbVal::Text(s) => Val::Str(Rc::from(s)),
+                            DbVal::Blob(b) => Val::Bytes(Rc::new(RefCell::new(b))),
+                        };
+                        fields.push((kid, val));
+                    }
+                    out.push(Val::Rec(Rc::new(RefCell::new(fields))));
+                }
+                Ok(Val::List(Rc::new(RefCell::new(out))))
+            }
+            "db.close" => {
+                if let Some(Val::Db(db)) = args.first() {
+                    db.close();
+                    Ok(Val::None)
+                } else {
+                    Err(Sig::Throw(Val::Str(Rc::from(
+                        "db.close expects a db handle",
+                    ))))
+                }
+            }
+            _ => Err(Sig::Err(format!("unknown extended intrinsic `{name}`"))),
+        }
+    }
+    #[cfg(not(any(plang_sqlite, feature = "plang_sqlite")))]
+    {
+        let _ = (rt, args);
+        Err(Sig::Throw(Val::Str(Rc::from(format!(
+            "`{name}` requires SQLite support (build with `--sqlite` or `--cargo`)"
+        )))))
+    }
+}
+
+// =============================================================================
+// Typed Marshaling Helpers for Tier 3 AOT `extern fn` Rust Crate Calls
+// =============================================================================
+
+fn ext_to_i64(v: &Val) -> Result<i64, Sig> {
+    match v {
+        Val::Int(i) => Ok(*i),
+        Val::Bool(b) => Ok(i64::from(*b)),
+        _ => Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected int",
+        )))),
+    }
+}
+
+fn ext_to_f64(v: &Val) -> Result<f64, Sig> {
+    match v {
+        Val::Float(f) => Ok(*f),
+        Val::Int(i) => Ok(*i as f64),
+        _ => Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected flt",
+        )))),
+    }
+}
+
+fn ext_to_bool(v: &Val) -> Result<bool, Sig> {
+    Ok(v.is_truthy())
+}
+
+fn ext_to_str(v: &Val) -> Result<&str, Sig> {
+    match v {
+        Val::Str(s) => Ok(s.as_ref()),
+        _ => Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected str",
+        )))),
+    }
+}
+
+fn ext_to_bytes(v: &Val) -> Result<Vec<u8>, Sig> {
+    match v {
+        Val::Bytes(b) => Ok(b.borrow().clone()),
+        Val::Str(s) => Ok(s.as_bytes().to_vec()),
+        _ => Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected bytes",
+        )))),
+    }
+}
+
+fn ext_to_list_i64(v: &Val) -> Result<Vec<i64>, Sig> {
+    let Val::List(l) = v else {
+        return Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected list<int>",
+        ))));
+    };
+    let borrow = l.borrow();
+    let mut out = Vec::with_capacity(borrow.len());
+    for item in borrow.iter() {
+        out.push(ext_to_i64(item)?);
+    }
+    Ok(out)
+}
+
+fn ext_to_list_f64(v: &Val) -> Result<Vec<f64>, Sig> {
+    let Val::List(l) = v else {
+        return Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected list<flt>",
+        ))));
+    };
+    let borrow = l.borrow();
+    let mut out = Vec::with_capacity(borrow.len());
+    for item in borrow.iter() {
+        out.push(ext_to_f64(item)?);
+    }
+    Ok(out)
+}
+
+fn ext_to_list_str(rt: &Rt, v: &Val) -> Result<Vec<String>, Sig> {
+    let Val::List(l) = v else {
+        return Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected list<str>",
+        ))));
+    };
+    let borrow = l.borrow();
+    Ok(borrow.iter().map(|item| item.format_rt(rt)).collect())
+}
+
+fn ext_to_rec_map(rt: &Rt, v: &Val) -> Result<BTreeMap<String, String>, Sig> {
+    let Val::Rec(r) = v else {
+        return Err(Sig::Throw(Val::Str(Rc::from(
+            "extern arg type mismatch: expected rec",
+        ))));
+    };
+    let mut map = BTreeMap::new();
+    for (kid, val) in r.borrow().iter() {
+        if let Some(kname) = rt.keys.get(*kid as usize) {
+            map.insert(kname.clone(), val.format_rt(rt));
+        }
+    }
+    Ok(map)
+}
+
+fn ext_to_dict_str(rt: &Rt, v: &Val) -> Result<HashMap<String, String>, Sig> {
+    let mut map = HashMap::new();
+    match v {
+        Val::Dict(d) => {
+            for (k, val) in d.borrow().iter() {
+                map.insert(k.format_rt(rt), val.format_rt(rt));
+            }
+        }
+        Val::Rec(r) => {
+            for (kid, val) in r.borrow().iter() {
+                if let Some(kname) = rt.keys.get(*kid as usize) {
+                    map.insert(kname.clone(), val.format_rt(rt));
+                }
+            }
+        }
+        _ => {
+            return Err(Sig::Throw(Val::Str(Rc::from(
+                "extern arg type mismatch: expected dict",
+            ))));
+        }
+    }
+    Ok(map)
+}
+
+fn ext_to_dict_i64(rt: &Rt, v: &Val) -> Result<HashMap<String, i64>, Sig> {
+    let mut map = HashMap::new();
+    match v {
+        Val::Dict(d) => {
+            for (k, val) in d.borrow().iter() {
+                map.insert(k.format_rt(rt), ext_to_i64(val)?);
+            }
+        }
+        Val::Rec(r) => {
+            for (kid, val) in r.borrow().iter() {
+                if let Some(kname) = rt.keys.get(*kid as usize) {
+                    map.insert(kname.clone(), ext_to_i64(val)?);
+                }
+            }
+        }
+        _ => {
+            return Err(Sig::Throw(Val::Str(Rc::from(
+                "extern arg type mismatch: expected dict<int>",
+            ))));
+        }
+    }
+    Ok(map)
+}
+
+fn ext_to_dict_f64(rt: &Rt, v: &Val) -> Result<HashMap<String, f64>, Sig> {
+    let mut map = HashMap::new();
+    match v {
+        Val::Dict(d) => {
+            for (k, val) in d.borrow().iter() {
+                map.insert(k.format_rt(rt), ext_to_f64(val)?);
+            }
+        }
+        Val::Rec(r) => {
+            for (kid, val) in r.borrow().iter() {
+                if let Some(kname) = rt.keys.get(*kid as usize) {
+                    map.insert(kname.clone(), ext_to_f64(val)?);
+                }
+            }
+        }
+        _ => {
+            return Err(Sig::Throw(Val::Str(Rc::from(
+                "extern arg type mismatch: expected dict<flt>",
+            ))));
+        }
+    }
+    Ok(map)
+}
+
+fn ext_from_list_i64(xs: Vec<i64>) -> Val {
+    Val::List(Rc::new(RefCell::new(
+        xs.into_iter().map(Val::Int).collect(),
+    )))
+}
+
+fn ext_from_list_f64(xs: Vec<f64>) -> Val {
+    Val::List(Rc::new(RefCell::new(
+        xs.into_iter().map(Val::Float).collect(),
+    )))
+}
+
+fn ext_from_list_str(xs: Vec<String>) -> Val {
+    Val::List(Rc::new(RefCell::new(
+        xs.into_iter().map(|s| Val::Str(Rc::from(s))).collect(),
+    )))
+}
+
+fn ext_from_rec_map(rt: &mut Rt, map: BTreeMap<String, String>) -> Val {
+    let mut fields = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let kid = rt.intern_key(&k);
+        fields.push((kid, Val::Str(Rc::from(v))));
+    }
+    Val::Rec(Rc::new(RefCell::new(fields)))
+}
+
+fn ext_from_dict_str(map: HashMap<String, String>) -> Val {
+    let mut entries: Vec<(String, String)> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut d = OrderedDict::with_capacity(entries.len());
+    for (k, v) in entries {
+        d.set(Val::Str(Rc::from(k)), Val::Str(Rc::from(v)));
+    }
+    Val::Dict(Rc::new(RefCell::new(d)))
+}
+
+fn ext_from_dict_i64(map: HashMap<String, i64>) -> Val {
+    let mut entries: Vec<(String, i64)> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut d = OrderedDict::with_capacity(entries.len());
+    for (k, v) in entries {
+        d.set(Val::Str(Rc::from(k)), Val::Int(v));
+    }
+    Val::Dict(Rc::new(RefCell::new(d)))
+}
+
+fn ext_from_dict_f64(map: HashMap<String, f64>) -> Val {
+    let mut entries: Vec<(String, f64)> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut d = OrderedDict::with_capacity(entries.len());
+    for (k, v) in entries {
+        d.set(Val::Str(Rc::from(k)), Val::Float(v));
+    }
+    Val::Dict(Rc::new(RefCell::new(d)))
+}
+
 

@@ -142,4 +142,29 @@ if __name__ == "__main__":
     dec.feed(65)    # %1
     assert dec.is_complete
     dec.close()
-    print("prefix_mask.py FFI self-test PASSED (4120 vocab, 520-byte BitSet mask verified)")
+
+    # Self-test 2: <EXT> (VocabId 4111) table-overflow constrained decoding
+    # 1030 user fns -> direct #128..#1151, overflow #1152..#1157
+    ext_dec = PrefixMaskDecoder(num_user_fns=1030, num_strs=1025, num_keys=513, num_user_types=241)
+    ext_dec.feed(3)  # <DEF>
+    fn_mask = ext_dec.allowed_bool_mask()
+    assert fn_mask[4111], "META_EXT (4111) must be allowed when num_user_fns > 1024"
+    assert not fn_mask[2312], "direct user-fn mask must not bleed into BASE_STR (2312)"
+    ext_dec.feed(4111)  # <EXT>
+    assert ext_dec.allowed_ids() == [160], "only class 0 (Fn) allowed after <DEF> <EXT>"
+    ext_dec.feed(160)   # class 0 (Fn)
+    assert ext_dec.allowed_ids() == [161], "only hi=1 allowed for #1152..#1157"
+    ext_dec.feed(161)   # hi=1
+    assert ext_dec.allowed_ids() == list(range(160 + 152, 160 + 158))
+    ext_dec.feed(160 + 157)  # lo=157 -> #1157
+    ext_dec.feed(128 + 0)    # <ARITY:0>
+    # Return overflow string S:1024 via <EXT> 1 1 24
+    ext_dec.feed(4111)       # <EXT>
+    assert ext_dec.allowed_ids() == [160, 161, 163], "Expr <EXT> allows Fn(0), Str(1), Type(3)"
+    ext_dec.feed(161)        # class 1 (Str)
+    ext_dec.feed(161)        # hi=1
+    assert ext_dec.allowed_ids() == [160 + 24]
+    ext_dec.feed(160 + 24)   # lo=24 -> S:1024
+    assert ext_dec.is_complete
+    ext_dec.close()
+    print("prefix_mask.py FFI self-test PASSED (4120 vocab, 520-byte BitSet mask + <EXT> verified)")

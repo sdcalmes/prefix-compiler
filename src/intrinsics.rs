@@ -53,7 +53,11 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (42, "chr"),
     (43, "ord"),
     (44, "str.lines"),
-    // #48–#63: http & url
+    // #45–#47: Raw TCP I/O (pairs with #61–#63)
+    (45, "net.read"),
+    (46, "net.write"),
+    (47, "net.close"),
+    // #48–#63: http, url & raw TCP sockets
     (48, "http.app"),
     (49, "http.get"),
     (50, "http.post"),
@@ -67,6 +71,9 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (58, "http.use"),
     (59, "url.encode"),
     (60, "url.decode"),
+    (61, "net.tcp_connect"),
+    (62, "net.tcp_listen"),
+    (63, "net.tcp_accept"),
     // #64–#79: json / fs / env / time
     (64, "json.parse"),
     (65, "json.dump"),
@@ -84,7 +91,7 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (77, "fs.remove"),
     (78, "fs.mkdir"),
     (79, "fs.stat"),
-    // #80–#95: Structured Concurrency, Channels & Atoms
+    // #80–#95: Structured Concurrency, Channels, Atoms & Regex
     (80, "task.all"),
     (81, "task.race"),
     (82, "task.timeout"),
@@ -96,6 +103,11 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (88, "atom.get"),
     (89, "atom.set"),
     (90, "atom.swap"),
+    (91, "re.compile"),
+    (92, "re.match"),
+    (93, "re.find"),
+    (94, "re.find_all"),
+    (95, "re.replace"),
     // #96–#127: Extended Stdlib (Records, Collections, CLI/OS, Bytes, Math/Crypto, Sets)
     (96, "copy"),
     (97, "merge"),
@@ -128,6 +140,15 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (124, "set.inter"),
     (125, "set.diff"),
 ];
+
+/// Named extended standard library intrinsics resolved via the sidecar `fn` table (`#128+`)
+/// so optional capabilities (embedded SQLite `db.*`) keep `VOCAB_SIZE = 4,120` unchanged
+/// without exhausting fixed `#0..=#127` slots.
+pub const EXT_STD_INTRINSICS: &[&str] = &["db.open", "db.exec", "db.query", "db.close"];
+
+pub fn is_ext_intrinsic(name: &str) -> bool {
+    EXT_STD_INTRINSICS.contains(&name)
+}
 
 pub fn lookup_intrinsic(name: &str) -> Option<u16> {
     STD_INTRINSICS
@@ -163,6 +184,8 @@ pub const BUILTIN_TYPES: &[(u16, &str)] = &[
     (11, "set"),
     (12, "chan"),
     (13, "atom"),
+    (14, "regex"),
+    (15, "db"),
 ];
 
 pub const TYPE_INT: u16 = 0;
@@ -179,6 +202,8 @@ pub const TYPE_BYTES: u16 = 10;
 pub const TYPE_SET: u16 = 11;
 pub const TYPE_CHAN: u16 = 12;
 pub const TYPE_ATOM: u16 = 13;
+pub const TYPE_REGEX: u16 = 14;
+pub const TYPE_DB: u16 = 15;
 
 pub fn lookup_builtin_type(name: &str) -> Option<u16> {
     if name == "float" {
@@ -199,8 +224,8 @@ pub fn builtin_type_name(id: u16) -> Option<&'static str> {
 
 /// Namespaces recognized for dotted intrinsic calls (e.g., `http.send`, `json.parse`).
 pub const INTRINSIC_NAMESPACES: &[&str] = &[
-    "http", "url", "json", "fs", "env", "time", "task", "chan", "atom", "str", "io", "proc",
-    "bytes", "crypto", "set",
+    "http", "url", "net", "json", "fs", "env", "time", "task", "chan", "atom", "re", "str", "io",
+    "proc", "bytes", "crypto", "set", "db",
 ];
 
 pub fn is_intrinsic_namespace(name: &str) -> bool {

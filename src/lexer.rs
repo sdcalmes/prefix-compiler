@@ -61,11 +61,13 @@ pub enum LexKind {
     Shr,
     Len,
     Dict,
+    Extern,
 
     // Operators & Punctuation
     Arrow,        // ->
     OptDot,       // ?.
     Coalesce,     // ??
+    Question,     // ?
     DotDot,       // ..
     Pow,          // **
     Idiv,         // //
@@ -139,6 +141,7 @@ impl LexKind {
             LexKind::Shr => Some("shr"),
             LexKind::Len => Some("len"),
             LexKind::Dict => Some("dict"),
+            LexKind::Extern => Some("extern"),
             _ => None,
         }
     }
@@ -885,6 +888,7 @@ impl<'a> Lexer<'a> {
             (b']', _, _) => LexKind::RBracket,
             (b'{', _, _) => LexKind::LBrace,
             (b'}', _, _) => LexKind::RBrace,
+            (b'?', _, _) => LexKind::Question,
             _ => {
                 return Err(LexError {
                     message: format!("unexpected character `{}`", b as char),
@@ -933,6 +937,7 @@ fn keyword_or_ident(s: String) -> LexKind {
         "shr" => LexKind::Shr,
         "len" => LexKind::Len,
         "dict" => LexKind::Dict,
+        "extern" => LexKind::Extern,
         _ => LexKind::Ident(s),
     }
 }

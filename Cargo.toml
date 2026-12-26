@@ -7,4 +7,10 @@ description = "v0.1 compiler, grammar-constrained decoder, and VM for the 64-opc
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = []
+tls = []
+sqlite = []
+full = ["tls", "sqlite"]
+
 [dependencies]

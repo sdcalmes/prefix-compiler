@@ -6,9 +6,9 @@ use std::process;
 use std::time::Instant;
 
 use prefix_compiler::{
-    CompileOptions, CompiledModule, PrefixDecoder, SidecarTables, TableBounds, VOCAB_SIZE, VocabMask,
-    Vm, build_native_binary, compile, compile_file, compile_file_with_options, compile_with_options,
-    decompile, verify_expr, verify_module,
+    AotBuildOptions, CompileOptions, CompiledModule, PrefixDecoder, SidecarTables, TableBounds,
+    VOCAB_SIZE, VocabMask, Vm, build_native_binary_with_options, compile, compile_file,
+    compile_file_with_options, compile_with_options, decompile, verify_expr, verify_module,
 };
 
 fn print_usage() {
@@ -18,6 +18,7 @@ fn print_usage() {
          USAGE:\n\
            prefix-compiler compile    <file|-> [-o <out.plbc>] [--flat] [--bare]\n\
            prefix-compiler build      <file.plang | file.plbc | -> [-o <out_bin>] [--emit-rs <out.rs>]\n\
+                                      [--cargo] [--cargo-dir <dir>] [--tls] [--sqlite] [--full]\n\
            prefix-compiler disasm     <file.plbc>\n\
            prefix-compiler decompile  <file.plbc | file.plang | ->\n\
            prefix-compiler check      <file|->\n\
@@ -138,6 +139,19 @@ fn main() {
                 .windows(2)
                 .find(|w| w[0] == "--emit-rs")
                 .map(|w| PathBuf::from(&w[1]));
+            let cargo_dir: Option<PathBuf> = args
+                .windows(2)
+                .find(|w| w[0] == "--cargo-dir")
+                .map(|w| PathBuf::from(&w[1]));
+            let cargo_mode = args.iter().any(|a| a == "--cargo");
+            let full = args.iter().any(|a| a == "--full");
+            let enable_tls = full || args.iter().any(|a| a == "--tls");
+            let enable_sqlite = full || args.iter().any(|a| a == "--sqlite");
+            let source_dir = if input != "-" {
+                Path::new(input).parent().map(Path::to_path_buf)
+            } else {
+                None
+            };
 
             let t0 = Instant::now();
             let module = if input.ends_with(".plbc") {
@@ -159,7 +173,16 @@ fn main() {
                 eprintln!("verification error: {e}");
                 process::exit(1);
             }
-            if let Err(e) = build_native_binary(&module, &out_path, emit_rs.as_deref()) {
+            let aot_opts = AotBuildOptions {
+                cargo_mode,
+                cargo_dir,
+                enable_tls,
+                enable_sqlite,
+                source_dir,
+            };
+            if let Err(e) =
+                build_native_binary_with_options(&module, &out_path, emit_rs.as_deref(), &aot_opts)
+            {
                 eprintln!("{e}");
                 process::exit(1);
             }
