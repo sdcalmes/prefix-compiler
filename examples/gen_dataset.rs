@@ -34,14 +34,16 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "`x = val` binds/reassigns; `+=` `-=` `*=` mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), ",
     "`for x in iter`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; ",
     "arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`; string interpolation `\"$a\"` / `\"${a + b}\"`; ",
-    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `obj?.k`, `a ?? b`; ",
+    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
     "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
     "records/dicts `keys`, `vals`, `copy`, `merge`; ",
-    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`; ",
-    "http routes `get \"/path/:id:int\" req`, `post \"/path\" {name: str} req`, `http.send 200 body`, `http.err 400 \"msg\"`; ",
-    "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body json}`; ",
+    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`; ",
+    "bytes (`bytes` type): `bytes.new`, `bytes.from_str`, `bytes.to_str`, `bytes.b64_enc`, `bytes.b64_dec`, `bytes.hex_enc`, `bytes.hex_dec`; ",
+    "fs/cli/proc: `fs.read`, `fs.write`, `fs.read_bytes`, `fs.write_bytes`, `fs.exists`, `fs.list`, `fs.remove`, `fs.mkdir`, `fs.stat`, `io.stdin`, `io.read_line`, `proc.run`, `proc.exit`; ",
+    "http routes `get \"/path/:id:int\" req`, `post \"/path\" {name: str} req`, `http.send 200 body`, `http.err 400 \"msg\"` (`req.bytes` / binary `http.send` supported); ",
+    "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body bytes json}`; ",
     "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; ",
-    "json `json.parse`, `json.dump`; env/time `env.get`, `time.now`, `time.sleep`, `time.fmt`; ",
+    "json `json.parse`, `json.dump`; env/time `env.get`, `env.args`, `time.now`, `time.sleep`, `time.fmt`; ",
     "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`.\n",
     "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type`, keep internal helpers private (`fn`), and import via `use <mod>` + `<mod>.<fn>`."
 );
@@ -95,7 +97,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 29;
+const NUM_FAMILIES: usize = 33;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
@@ -127,7 +129,11 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
         25 => gen_multi_fn_app(rng).into(),
         26 => gen_multi_file_arch(rng),
         27 => gen_multi_file_consume(rng),
-        _ => gen_multi_file_refactor(rng),
+        28 => gen_multi_file_refactor(rng),
+        29 => gen_collections_chars(rng).into(),
+        30 => gen_fs_ops(rng).into(),
+        31 => gen_cli_proc(rng).into(),
+        _ => gen_bytes_binary(rng).into(),
     }
 }
 
@@ -136,18 +142,21 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
 // ---------------------------------------------------------------------------
 
 struct MockHttpServer {
-    base_url: String,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MockHttpServer {
-    fn start() -> Self {
+    fn bind() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
         let port = listener.local_addr().unwrap().port();
         listener
             .set_nonblocking(true)
             .expect("set nonblocking mock server");
+        (listener, format!("http://127.0.0.1:{port}"))
+    }
+
+    fn spawn(listener: TcpListener) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -166,7 +175,6 @@ impl MockHttpServer {
         });
 
         Self {
-            base_url: format!("http://127.0.0.1:{port}"),
             stop,
             handle: Some(handle),
         }
@@ -3361,6 +3369,563 @@ fn gen_multi_file_refactor(rng: &mut Rng) -> FullSample {
 }
 
 // ---------------------------------------------------------------------------
+// NEW Family 29: Collection Mutation & Char/Line Ops (`pop`, `del`, `chr`, `ord`, `str.lines`)
+// ---------------------------------------------------------------------------
+
+fn gen_collections_chars(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 4);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "drain_top",
+                "pop_sum",
+                "stack_pop_total",
+                "take_last_k",
+                "pop_weighted",
+                "consume_tail",
+            ]);
+            let p_xs = *rng.pick(&["xs", "stack", "items", "vals", "buf"]);
+            let k = rng.irange(2, 5);
+            let mult = rng.irange(1, 10);
+            let a = rng.irange(1, 20);
+            let b = rng.irange(1, 20);
+            let c = rng.irange(1, 20);
+            let d = rng.irange(1, 20);
+            let e = rng.irange(1, 20);
+            let prompt = format!(
+                "Write `fn {fname} {p_xs}` that pops up to `{k}` items from `{p_xs}` using `pop` (or `{p_xs}.pop()`), multiplies each popped item by `{mult}`, and returns their sum."
+            );
+            let use_method = rng.range(0, 2) == 0;
+            let pop_expr = if use_method {
+                format!("{p_xs}.pop()")
+            } else {
+                format!("pop {p_xs}")
+            };
+            let dsl = format!(
+                "fn {fname} {p_xs}\n  total = 0\n  for i in 0..{k}\n    v = {pop_expr}\n    if v == none\n      break\n    total += v * {mult}\n  total\n"
+            );
+            let mut st = vec![a, b, c, d, e];
+            let mut total = 0i64;
+            for _ in 0..k {
+                if let Some(v) = st.pop() {
+                    total += v * mult;
+                }
+            }
+            let driver = format!("out {fname} [{a} {b} {c} {d} {e}]\n");
+            Sample {
+                category: "collections_chars",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![total.to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "prune_dict",
+                "evict_keys",
+                "drop_entries",
+                "clean_map",
+                "remove_and_sum",
+                "trim_table",
+            ]);
+            let p_m = *rng.pick(&["m", "tbl", "scores", "cfg", "entries"]);
+            let p_key = *rng.pick(&["drop_key", "key", "target", "rm_key"]);
+            let bonus = rng.irange(0, 15);
+            let k1 = *rng.pick(&["a", "alpha", "x", "p", "n1"]);
+            let k2 = *rng.pick(&["b", "beta", "y", "q", "n2"]);
+            let k3 = *rng.pick(&["c", "gamma", "z", "r", "n3"]);
+            let v1 = rng.irange(5, 40);
+            let v2 = rng.irange(5, 40);
+            let v3 = rng.irange(5, 40);
+            let prompt = format!(
+                "Write `fn {fname} {p_m} {p_key}` that removes `{p_key}` from dict `{p_m}` using `del {p_m} {p_key}` and returns `({p_m} | vals | sum) + {bonus}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_m} {p_key}\n  del {p_m} {p_key}\n  ({p_m} | vals | sum) + {bonus}\n"
+            );
+            let driver = format!(
+                "d = dict{{\"{k1}\": {v1} \"{k2}\": {v2} \"{k3}\": {v3}}}\nout {fname} d \"{k2}\"\n"
+            );
+            Sample {
+                category: "collections_chars",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(v1 + v3 + bonus).to_string()],
+            }
+        }
+        2 => {
+            let fname = *rng.pick(&[
+                "shift_ascii",
+                "caesar_word",
+                "bump_chars",
+                "encode_chars",
+                "rotate_codepoints",
+                "offset_str",
+            ]);
+            let p_s = *rng.pick(&["s", "text", "word", "src"]);
+            let out_var = *rng.pick(&["out_chars", "acc", "buf", "res_chars"]);
+            let shift = rng.irange(1, 15);
+            let word = *rng.pick(&["abc", "cat", "dog", "hello", "code", "rust", "fast", "loop"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_s}` that shifts each character of string `{p_s}` forward by `{shift}` codepoints using `ord` and `chr`, returning the joined string."
+            );
+            let dsl = format!(
+                "fn {fname} {p_s}\n  {out_var} = []\n  for ch in {p_s}\n    {out_var}.push (chr (ord ch + {shift}))\n  {out_var} | join \"\"\n"
+            );
+            let expected: String = word
+                .chars()
+                .map(|c| char::from_u32(c as u32 + shift as u32).unwrap())
+                .collect();
+            let driver = format!("out {fname} \"{word}\"\n");
+            Sample {
+                category: "collections_chars",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "active_lines",
+                "count_non_comments",
+                "filter_config",
+                "parse_lines",
+                "count_entries",
+                "effective_lines",
+            ]);
+            let p_text = *rng.pick(&["text", "raw", "src", "body", "cfg"]);
+            let pfx = *rng.pick(&["#", ";", "//", "--", "!", "%"]);
+            let min_len = rng.irange(1, 6);
+            let l1 = *rng.pick(&["host=localhost", "port=8080", "mode=prod", "debug=false"]);
+            let l2 = *rng.pick(&["workers=4", "timeout=50", "cache=on", "retry=3"]);
+            let l3 = *rng.pick(&["log=info", "tls=off", "gzip=true", "pool=16"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_text}` that splits `{p_text}` with `str.lines`, trims each line, keeps lines with `len it >= {min_len}` that do not start with `\"{pfx}\"`, and returns the count."
+            );
+            let dsl = format!(
+                "fn {fname} {p_text}\n  lines = {p_text} | str.lines | map trim it | keep len it >= {min_len} and not (it | starts \"{pfx}\")\n  len lines\n"
+            );
+            let driver = format!(
+                "raw = \"{pfx} header\\n{l1}\\n\\n  {l2}  \\n{pfx} note\\n{l3}\"\nout {fname} raw\n"
+            );
+            Sample {
+                category: "collections_chars",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["3".to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 30: Filesystem Lifecycle (`fs.mkdir`, `fs.stat`, `fs.remove`, `fs.write_bytes`, `fs.read_bytes`)
+// ---------------------------------------------------------------------------
+
+fn gen_fs_ops(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    let uid = rng.range(10000, 999999);
+    let dir = format!("/tmp/plang_ds_{uid}");
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "write_and_stat",
+                "measure_saved",
+                "save_check_size",
+                "create_and_stat",
+                "persist_and_stat",
+                "file_byte_size",
+            ]);
+            let p_dir = *rng.pick(&["dir", "root", "base", "work_dir"]);
+            let p_body = *rng.pick(&["payload", "content", "text", "data"]);
+            let filename = *rng.pick(&[
+                "data.txt",
+                "note.log",
+                "config.ini",
+                "out.txt",
+                "meta.cfg",
+                "report.md",
+                "cache.txt",
+                "entry.log",
+            ]);
+            let extra = rng.irange(0, 12);
+            let body = *rng.pick(&[
+                "hello world",
+                "prefix-compiler",
+                "status=ok",
+                "alpha-beta-gamma",
+                "payload-12345",
+            ]);
+            let prompt = format!(
+                "Write `fn {fname} {p_dir} {p_body}` that creates `{p_dir}` with `fs.mkdir`, registers `defer fs.remove {p_dir}`, writes `{p_body}` to `\"${p_dir}/{filename}\"`, and returns `st.size + {extra}` from `fs.stat`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_dir} {p_body}\n  fs.mkdir {p_dir}\n  defer fs.remove {p_dir}\n  p = \"${p_dir}/{filename}\"\n  fs.write p {p_body}\n  st = fs.stat p\n  st.size + {extra}\n"
+            );
+            let driver = format!("out {fname} \"{dir}\" \"{body}\"\n");
+            Sample {
+                category: "fs_ops",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(body.len() as i64 + extra).to_string()],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "stage_and_prune",
+                "temp_dir_count",
+                "write_remove_list",
+                "dir_cleanup_check",
+                "prune_sandbox",
+                "count_after_rm",
+            ]);
+            let p_dir = *rng.pick(&["dir", "root", "folder", "sandbox"]);
+            let f1 = *rng.pick(&["a.txt", "first.dat", "one.log", "alpha.txt", "f1.cfg"]);
+            let f2 = *rng.pick(&["b.txt", "second.dat", "two.log", "beta.txt", "f2.cfg"]);
+            let f3 = *rng.pick(&["c.txt", "third.dat", "three.log", "gamma.txt", "f3.cfg"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_dir}` that creates `{p_dir}` via `fs.mkdir`, defers `fs.remove {p_dir}`, writes `\"{f1}\"`, `\"{f2}\"`, and `\"{f3}\"` inside `{p_dir}`, removes `\"{f2}\"` via `fs.remove`, and returns `len (fs.list {p_dir})`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_dir}\n  fs.mkdir {p_dir}\n  defer fs.remove {p_dir}\n  fs.write \"${p_dir}/{f1}\" \"1\"\n  fs.write \"${p_dir}/{f2}\" \"2\"\n  fs.write \"${p_dir}/{f3}\" \"3\"\n  fs.remove \"${p_dir}/{f2}\"\n  len (fs.list {p_dir})\n"
+            );
+            let driver = format!("out {fname} \"{dir}\"\n");
+            Sample {
+                category: "fs_ops",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["2".to_string()],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "roundtrip_bin",
+                "save_read_bytes",
+                "binary_file_sum",
+                "persist_bytes",
+                "disk_bytes_checksum",
+                "store_load_blob",
+            ]);
+            let p_dir = *rng.pick(&["dir", "work", "base", "root"]);
+            let p_hex = *rng.pick(&["raw_hex", "hex_data", "blob_hex", "encoded"]);
+            let blob = *rng.pick(&[
+                "blob.bin",
+                "frame.raw",
+                "chunk.dat",
+                "pkt.bin",
+                "img.raw",
+                "buf.bin",
+            ]);
+            let bias = rng.irange(0, 25);
+            let b0 = rng.irange(128, 255);
+            let b1 = rng.irange(128, 255);
+            let b2 = rng.irange(1, 127);
+            let b3 = rng.irange(128, 255);
+            let prompt = format!(
+                "Write `fn {fname} {p_dir} {p_hex}` that creates `{p_dir}` with `fs.mkdir`, defers `fs.remove {p_dir}`, decodes `{p_hex}` with `bytes.hex_dec`, writes it to `\"${p_dir}/{blob}\"` via `fs.write_bytes`, reads it back via `fs.read_bytes`, and returns the sum of its byte values plus `{bias}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_dir} {p_hex}\n  fs.mkdir {p_dir}\n  defer fs.remove {p_dir}\n  p = \"${p_dir}/{blob}\"\n  fs.write_bytes p (bytes.hex_dec {p_hex})\n  loaded = fs.read_bytes p\n  total = {bias}\n  for b in loaded\n    total += b\n  total\n"
+            );
+            let hex = format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+            let driver = format!("out {fname} \"{dir}\" \"{hex}\"\n");
+            Sample {
+                category: "fs_ops",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![(b0 + b1 + b2 + b3 + bias).to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 31: CLI & Process Integration (`proc.run`, `proc.exit`, `str.lines`)
+// ---------------------------------------------------------------------------
+
+fn gen_cli_proc(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "run_with_env",
+                "read_child_env",
+                "spawn_env_echo",
+                "proc_env_val",
+                "child_env_lookup",
+                "inspect_proc_env",
+            ]);
+            let p_val = *rng.pick(&["val", "v", "tag", "setting"]);
+            let env_k = *rng.pick(&[
+                "PLANG_TAG",
+                "APP_ENV",
+                "BUILD_ID",
+                "WORKER_KEY",
+                "RUN_MODE",
+                "SERVICE_TIER",
+                "DEPLOY_SLOT",
+                "JOB_TOKEN",
+            ]);
+            let err_str = *rng.pick(&["err", "fail", "missing", "error", "bad"]);
+            let env_v = format!(
+                "{}_{}",
+                *rng.pick(&["alpha", "beta", "prod", "stage", "canary", "v2"]),
+                rng.range(10, 999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} {p_val}` that runs `proc.run \"printenv\" [\"{env_k}\"] {{env: dict{{\"{env_k}\": {p_val}}}}}` and returns `res.stdout | trim` if `res.ok` else `\"{err_str}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_val}\n  res = proc.run \"printenv\" [\"{env_k}\"] {{env: dict{{\"{env_k}\": {p_val}}}}}\n  if res.ok\n    ret res.stdout | trim\n  \"{err_str}\"\n"
+            );
+            let driver = format!("out {fname} \"{env_v}\"\n");
+            Sample {
+                category: "cli_proc",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![env_v],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "pipe_to_cat",
+                "count_stdin_lines",
+                "proc_stdin_roundtrip",
+                "run_cat_lines",
+                "echo_piped_lines",
+                "cat_join_lines",
+            ]);
+            let p_text = *rng.pick(&["text", "input", "body", "lines_in"]);
+            let sep = *rng.pick(&[",", "|", ";", "-", ":", "/"]);
+            let tag = *rng.pick(&["out", "res", "cat", "pipe", "data"]);
+            let w1 = *rng.pick(&["one", "alpha", "red", "north", "cpu"]);
+            let w2 = *rng.pick(&["two", "beta", "green", "south", "ram"]);
+            let w3 = *rng.pick(&["three", "gamma", "blue", "east", "disk"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_text}` that pipes `{p_text}` into `proc.run \"cat\" [] {{stdin: {p_text}}}`, splits `res.stdout` using `str.lines`, joins the lines with `\"{sep}\"`, and returns `\"{tag}:$joined\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_text}\n  res = proc.run \"cat\" [] {{stdin: {p_text}}}\n  joined = res.stdout | str.lines | join \"{sep}\"\n  \"{tag}:$joined\"\n"
+            );
+            let driver = format!("out {fname} \"{w1}\\n{w2}\\n{w3}\\n\"\n");
+            Sample {
+                category: "cli_proc",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{tag}:{w1}{sep}{w2}{sep}{w3}")],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "checked_cmd",
+                "must_run",
+                "exec_or_exit",
+                "run_checked_echo",
+                "guard_subproc",
+                "echo_or_die",
+            ]);
+            let p_msg = *rng.pick(&["msg", "text", "arg", "label"]);
+            let code = rng.irange(1, 20);
+            let pfx = *rng.pick(&["ok", "ran", "cmd", "out", "echo"]);
+            let word = format!(
+                "{}-{}",
+                *rng.pick(&["ok", "ready", "build", "deploy", "sync"]),
+                rng.range(100, 9999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} {p_msg}` that calls `proc.run \"echo\" [{p_msg}]`, exits with `proc.exit {code}` if `not res.ok`, and otherwise returns `\"{pfx}:${{res.stdout | trim}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_msg}\n  res = proc.run \"echo\" [{p_msg}]\n  if not res.ok\n    proc.exit {code}\n  clean = res.stdout | trim\n  \"{pfx}:$clean\"\n"
+            );
+            let driver = format!("out {fname} \"{word}\"\n");
+            Sample {
+                category: "cli_proc",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{pfx}:{word}")],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 32: Packed `bytes` (`T:10`), Base64/Hex, XOR & Binary Parsing
+// ---------------------------------------------------------------------------
+
+fn gen_bytes_binary(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 4);
+    match variant {
+        0 => {
+            let fname = *rng.pick(&[
+                "b64_roundtrip",
+                "encode_decode_b64",
+                "wrap_b64",
+                "codec_b64",
+                "b64_verify",
+                "roundtrip_b64_str",
+            ]);
+            let p_s = *rng.pick(&["s", "text", "msg", "payload"]);
+            let tag = *rng.pick(&["b64", "ok", "dec", "raw", "utf8", "str"]);
+            let sep = *rng.pick(&[":", "=", "-", "|", "/"]);
+            let word = format!(
+                "{}:{}",
+                *rng.pick(&["user", "token", "key", "msg", "item", "node"]),
+                rng.range(100, 99999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} {p_s}` that converts `{p_s}` to `bytes` via `bytes.from_str`, encodes it with `bytes.b64_enc`, decodes it back with `bytes.b64_dec`, converts back with `bytes.to_str`, and returns `\"{tag}{sep}$out_s\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_s}\n  raw = bytes.from_str {p_s}\n  enc = bytes.b64_enc raw\n  dec = bytes.b64_dec enc\n  out_s = bytes.to_str dec\n  \"{tag}{sep}$out_s\"\n"
+            );
+            let driver = format!("out {fname} \"{word}\"\n");
+            Sample {
+                category: "bytes_binary",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{tag}{sep}{word}")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "is_jpeg_header",
+                "check_magic",
+                "has_soi_header",
+                "inspect_header",
+                "match_magic_bytes",
+                "verify_magic",
+            ]);
+            let p_hex = *rng.pick(&["hex_str", "raw_hex", "hdr_hex", "src"]);
+            let m0 = *rng.pick(&[0xFFi64, 0x89, 0x47, 0x25, 0x50, 0x4D]);
+            let m1 = *rng.pick(&[0xD8i64, 0x50, 0x49, 0x4B, 0x42, 0x5A]);
+            let min_len = rng.irange(2, 5);
+            let b2 = rng.irange(0, 255);
+            let b3 = rng.irange(0, 255);
+            let prompt = format!(
+                "Write `fn {fname} {p_hex}` that decodes `{p_hex}` with `bytes.hex_dec` and returns `true` iff `len b >= {min_len}`, `b[0] == {m0}`, and `b[1] == {m1}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_hex}\n  b = bytes.hex_dec {p_hex}\n  len b >= {min_len} and b[0] == {m0} and b[1] == {m1}\n"
+            );
+            let hex = format!("{m0:02x}{m1:02x}{b2:02x}{b3:02x}");
+            let driver = format!("out {fname} \"{hex}\"\n");
+            Sample {
+                category: "bytes_binary",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["true".to_string()],
+            }
+        }
+        2 => {
+            let fname = *rng.pick(&[
+                "xor_hex",
+                "mask_bytes",
+                "cipher_bytes",
+                "xor_buffer",
+                "flip_hex",
+                "xor_stream",
+            ]);
+            let key = rng.irange(1, 254);
+            let b0 = rng.irange(0, 255);
+            let b1 = rng.irange(0, 255);
+            let b2 = rng.irange(0, 255);
+            let b3 = rng.irange(0, 255);
+            let prompt = format!(
+                "Write `fn {fname} hex_str` that decodes `hex_str` via `bytes.hex_dec`, XORs every byte in place with `{key}` (`b[i] = b[i] bxor {key}`), and returns `bytes.hex_enc b`."
+            );
+            let dsl = format!(
+                "fn {fname} hex_str\n  b = bytes.hex_dec hex_str\n  for i in 0..len b\n    b[i] = b[i] bxor {key}\n  bytes.hex_enc b\n"
+            );
+            let in_hex = format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+            let out_hex = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                b0 ^ key,
+                b1 ^ key,
+                b2 ^ key,
+                b3 ^ key
+            );
+            let driver = format!("out {fname} \"{in_hex}\"\n");
+            Sample {
+                category: "bytes_binary",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![out_hex],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "describe_payload",
+                "payload_len_tag",
+                "measure_blob",
+                "classify_bytes",
+                "inspect_payload",
+                "tag_blob",
+            ]);
+            let b0 = rng.irange(1, 250);
+            let b1 = rng.irange(1, 250);
+            let b2 = rng.irange(1, 250);
+            let extra = rng.irange(1, 250);
+            let prompt = format!(
+                "Write `fn {fname} v` that matches `v` by type: if `bytes`, pushes `{extra}` onto `v` and returns `\"bytes:${{len v}}\"`; if `str`, returns `\"str:${{len v}}\"`; otherwise returns `\"other\"`."
+            );
+            let dsl = format!(
+                "fn {fname} v\n  match v\n    bytes ->\n      v.push {extra}\n      \"bytes:${{len v}}\"\n    str -> \"str:${{len v}}\"\n    _ -> \"other\"\n"
+            );
+            let driver = format!("b = bytes.new [{b0} {b1} {b2}]\nout {fname} b\n");
+            Sample {
+                category: "bytes_binary",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["bytes:4".to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JSONL Serialization & Main Driver
 // ---------------------------------------------------------------------------
 
@@ -3432,7 +3997,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 5800;
+    let mut count: usize = 6600;
     let mut seed: u64 = 42;
 
     let mut i = 1;
@@ -3454,12 +4019,13 @@ fn main() {
         }
     }
 
-    // Start local zero-dependency loopback HTTP mock server for live `http.fetch` verification
-    let mock = MockHttpServer::start();
-    // Safe: single-threaded main loop before any VM execution reads MOCK_URL
+    // Bind loopback HTTP mock server first, set MOCK_URL while strictly single-threaded, then spawn worker thread
+    let (mock_listener, mock_url) = MockHttpServer::bind();
+    // SAFETY: No background threads have been spawned yet in this process.
     unsafe {
-        env::set_var("MOCK_URL", &mock.base_url);
+        env::set_var("MOCK_URL", &mock_url);
     }
+    let _mock = MockHttpServer::spawn(mock_listener);
 
     fs::create_dir_all(&out_dir).expect("create output directory");
     let out_path = Path::new(&out_dir);

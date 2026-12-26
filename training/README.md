@@ -6,24 +6,26 @@ This directory contains a complete, compiler-verified training and evaluation pi
 
 | File | Purpose |
 |---|---|
-| [`../examples/gen_dataset.rs`](../examples/gen_dataset.rs) | Generates compiler-verified, grammar-verified, 100%-unique, VM-executed datasets across **29 task families** (including 3 multi-file families) |
+| [`../examples/gen_dataset.rs`](../examples/gen_dataset.rs) | Generates compiler-verified, grammar-verified, 100%-unique, VM-executed datasets across **33 task families** (including 3 multi-file families) |
 | [`lora_config.yaml`](./lora_config.yaml) | `mlx-lm` QLoRA config tuned for `Qwen3.5-9B-4bit` on a 36 GB M3 MacBook Pro (`grad_checkpoint: true`, `mask_prompt: true`, `max_seq_length: 2048`, `iters: 1300`) |
-| [`train_mlx.sh`](./train_mlx.sh) | One-command dataset build (default `5,800` samples) + `--smoke` (5-step RAM/DeltaNet check) or full LoRA training |
+| [`train_mlx.sh`](./train_mlx.sh) | One-command dataset build (default `6,600` samples) + `--smoke` (5-step RAM/DeltaNet check) or full LoRA training |
 | [`eval_model.py`](./eval_model.py) | Evaluates base vs. LoRA models directly through `prefix-compiler check` + `run` with multi-file unpacking (`# === file: ... ===`), `min_files` separation enforcement, and an automatic loopback HTTP mock server for `http.fetch` tasks |
 | [`prefix_mask.py`](./prefix_mask.py) | Zero-dependency `ctypes` binding to `libprefix_compiler.{dylib,so}` exposing the 520-byte L1-cache `VocabMask` to Python/MLX |
 
 ---
 
-## Dataset Coverage (29 Families, 5,800 Globally Unique Samples)
+## Dataset Coverage (33 Families, 6,600 Globally Unique Samples)
 
 Every generated example is compiled (`compile` or multi-file `compile_file`), verified token-by-token against the 520-byte `VocabMask`, deduplicated globally across `train` / `valid` / `test` (0 cross-split leakage), and executed live in the VM against its hidden test driver:
 
 - **Easy (7 families, 1,400 samples):** `math`, `find_opt`, `pipe`, `concat`, `strings`, `clamp_sqrt`, `seq_utils`
-- **Medium (13 families, 2,600 samples):** `handler`, `dict`, `closure_box`, `loops`, `match_type`, `try_catch`, `recursion`, `json`, `http_routes`, `records_merge`, `defer_try`, `while_slice`, `bitwise`
-- **Hard (9 families, 1,800 samples):**
+- **Medium (15 families, 3,000 samples):** `handler`, `dict`, `closure_box`, `loops`, `match_type`, `try_catch`, `recursion`, `json`, `http_routes`, `records_merge`, `defer_try`, `while_slice`, `bitwise`, `collections_chars` (`pop`, `del`, `chr`, `ord`, `str.lines`), `fs_ops` (`fs.mkdir`, `fs.stat`, `fs.remove`, `fs.write_bytes`, `fs.read_bytes`)
+- **Hard (11 families, 2,200 samples):**
   - `fold_group` — `fold`, `any`, `all`, `group`, `vals`
   - `concurrency` — parallel `task.all` and `task.race` with comma-separated zero-arg closures
   - `http_fetch` — real GET/POST/header/JSON `http.fetch` + parallel `task.all` fan-out (live-verified via embedded loopback HTTP mock server)
+  - `cli_proc` — subprocess execution (`proc.run` with `env`/`stdin`, `proc.exit`, `str.lines`)
+  - `bytes_binary` — packed `bytes` (`T:10`), `bytes.new`/`from_str`/`to_str`, RFC 4648 base64, hex, binary magic headers, in-place XOR buffers, and `match ... bytes ->`
   - `bugfix` — code-repair tasks across 5 common v0.1 DSL bug classes
   - `refactor` — imperative loop-to-pipeline refactoring tasks
   - `multi_fn_app` — 25–55 line multi-function micro-programs (mini document store, token-bucket rate limiter, log error-latency aggregator, directed-graph BFS, stack-based RPN evaluator)
@@ -40,10 +42,10 @@ Every generated example is compiled (`compile` or multi-file `compile_file`), ve
 pip install -U mlx mlx-lm
 ```
 
-### 2. Generate the 5,800-Sample Verified Dataset & Sanity-Check the Eval Harness
+### 2. Generate the 6,600-Sample Verified Dataset & Sanity-Check the Eval Harness
 ```bash
 cargo build --release
-cargo run --release --example gen_dataset -- --out training/data --count 5800
+cargo run --release --example gen_dataset -- --out training/data --count 6600
 
 # Verify 100% Pass@1 on ground-truth solutions (full suite + hard holdout):
 python3 training/eval_model.py --backend gold
@@ -51,9 +53,9 @@ python3 training/eval_model.py --backend gold --eval-file training/data/eval_har
 ```
 
 This writes:
-- `training/data/{train,valid,test}.jsonl` — `mlx-lm` chat JSONL (`4,640` / `580` / `580`, Path 1: English DSL)
+- `training/data/{train,valid,test}.jsonl` — `mlx-lm` chat JSONL (`5,280` / `660` / `660`, Path 1: English DSL)
 - `training/data/{ir_train,ir_valid,eval_suite}.jsonl` — paired `(category, difficulty, task_type, entry_file, min_files, context_files, prompt, dsl, flat_ir, vocab_ids, test_driver, expected_stdout)` (Path 2 + automated eval)
-- `training/data/eval_hard.jsonl` — dedicated `180`-task hard holdout suite (including 60 multi-file holdout tasks)
+- `training/data/eval_hard.jsonl` — dedicated `220`-task hard holdout suite (including 60 multi-file holdout tasks)
 
 ### 3. Measure Base Qwen3.5-9B-4bit Before Training
 ```bash

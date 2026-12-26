@@ -20,6 +20,7 @@ User-defined `type` schemas start at `T:16`. Built-in types can be used in `type
 | `T:7` | `rec` | — | Record (`{k: v}`) |
 | `T:8` | `dict` | — | Insertion-ordered hash map (`dict{k: v}`) |
 | `T:9` | `fn` | — | Function or closure |
+| `T:10` | `bytes` | — | Packed mutable byte buffer (`Vec<u8>`) |
 
 ---
 
@@ -30,8 +31,8 @@ User-defined `type` schemas start at `T:16`. Built-in types can be used in `type
 | `#0` | `int` | `int x` | Convert `int`, `flt` (truncates), `bool` (`1`/`0`), or numeric `str` to `int`; returns `none` on invalid string |
 | `#1` | `float` | `float x` | Convert `int`, `flt`, `bool`, or numeric `str` to `flt`; returns `none` on invalid string |
 | `#2` | `str` | `str x` | Format any value as a UTF-8 string (zero-alloc fast path if already `str`) |
-| `#3` | `bool` | `bool x` | Truthiness conversion (`none`, `false`, `0`, `0.0`, `""`, `[]`, empty `dict` are falsy) |
-| `#4` | `type` | `type x` | Return runtime type name string (`"int"`, `"flt"`, `"str"`, `"bool"`, `"none"`, `"list"`, `"rec"`, `"dict"`, `"fn"`) |
+| `#3` | `bool` | `bool x` | Truthiness conversion (`none`, `false`, `0`, `0.0`, `""`, `[]`, empty `bytes`/`dict` are falsy) |
+| `#4` | `type` | `type x` | Return runtime type ref (`int`, `flt`, `str`, `bool`, `none`, `list`, `rec`, `dict`, `fn`, `bytes`) |
 | `#5` | `abs` | `abs x` | Absolute value of `int` or `flt` |
 | `#6` | `min` | `min(a, b)` / `min xs` | Minimum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
 | `#7` | `max` | `max(a, b)` / `max xs` | Maximum of 2+ args or of a list (`none` on empty list; unboxed `i64` fast path) |
@@ -54,15 +55,15 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#18` | `find` | `xs \| find pred` | First element where `pred(el)` is truthy, or `none` |
 | `#19` | `fold` | `xs \| fold init fn acc x -> ...` | Left fold starting from `init` |
 | `#20` | `any` | `xs \| any pred` (or `xs \| any`) | `true` if any element satisfies `pred` (or is truthy); short-circuits |
-| `#21` | `all` | `xs \| all pred` (or `xs \| all`) | `true` if all elements satisfy `pred` (or are truthy); short-circuits |
+| `#21` | `all` | `xs \| all pred` (or `xs \| all`) | `true` if all elements satisfy `pred` (or is truthy); short-circuits |
 | `#22` | `sort` | `xs \| sort` / `xs \| sort key_fn` | Return new sorted list ascending (optional key closure; unboxed `i64` fast path) |
 | `#23` | `group` | `xs \| group key_fn` | Return `dict` mapping each `key_fn(el)` to a list of matching elements (`O(N)`) |
 | `#24` | `sum` | `xs \| sum` | Numeric sum of list (`0` if empty; returns `flt` if any element is `flt`) |
 | `#25` | `uniq` | `xs \| uniq` | Deduplicate list preserving first-seen order (`O(N)` via hash set for primitives) |
-| `#26` | `take` | `xs \| take n` | First `n` elements of list (or chars of string) |
-| `#27` | `drop` | `xs \| drop n` | All elements after dropping the first `n` |
-| `#28` | `concat` | `concat a b ...` / `xs \| concat` | Concatenate 2+ lists, or flatten a list of lists one level when called with 1 arg |
-| `#29` | `rev` | `xs \| rev` | Return reversed list or reversed UTF-8 string |
+| `#26` | `take` | `xs \| take n` | First `n` elements of list, `bytes`, or chars of string |
+| `#27` | `drop` | `xs \| drop n` | All elements after dropping the first `n` (preserves `bytes`) |
+| `#28` | `concat` | `concat a b ...` / `xs \| concat` | Concatenate 2+ lists or `bytes`, or flatten one level when called with 1 arg |
+| `#29` | `rev` | `xs \| rev` | Return reversed list, `bytes`, or UTF-8 string |
 | `#30` | `keys` | `obj \| keys` | List of keys of a `dict` or field names of a `rec` |
 | `#31` | `vals` | `obj \| vals` | List of values of a `dict` or `rec` |
 
@@ -72,7 +73,7 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
-| `#32` | `split` | `s \| split sep` | Split string by `sep` into a list of strings (`sep == ""` splits into Unicode chars) |
+| `#32` | `split` | `s \| split sep` | Split string by `sep` into a list of strings (`sep == ""` splits on whitespace) |
 | `#33` | `join` | `xs \| join sep` | Join list elements (coerced to strings) with separator `sep` |
 | `#34` | `trim` | `s \| trim` | Strip leading and trailing whitespace |
 | `#35` | `lower` | `s \| lower` | Convert to lowercase |
@@ -80,8 +81,11 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#37` | `replace` | `s \| replace from to` | Replace all occurrences of `from` with `to` |
 | `#38` | `starts` | `s \| starts prefix` | `true` if `s` starts with `prefix` |
 | `#39` | `ends` | `s \| ends suffix` | `true` if `s` ends with `suffix` |
-| `#40` | `index` | `s \| index needle` | 0-based char index of first match (or list element index), or `none` if absent |
+| `#40` | `index` | `s \| index needle` | 0-based char/element/byte index of first match (`str`, `list`, or `bytes`), or `none` if absent |
 | `#41` | `repeat` | `s \| repeat n` | Repeat string `n` times (`n <= 0` returns `""`) |
+| `#42` | `chr` | `chr code` | Convert Unicode scalar `int` to a 1-char UTF-8 string |
+| `#43` | `ord` | `ord s` | Return Unicode codepoint `int` of first char in `s`, or `none` if empty |
+| `#44` | `str.lines` | `s \| str.lines` | Split string into lines stripping `\r\n` and `\n` |
 
 ---
 
@@ -96,29 +100,29 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#51` | `http.put` | `put "/path/:id:int" {k: T} req` | Register PUT route |
 | `#52` | `http.del` | `del "/path/:id:int" req` | Register DELETE route |
 | `#53` | `http.listen` | `http.listen port` / `http.listen host port` | Start multi-threaded HTTP/1.1 keep-alive server (defaults to `127.0.0.1`) |
-| `#54` | `http.send` | `http.send status body` | Construct response record `{status body}` (auto-encodes records/lists/dicts as JSON) |
-| `#55` | `http.err` | `http.err status msg` | Construct error response `{status body: {error: msg}}` |
+| `#54` | `http.send` | `http.send status body` | Construct response record `{status body}` (auto-encodes records/lists/dicts as JSON; sends `bytes` raw as `application/octet-stream`) |
+| `#55` | `http.err` | `http.err status msg` | Construct error response `{status error: msg}` |
 
 **Request record passed to route handlers (`req`):**
-- `req.method` (`str`), `req.path` (`str`), `req.params` (`rec` of typed path params), `req.query` (`dict` of query params), `req.headers` (`dict` of lowercase headers), `req.body` (`str`), `req.json` (parsed JSON value or `none`).
+- `req.path` (`str`), `req.params` (`rec` of typed path params), `req.body` (`str`), `req.bytes` (`bytes` lossless raw body), `req.json` (parsed JSON value or `none`).
 
 ### Client (`#56`)
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
-| `#56` | `http.fetch` | `http.fetch url` / `http.fetch url opts` | Real zero-dependency HTTP/1.1 TCP client (supports `Content-Length`, `Transfer-Encoding: chunked`, custom headers, JSON bodies, timeouts) |
+| `#56` | `http.fetch` | `http.fetch url` / `http.fetch url opts` | Real zero-dependency HTTP/1.1 TCP client (supports `Content-Length`, `Transfer-Encoding: chunked`, custom headers, JSON/binary `bytes` bodies, timeouts) |
 
 **`opts` record fields (all optional):**
 - `method`: `"GET"` (default), `"POST"`, `"PUT"`, `"DELETE"`, `"PATCH"`, `"HEAD"`
 - `headers`: `dict` or `rec` of request headers (e.g. `dict{"X-Token": tok}`)
 - `json`: any value — auto-serialized via `json.dump` with `Content-Type: application/json`
-- `body`: raw UTF-8 `str` body
+- `body`: raw UTF-8 `str` or `bytes` body (`bytes` sets `Content-Type: application/octet-stream` if unset)
 - `timeout_ms`: integer read/connect timeout in milliseconds (raises a catchable `fail` fault on timeout)
 
 **Response record returned by `http.fetch`:**
-- `{status: int, ok: bool, headers: dict, body: str, json: any}`
+- `{status: int, ok: bool, headers: dict, body: str, bytes: bytes, json: any}`
   - `ok` is `true` for `200 <= status < 300`
   - `headers` has lowercase header keys
-  - `json` is automatically parsed if body is valid JSON, else `none`
+  - `bytes` holds exact lossless response bytes; `body` is UTF-8 decoded; `json` is automatically parsed if valid JSON, else `none`
 
 ---
 
@@ -126,8 +130,8 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
-| `#64` | `json.parse` | `json.parse s` | Parse JSON string into `rec` / `list` / `int` / `flt` / `str` / `bool` / `none`; returns `none` on malformed JSON |
-| `#65` | `json.dump` | `json.dump val` | Serialize any value to compact JSON string |
+| `#64` | `json.parse` | `json.parse s` | Parse JSON string into `rec` / `list` / `int` / `flt` / `str` / `bool` / `none`; returns `none` on malformed JSON or depth > 128 |
+| `#65` | `json.dump` | `json.dump val` | Serialize any value to compact JSON string (cycle-safe) |
 | `#66` | `fs.read` | `fs.read path` | Read UTF-8 file contents as `str` (`fail` on I/O error) |
 | `#67` | `fs.write` | `fs.write path content` | Write UTF-8 `str` to file (creates/truncates; returns `none`) |
 | `#68` | `fs.exists` | `fs.exists path` | Return `true` if path exists on disk |
@@ -136,7 +140,12 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#71` | `env.args` | `env.args()` | Return list of CLI argument strings |
 | `#72` | `time.now` | `time.now()` | Current Unix timestamp in milliseconds (`int`) |
 | `#73` | `time.sleep` | `time.sleep ms` | Sleep for `ms` milliseconds (interruptible by `task.race` cancellation) |
-| `#74` | `time.fmt` | `time.fmt ms` | Format Unix timestamp `ms` as ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`) |
+| `#74` | `time.fmt` | `time.fmt ms` | Format duration `ms` |
+| `#75` | `fs.read_bytes` | `fs.read_bytes path` | Read raw binary file as `bytes` (`fail` on I/O error) |
+| `#76` | `fs.write_bytes` | `fs.write_bytes path data` | Write raw `bytes` (or `str`) to file (creates/truncates; returns `none`) |
+| `#77` | `fs.remove` | `fs.remove path` | Delete file or directory recursively (`fail` on I/O error) |
+| `#78` | `fs.mkdir` | `fs.mkdir path` | Recursively create directory path (`create_dir_all`) |
+| `#79` | `fs.stat` | `fs.stat path` | Return metadata record `{size: int, is_dir: bool, is_file: bool, modified_ms: int}` |
 
 ---
 
@@ -153,11 +162,24 @@ Both `#80` and `#81` execute closures **in parallel on real OS threads** (`std::
 
 ---
 
-## `#96`–`#127` — Extended Stdlib (Records, Cloning, Iteration)
+## `#96`–`#127` — Extended Stdlib (Records, Collections, CLI/OS, Bytes)
 
 | ID | Name | Signature | Behavior |
 |---|---|---|---|
-| `#96` | `copy` | `copy val` | Deep-clone any value (including nested lists, records, and dicts) so mutations do not alias the original |
+| `#96` | `copy` | `copy val` | Deep-clone any value (cycle-safe; including nested lists, records, dicts, and `bytes`) |
 | `#97` | `merge` | `merge a b` | Return a new `rec` or `dict` combining entries from `a` and `b` (`b` overrides matching keys in `a`) |
 | `#98` | `zip` | `xs \| zip ys` | Pair elements of `xs` and `ys` up to `min(len xs, len ys)` as `[[x0, y0], ...]` |
 | `#99` | `enum` | `xs \| enum` | Enumerate elements as `[{i: 0 val: x0}, {i: 1 val: x1}, ...]` |
+| `#100` | `pop` | `pop xs` / `xs.pop()` | Remove and return the last element of a mutable `list` or `bytes` (`none` if empty) |
+| `#101` | `del` | `del col key_or_idx` | Remove key from `dict` or index from `list`/`bytes` (supports negative index), returning removed value or `none` |
+| `#102` | `io.stdin` | `io.stdin()` | Read all UTF-8 text from standard input until EOF |
+| `#103` | `io.read_line` | `io.read_line()` | Read one line from standard input (stripping `\r\n` / `\n`), or `none` on EOF |
+| `#104` | `proc.run` | `proc.run cmd args [opts]` | Run external process (`opts`: optional `{cwd env stdin}`); returns `{status: int, ok: bool, stdout: str, stderr: str}` |
+| `#105` | `proc.exit` | `proc.exit code` | Unwind active `defer`s (not catchable by `try`/`catch`) and terminate with integer exit code |
+| `#106` | `bytes.new` | `bytes.new n_or_list` | Create zero-filled `bytes` of length `n`, or convert a `list<int>` (`0..=255`), `str`, or `bytes` |
+| `#107` | `bytes.from_str` | `bytes.from_str s` | Encode UTF-8 `str` as `bytes` |
+| `#108` | `bytes.to_str` | `bytes.to_str b` | Decode `bytes` as UTF-8 `str` (`fail` on invalid UTF-8) |
+| `#109` | `bytes.b64_enc` | `bytes.b64_enc data` | Encode `bytes` (or `str`) to RFC 4648 base64 `str` |
+| `#110` | `bytes.b64_dec` | `bytes.b64_dec s` | Decode RFC 4648 base64 `str` to `bytes` (`fail` on invalid input) |
+| `#111` | `bytes.hex_enc` | `bytes.hex_enc data` | Encode `bytes` (or `str`) to lowercase hex `str` |
+| `#112` | `bytes.hex_dec` | `bytes.hex_dec s` | Decode hex `str` to `bytes` (`fail` on invalid input) |

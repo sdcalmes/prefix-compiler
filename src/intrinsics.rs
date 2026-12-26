@@ -47,6 +47,9 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (39, "ends"),
     (40, "index"),
     (41, "repeat"),
+    (42, "chr"),
+    (43, "ord"),
+    (44, "str.lines"),
     // #48–#63: http
     (48, "http.app"),
     (49, "http.get"),
@@ -69,14 +72,32 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
     (72, "time.now"),
     (73, "time.sleep"),
     (74, "time.fmt"),
+    (75, "fs.read_bytes"),
+    (76, "fs.write_bytes"),
+    (77, "fs.remove"),
+    (78, "fs.mkdir"),
+    (79, "fs.stat"),
     // #80–#95: Structured Concurrency
     (80, "task.all"),
     (81, "task.race"),
-    // #96–#127: Extended Stdlib (Records, Cloning, Iteration)
+    // #96–#127: Extended Stdlib (Records, Collections, CLI/OS, Bytes)
     (96, "copy"),
     (97, "merge"),
     (98, "zip"),
     (99, "enum"),
+    (100, "pop"),
+    (101, "del"),
+    (102, "io.stdin"),
+    (103, "io.read_line"),
+    (104, "proc.run"),
+    (105, "proc.exit"),
+    (106, "bytes.new"),
+    (107, "bytes.from_str"),
+    (108, "bytes.to_str"),
+    (109, "bytes.b64_enc"),
+    (110, "bytes.b64_dec"),
+    (111, "bytes.hex_enc"),
+    (112, "bytes.hex_dec"),
 ];
 
 pub fn lookup_intrinsic(name: &str) -> Option<u16> {
@@ -109,6 +130,7 @@ pub const BUILTIN_TYPES: &[(u16, &str)] = &[
     (7, "rec"),
     (8, "dict"),
     (9, "fn"),
+    (10, "bytes"),
 ];
 
 pub const TYPE_INT: u16 = 0;
@@ -121,6 +143,7 @@ pub const TYPE_LIST: u16 = 6;
 pub const TYPE_REC: u16 = 7;
 pub const TYPE_DICT: u16 = 8;
 pub const TYPE_FN: u16 = 9;
+pub const TYPE_BYTES: u16 = 10;
 
 pub fn lookup_builtin_type(name: &str) -> Option<u16> {
     if name == "float" {
@@ -140,7 +163,9 @@ pub fn builtin_type_name(id: u16) -> Option<&'static str> {
 }
 
 /// Namespaces recognized for dotted intrinsic calls (e.g., `http.send`, `json.parse`).
-pub const INTRINSIC_NAMESPACES: &[&str] = &["http", "json", "fs", "env", "time", "task"];
+pub const INTRINSIC_NAMESPACES: &[&str] = &[
+    "http", "json", "fs", "env", "time", "task", "str", "io", "proc", "bytes",
+];
 
 pub fn is_intrinsic_namespace(name: &str) -> bool {
     INTRINSIC_NAMESPACES.contains(&name)

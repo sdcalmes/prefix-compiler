@@ -132,23 +132,25 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
             ));
         }
 
+        out.push_str("    rt.with_call_depth(|rt| {\n");
         if needs_ret_sig {
             if has_defer {
-                out.push_str("    let __defer_base = rt.defers.len();\n");
+                out.push_str("        let __defer_base = rt.defers.len();\n");
             }
-            let _ = writeln!(out, "    let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
+            let _ = writeln!(out, "        let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
             if has_defer {
-                out.push_str("    if rt.defers.len() > __defer_base {\n");
-                out.push_str("        rt.run_defers(__defer_base);\n");
-                out.push_str("    }\n");
+                out.push_str("        if rt.defers.len() > __defer_base {\n");
+                out.push_str("            rt.run_defers(__defer_base);\n");
+                out.push_str("        }\n");
             }
-            out.push_str("    match __res {\n");
-            out.push_str("        Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
-            out.push_str("        Err(e) => Err(e),\n");
-            out.push_str("    }\n");
+            out.push_str("        match __res {\n");
+            out.push_str("            Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
+            out.push_str("            Err(e) => Err(e),\n");
+            out.push_str("        }\n");
         } else {
-            let _ = writeln!(out, "    Ok({expr_code})");
+            let _ = writeln!(out, "        Ok({expr_code})");
         }
+        out.push_str("    })\n");
         out.push_str("}\n\n");
     }
 
@@ -213,6 +215,7 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
     }
     out.push_str("    match res {\n");
     out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
+    out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
     out.push_str("        Err(Sig::Throw(v)) => {\n");
     out.push_str("            eprintln!(\"uncaught fault: {}\", v.format_rt(&rt));\n");
     out.push_str("            std::process::exit(1);\n");
@@ -981,13 +984,13 @@ impl<'a> Codegen<'a> {
                             );
                         }
                         return Ok(format!(
-                            "{{ let __call: Box<dyn Fn(&mut Rt, &[Val]) -> Res> = {{ {clones_call} Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if !__args.is_empty() {{ return Err(Sig::Err(format!(\"closure expects 0 args, got {{}}\", __args.len()))); }} {inner} }}) }}; let __par: Option<ParallelFactory> = {{ {clones_par} Some(Box::new(move |__rt: &Rt| -> Option<ParallelTask> {{ {snap_stmts} Some(Box::new(move |rt: &mut Rt| -> Res {{ {restore_stmts} {inner} }})) }})) }}; Val::Closure(Rc::new(AotClosure {{ call: __call, parallel: __par }})) }}"
+                            "{{ let __call: Box<dyn Fn(&mut Rt, &[Val]) -> Res> = {{ {clones_call} Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if !__args.is_empty() {{ return Err(Sig::Err(format!(\"closure expects 0 args, got {{}}\", __args.len()))); }} rt.with_call_depth(|rt| {{ {inner} }}) }}) }}; let __par: Option<ParallelFactory> = {{ {clones_par} Some(Box::new(move |__rt: &Rt| -> Option<ParallelTask> {{ {snap_stmts} Some(Box::new(move |rt: &mut Rt| -> Res {{ {restore_stmts} rt.with_call_depth(|rt| {{ {inner} }}) }})) }})) }}; Val::Closure(Rc::new(AotClosure {{ call: __call, parallel: __par }})) }}"
                         ));
                     }
                 }
 
                 Ok(format!(
-                    "{{ {clones_call} Val::Closure(Rc::new(AotClosure {{ call: Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if __args.len() != {arity} {{ return Err(Sig::Err(format!(\"closure expects {arity} args, got {{}}\", __args.len()))); }} {arg_binds} {inner} }}), parallel: None }})) }}"
+                    "{{ {clones_call} Val::Closure(Rc::new(AotClosure {{ call: Box::new(move |rt: &mut Rt, __args: &[Val]| -> Res {{ if __args.len() != {arity} {{ return Err(Sig::Err(format!(\"closure expects {arity} args, got {{}}\", __args.len()))); }} {arg_binds} rt.with_call_depth(|rt| {{ {inner} }}) }}), parallel: None }})) }}"
                 ))
             }
             Opcode::Call => {
