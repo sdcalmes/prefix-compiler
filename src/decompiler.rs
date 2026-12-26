@@ -904,6 +904,7 @@ impl<'a> Emitter<'a> {
                     self.out.push_str("defer ");
                     let mut sub = self.spawn_inline();
                     sub.emit_stmt_node(body, 0);
+                    self.local_counter = sub.local_counter;
                     self.out.push_str(sub.out.trim_start());
                 } else {
                     self.out.push_str("defer\n");
@@ -1022,7 +1023,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn try_emit_declarative_route(&mut self, target: &Node, args: &[Node], depth: usize) -> bool {
-        let Node::FnRef(fid @ 49..=52) = target else {
+        let Node::FnRef(fid @ (49..=52 | 57)) = target else {
             return false;
         };
         if args.len() != 3 {
@@ -1075,6 +1076,7 @@ impl<'a> Emitter<'a> {
             50 => "post",
             51 => "put",
             52 => "del",
+            57 => "patch",
             _ => unreachable!(),
         };
         let req_name = self.fresh_local("req");
@@ -1282,6 +1284,22 @@ impl<'a> Emitter<'a> {
                 }
                 let ts = self.format_expr(target, PREC_POSTFIX);
                 let arg_strs: Vec<String> = args.iter().map(|a| self.format_expr(a, 0)).collect();
+                // If the last argument is a multi-line closure (e.g. `http.use fn req next ->\n  ...`
+                // or `task.timeout 500 fn ->\n  ...`), parenthesizing the call would suppress
+                // significant newlines inside `(...)`. Emit space-call syntax instead.
+                if let Some(last_node) = args.last()
+                    && matches!(last_node, Node::Fn { .. })
+                    && arg_strs.last().is_some_and(|s| s.contains('\n'))
+                    && arg_strs[..arg_strs.len() - 1].iter().all(|s| !s.contains('\n'))
+                {
+                    let mut parts = Vec::with_capacity(args.len() + 1);
+                    parts.push(ts);
+                    for a in &args[..args.len() - 1] {
+                        parts.push(self.format_expr(a, PREC_POSTFIX));
+                    }
+                    parts.push(arg_strs.into_iter().last().unwrap());
+                    return (PREC_CLOSURE, parts.join(" "));
+                }
                 (PREC_POSTFIX, format!("{ts}({})", arg_strs.join(", ")))
             }
 
@@ -1304,6 +1322,7 @@ impl<'a> Emitter<'a> {
                     // Multi-statement closure inside expression: wrap safely
                     let mut sub = self.spawn_inline();
                     sub.emit_block(body, 1);
+                    self.local_counter = sub.local_counter;
                     let indented = sub.out.trim_end();
                     format!("{header}\n{indented}")
                 };
@@ -1334,6 +1353,7 @@ impl<'a> Emitter<'a> {
                     },
                     0,
                 );
+                self.local_counter = sub.local_counter;
                 (PREC_CLOSURE, sub.out.trim_end().to_string())
             }
 
@@ -1346,6 +1366,7 @@ impl<'a> Emitter<'a> {
                     },
                     0,
                 );
+                self.local_counter = sub.local_counter;
                 (PREC_CLOSURE, sub.out.trim_end().to_string())
             }
 
@@ -1368,6 +1389,7 @@ impl<'a> Emitter<'a> {
             | Node::Out(_) => {
                 let mut sub = self.spawn_inline();
                 sub.emit_block(node, 1);
+                self.local_counter = sub.local_counter;
                 let body = sub.out.trim_end();
                 (PREC_POSTFIX, format!("(fn ->\n{body}\n)()"))
             }

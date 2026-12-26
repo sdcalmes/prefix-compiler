@@ -58,6 +58,7 @@ pub enum HttpMethod {
     Post,
     Put,
     Del,
+    Patch,
 }
 
 #[derive(Debug, Clone, PartialEq)]

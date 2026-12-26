@@ -2,21 +2,21 @@
 //! all 64 core opcodes, #0..=#99 stdlib intrinsics, and concurrent HTTP/1.1 I/O workers.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{BufRead, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{BytecodeProgram, Inst, Pat, lower_module};
 use crate::intrinsics::{
-    TYPE_ANY, TYPE_BOOL, TYPE_BYTES, TYPE_DICT, TYPE_FLT, TYPE_FN, TYPE_INT, TYPE_LIST, TYPE_NONE,
-    TYPE_REC, TYPE_STR,
+    TYPE_ANY, TYPE_ATOM, TYPE_BOOL, TYPE_BYTES, TYPE_CHAN, TYPE_DICT, TYPE_FLT, TYPE_FN, TYPE_INT,
+    TYPE_LIST, TYPE_NONE, TYPE_REC, TYPE_SET, TYPE_STR,
 };
 use crate::ir::{CompiledModule, SidecarTables, Token, decode_num_payload};
 use crate::opcode::Opcode;
@@ -236,6 +236,267 @@ impl OrderedDict {
     }
 }
 
+/// Insertion-ordered hash set with zero-allocation O(1) lookups for `str` and `int` elements.
+#[derive(Debug, Clone, Default)]
+pub struct OrderedSet {
+    items: Vec<Value>,
+    str_index: FxHashMap<Rc<str>, usize>,
+    int_index: FxHashMap<i64, usize>,
+}
+
+impl OrderedSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            str_index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            int_index: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, val: &Value) -> bool {
+        match val {
+            Value::Str(s) => self.str_index.contains_key(s.as_ref()),
+            Value::Int(n) => self.int_index.contains_key(n),
+            _ => self.items.iter().any(|x| x.structural_eq(val)),
+        }
+    }
+
+    pub fn find_non_primitive_index(&self, val: &Value) -> Option<usize> {
+        self.items.iter().position(|x| x.structural_eq(val))
+    }
+
+    pub fn insert_non_primitive(&mut self, existing: Option<usize>, val: Value) -> bool {
+        if existing.is_some() {
+            false
+        } else {
+            self.items.push(val);
+            true
+        }
+    }
+
+    pub fn insert(&mut self, val: Value) -> bool {
+        match &val {
+            Value::Str(s) => {
+                if self.str_index.contains_key(s.as_ref()) {
+                    false
+                } else {
+                    let idx = self.items.len();
+                    let s_clone = Rc::clone(s);
+                    self.items.push(val);
+                    self.str_index.insert(s_clone, idx);
+                    true
+                }
+            }
+            Value::Int(n) => {
+                let n = *n;
+                if self.int_index.contains_key(&n) {
+                    false
+                } else {
+                    let idx = self.items.len();
+                    self.items.push(val);
+                    self.int_index.insert(n, idx);
+                    true
+                }
+            }
+            _ => {
+                if self.items.iter().any(|x| x.structural_eq(&val)) {
+                    false
+                } else {
+                    self.items.push(val);
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn find_index(&self, val: &Value) -> Option<usize> {
+        match val {
+            Value::Str(s) => self.str_index.get(s.as_ref()).copied(),
+            Value::Int(n) => self.int_index.get(n).copied(),
+            _ => self.items.iter().position(|x| x.structural_eq(val)),
+        }
+    }
+
+    pub fn remove_at(&mut self, idx: usize) -> Option<Value> {
+        if idx >= self.items.len() {
+            return None;
+        }
+        let removed = self.items.remove(idx);
+        self.rebuild_indices();
+        Some(removed)
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.str_index.clear();
+        self.int_index.clear();
+        for (i, v) in self.items.iter().enumerate() {
+            match v {
+                Value::Str(s) => {
+                    self.str_index.insert(Rc::clone(s), i);
+                }
+                Value::Int(n) => {
+                    self.int_index.insert(*n, i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Value> {
+        self.items.iter()
+    }
+}
+
+// =============================================================================
+// Thread-Safe Shared Concurrency Handles (`chan` T:12, `atom` T:13)
+// =============================================================================
+
+struct ChanState {
+    queue: VecDeque<SendVal>,
+    cap: Option<usize>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+pub struct SharedChan {
+    inner: Arc<(Mutex<ChanState>, Condvar)>,
+}
+
+impl fmt::Debug for SharedChan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedChan")
+    }
+}
+
+impl SharedChan {
+    fn new(cap: Option<usize>) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(ChanState {
+                    queue: VecDeque::new(),
+                    cap,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.0.lock().unwrap().queue.len()
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.closed = true;
+        cvar.notify_all();
+    }
+
+    /// Send a value into the channel, respecting bounded capacity and cooperative cancellation.
+    /// Returns `Ok(true)` if sent, `Ok(false)` if channel is closed, `Err(Signal::Cancelled)` if cancelled.
+    fn send(&self, val: SendVal, cancel: Option<&AtomicBool>) -> Result<bool, Signal> {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Signal::Cancelled);
+            }
+            if st.closed {
+                return Ok(false);
+            }
+            if st.cap.is_none_or(|cap| st.queue.len() < cap) {
+                st.queue.push_back(val);
+                cvar.notify_one();
+                return Ok(true);
+            }
+            if cancel.is_some() {
+                let (guard, _) = cvar.wait_timeout(st, Duration::from_millis(5)).unwrap();
+                st = guard;
+            } else {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+    }
+
+    /// Receive a value from the channel, with optional timeout (ms) and cooperative cancellation.
+    /// Returns `Ok(Some(v))` on receive, `Ok(None)` on close/timeout, `Err(Signal::Cancelled)` if cancelled.
+    fn recv(
+        &self,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<SendVal>, Signal> {
+        let (lock, cvar) = &*self.inner;
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let mut st = lock.lock().unwrap();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Signal::Cancelled);
+            }
+            if let Some(v) = st.queue.pop_front() {
+                cvar.notify_one();
+                return Ok(Some(v));
+            }
+            if st.closed {
+                return Ok(None);
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(None);
+                }
+                let rem = dl.saturating_duration_since(now);
+                let wait = if cancel.is_some() {
+                    rem.min(Duration::from_millis(5))
+                } else {
+                    rem
+                };
+                let (guard, _) = cvar.wait_timeout(st, wait).unwrap();
+                st = guard;
+            } else if cancel.is_some() {
+                let (guard, _) = cvar.wait_timeout(st, Duration::from_millis(5)).unwrap();
+                st = guard;
+            } else {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedAtom {
+    inner: Arc<Mutex<SendVal>>,
+}
+
+impl fmt::Debug for SharedAtom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedAtom")
+    }
+}
+
+impl SharedAtom {
+    fn new(val: SendVal) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(val)),
+        }
+    }
+}
+
 // =============================================================================
 // Runtime Values & Closures
 // =============================================================================
@@ -275,9 +536,13 @@ pub enum Value {
     List(Rc<RefCell<Vec<Value>>>),
     Rec(Rc<RefCell<Vec<(u16, Value)>>>),
     Dict(Rc<RefCell<OrderedDict>>),
+    Set(Rc<RefCell<OrderedSet>>),
+    Chan(SharedChan),
+    Atom(SharedAtom),
     Range(i64, i64),
     FnRef(u16),
     Closure(Rc<ClosureObj>),
+    HttpNext(u64, usize),
     TypeRef(u16),
 }
 
@@ -298,8 +563,14 @@ impl Value {
             Value::List(l) => !l.borrow().is_empty(),
             Value::Rec(r) => !r.borrow().is_empty(),
             Value::Dict(d) => !d.borrow().is_empty(),
+            Value::Set(s) => !s.borrow().is_empty(),
             Value::Range(a, b) => a < b,
-            Value::FnRef(_) | Value::Closure(_) | Value::TypeRef(_) => true,
+            Value::Chan(_)
+            | Value::Atom(_)
+            | Value::FnRef(_)
+            | Value::Closure(_)
+            | Value::HttpNext(_, _)
+            | Value::TypeRef(_) => true,
         }
     }
 
@@ -314,7 +585,10 @@ impl Value {
             Value::List(_) | Value::Range(_, _) => TYPE_LIST,
             Value::Rec(_) => TYPE_REC,
             Value::Dict(_) => TYPE_DICT,
-            Value::FnRef(_) | Value::Closure(_) => TYPE_FN,
+            Value::Set(_) => TYPE_SET,
+            Value::Chan(_) => TYPE_CHAN,
+            Value::Atom(_) => TYPE_ATOM,
+            Value::FnRef(_) | Value::Closure(_) | Value::HttpNext(_, _) => TYPE_FN,
             Value::TypeRef(_) => TYPE_ANY,
         }
     }
@@ -385,6 +659,26 @@ impl Value {
                 drop(nd);
                 new_val
             }
+            Value::Set(s) => {
+                let ptr = Rc::as_ptr(s) as usize;
+                if let Some(existing) = seen.get(&ptr) {
+                    return existing.clone();
+                }
+                let src = s.borrow();
+                let new_rc = Rc::new(RefCell::new(OrderedSet::with_capacity(src.len())));
+                let new_val = Value::Set(Rc::clone(&new_rc));
+                seen.insert(ptr, new_val.clone());
+                let items: Vec<Value> = src
+                    .iter()
+                    .map(|v| v.deep_copy_inner(seen, depth + 1))
+                    .collect();
+                let mut ns = new_rc.borrow_mut();
+                for v in items {
+                    ns.insert(v);
+                }
+                drop(ns);
+                new_val
+            }
             other => other.clone(),
         }
     }
@@ -412,6 +706,8 @@ impl Value {
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Bytes(a), Value::Bytes(b)) => Rc::ptr_eq(a, b) || *a.borrow() == *b.borrow(),
+            (Value::Chan(a), Value::Chan(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (Value::Atom(a), Value::Atom(b)) => Arc::ptr_eq(&a.inner, &b.inner),
             (Value::Range(a1, b1), Value::Range(a2, b2)) => a1 == a2 && b1 == b2,
             (Value::FnRef(a), Value::FnRef(b)) => a == b,
             (Value::TypeRef(a), Value::TypeRef(b)) => a == b,
@@ -481,6 +777,32 @@ impl Value {
                                 .map(|(_, v2)| v2),
                         };
                         b_val.is_some_and(|v2| v.structural_eq_inner(v2, seen, depth + 1))
+                    })
+                };
+                seen.pop();
+                eq
+            }
+            (Value::Set(a), Value::Set(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                if seen.contains(&pair) {
+                    return true;
+                }
+                seen.push(pair);
+                let a = a.borrow();
+                let b = b.borrow();
+                let eq = if a.len() != b.len() {
+                    false
+                } else {
+                    a.iter().all(|v| match v {
+                        Value::Str(s) => b.str_index.contains_key(s.as_ref()),
+                        Value::Int(n) => b.int_index.contains_key(n),
+                        _ => b
+                            .items
+                            .iter()
+                            .any(|v2| v.structural_eq_inner(v2, seen, depth + 1)),
                     })
                 };
                 seen.pop();
@@ -567,12 +889,29 @@ impl Value {
                 seen.pop();
                 format!("dict{{{}}}", parts.join(", "))
             }
+            Value::Set(s) => {
+                let ptr = Rc::as_ptr(s) as usize;
+                if seen.contains(&ptr) {
+                    return "set[...]".to_string();
+                }
+                seen.push(ptr);
+                let parts: Vec<String> = s
+                    .borrow()
+                    .iter()
+                    .map(|v| format_repr_inner(v, tables, seen))
+                    .collect();
+                seen.pop();
+                format!("set[{}]", parts.join(", "))
+            }
+            Value::Chan(_) => "<chan>".to_string(),
+            Value::Atom(_) => "<atom>".to_string(),
             Value::Range(a, b) => format!("{a}..{b}"),
             Value::FnRef(id) => {
                 let name = tables.fn_name(*id).unwrap_or("?");
                 format!("<fn #{id}:{name}>")
             }
             Value::Closure(c) => format!("<closure/{}>", c.arity),
+            Value::HttpNext(_, _) => "<fn http.next>".to_string(),
             Value::TypeRef(id) => {
                 let name = tables.type_name(*id).unwrap_or("?");
                 format!("<type T:{id}:{name}>")
@@ -674,13 +1013,20 @@ impl IterState {
     }
 }
 
-/// Registered HTTP route (from `get`/`post`/`put`/`del` / `#49..#52`).
+/// Registered HTTP route (from `get`/`post`/`put`/`del`/`patch` / `#49..#52|#57`).
 #[derive(Debug, Clone)]
 pub struct RegisteredRoute {
     pub method: String,
     pub path: String,
     pub schema_type: Option<u16>,
     pub handler: Value,
+}
+
+struct ActiveHttpDispatch {
+    id: u64,
+    method: String,
+    req_path: String,
+    json_body: Option<Value>,
 }
 
 pub struct Vm {
@@ -694,8 +1040,11 @@ pub struct Vm {
     /// Optional request cap for `http.listen` (useful for deterministic testing).
     pub max_http_requests: Option<usize>,
     pub routes: Vec<RegisteredRoute>,
+    pub middlewares: Vec<Value>,
+    http_dispatch_stack: Vec<ActiveHttpDispatch>,
+    next_http_dispatch_id: u64,
     defers: Vec<DeferEntry>,
-    /// Optional cooperative cancellation flag for structured concurrency (`task.all` / `task.race`).
+    /// Optional cooperative cancellation flag for structured concurrency (`task.all` / `task.race` / `task.timeout`).
     cancel: Option<Arc<AtomicBool>>,
     // Pre-interned Rc<str> literal pool (zero heap alloc on Inst::PushStr)
     str_pool: Vec<Rc<str>>,
@@ -716,6 +1065,8 @@ pub struct Vm {
     /// Optional in-memory stdin buffer for deterministic testing of `io.stdin` / `io.read_line`.
     pub stdin_override: Option<Cursor<Vec<u8>>>,
     pending_http_bytes: Option<Vec<u8>>,
+    pending_http_headers: Option<Vec<(String, String)>>,
+    pending_http_query: Option<String>,
 }
 
 impl Vm {
@@ -738,6 +1089,9 @@ impl Vm {
             live_stdout: false,
             max_http_requests: None,
             routes: Vec::new(),
+            middlewares: Vec::new(),
+            http_dispatch_stack: Vec::new(),
+            next_http_dispatch_id: 1,
             defers: Vec::new(),
             cancel: None,
             str_pool,
@@ -754,6 +1108,8 @@ impl Vm {
             exit_code: None,
             stdin_override: None,
             pending_http_bytes: None,
+            pending_http_headers: None,
+            pending_http_query: None,
         })
     }
 
@@ -778,6 +1134,9 @@ impl Vm {
             live_stdout,
             max_http_requests: None,
             routes: Vec::new(),
+            middlewares: Vec::new(),
+            http_dispatch_stack: Vec::new(),
+            next_http_dispatch_id: 1,
             defers: Vec::new(),
             cancel: Some(cancel),
             str_pool,
@@ -794,6 +1153,8 @@ impl Vm {
             exit_code: None,
             stdin_override: None,
             pending_http_bytes: None,
+            pending_http_headers: None,
+            pending_http_query: None,
         }
     }
 
@@ -845,7 +1206,7 @@ impl Vm {
         self.finish_signal(res)
     }
 
-    /// Dispatch an HTTP request against registered declarative routes, enforcing
+    /// Dispatch an HTTP request against registered middlewares and declarative routes, enforcing
     /// path-param parsing and T:id schema validation (400/422 before calling handler).
     pub fn dispatch_http(
         &mut self,
@@ -853,6 +1214,78 @@ impl Vm {
         req_path: &str,
         json_body: Option<Value>,
     ) -> Result<Value, VmError> {
+        let raw_bytes_val = self.pending_http_bytes.take().unwrap_or_default();
+        let raw_body_str = String::from_utf8_lossy(&raw_bytes_val).into_owned();
+        let raw_headers = self.pending_http_headers.take().unwrap_or_default();
+        let raw_query = self.pending_http_query.take().unwrap_or_default();
+
+        let mut hdr_dict = OrderedDict::with_capacity(raw_headers.len());
+        for (k, v) in raw_headers {
+            hdr_dict.set(Value::Str(Rc::from(k)), Value::Str(Rc::from(v)));
+        }
+
+        let k_params = self.module.tables.intern_key("params");
+        let k_json = self.module.tables.intern_key("json");
+        let k_path = self.module.tables.intern_key("path");
+        let k_body = self.module.tables.intern_key("body");
+        let k_bytes = self.module.tables.intern_key("bytes");
+        let k_method = self.module.tables.intern_key("method");
+        let k_headers = self.module.tables.intern_key("headers");
+        let k_query = self.module.tables.intern_key("query");
+
+        let req = Value::Rec(Rc::new(RefCell::new(vec![
+            (k_params, Value::Rec(Rc::new(RefCell::new(Vec::new())))),
+            (k_json, json_body.clone().unwrap_or(Value::None)),
+            (k_path, Value::Str(Rc::from(req_path))),
+            (k_body, Value::Str(Rc::from(raw_body_str))),
+            (k_bytes, Value::Bytes(Rc::new(RefCell::new(raw_bytes_val)))),
+            (k_method, Value::Str(Rc::from(method.to_ascii_uppercase()))),
+            (k_headers, Value::Dict(Rc::new(RefCell::new(hdr_dict)))),
+            (k_query, Value::Str(Rc::from(raw_query))),
+        ])));
+
+        let dispatch_id = self.next_http_dispatch_id;
+        self.next_http_dispatch_id = self.next_http_dispatch_id.wrapping_add(1);
+        self.http_dispatch_stack.push(ActiveHttpDispatch {
+            id: dispatch_id,
+            method: method.to_string(),
+            req_path: req_path.to_string(),
+            json_body,
+        });
+        let res = self.run_http_chain(dispatch_id, 0, req);
+        self.http_dispatch_stack.pop();
+        self.finish_signal(res)
+    }
+
+    fn run_http_chain(&mut self, dispatch_id: u64, mw_idx: usize, req: Value) -> EvalResult {
+        if mw_idx < self.middlewares.len() {
+            let mw = self.middlewares[mw_idx].clone();
+            let next_fn = Value::HttpNext(dispatch_id, mw_idx + 1);
+            return self.call_value(mw, vec![req, next_fn]);
+        }
+        let Some(active) = self
+            .http_dispatch_stack
+            .iter()
+            .rev()
+            .find(|d| d.id == dispatch_id)
+        else {
+            return Err(Signal::Error(
+                "http middleware `next` called outside active request".to_string(),
+            ));
+        };
+        let method = active.method.clone();
+        let req_path = active.req_path.clone();
+        let json_body = active.json_body.clone();
+        self.dispatch_http_route(&method, &req_path, json_body, req)
+    }
+
+    fn dispatch_http_route(
+        &mut self,
+        method: &str,
+        req_path: &str,
+        json_body: Option<Value>,
+        req: Value,
+    ) -> EvalResult {
         let routes = self.routes.clone();
         for route in routes {
             if !route.method.eq_ignore_ascii_case(method) {
@@ -940,27 +1373,19 @@ impl Vm {
                 }
             }
 
+            // Populate parsed `params` into `req` while keeping any fields added by middleware
             let k_params = self.module.tables.intern_key("params");
-            let k_json = self.module.tables.intern_key("json");
-            let k_path = self.module.tables.intern_key("path");
-            let k_body = self.module.tables.intern_key("body");
-            let k_bytes = self.module.tables.intern_key("bytes");
-            let raw_bytes_val = self
-                .pending_http_bytes
-                .take()
-                .unwrap_or_default();
-            let raw_body_str = String::from_utf8_lossy(&raw_bytes_val).into_owned();
-            let req = Value::Rec(Rc::new(RefCell::new(vec![
-                (k_params, Value::Rec(Rc::new(RefCell::new(params_fields)))),
-                (k_json, json_body.unwrap_or(Value::None)),
-                (k_path, Value::Str(Rc::from(req_path))),
-                (k_body, Value::Str(Rc::from(raw_body_str))),
-                (k_bytes, Value::Bytes(Rc::new(RefCell::new(raw_bytes_val)))),
-            ])));
-            let res = self.call_unary(&route.handler, req);
-            return self.finish_signal(res);
+            if let Value::Rec(r) = &req {
+                let params_val = Value::Rec(Rc::new(RefCell::new(params_fields)));
+                let mut fields = r.borrow_mut();
+                if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == k_params) {
+                    *slot = params_val;
+                } else {
+                    fields.push((k_params, params_val));
+                }
+            }
+            return self.call_unary(&route.handler, req);
         }
-        self.pending_http_bytes = None;
         Ok(self.make_http_err(404, "not found"))
     }
 
@@ -1057,8 +1482,12 @@ impl Vm {
             };
 
             self.pending_http_bytes = job.raw_bytes;
+            self.pending_http_headers = Some(job.headers);
+            self.pending_http_query = Some(job.query);
             let response_val = if let Some(err_msg) = parse_err {
                 self.pending_http_bytes = None;
+                self.pending_http_headers = None;
+                self.pending_http_query = None;
                 self.make_http_err(400, &err_msg)
             } else {
                 match self.dispatch_http(&job.method, &job.path, json_body) {
@@ -1089,6 +1518,7 @@ impl Vm {
     }
 
     fn format_http_response(&self, val: &Value) -> HttpReply {
+        let mut extra_headers: Vec<(String, String)> = Vec::new();
         if let Value::Rec(r) = val {
             let fields = r.borrow();
             let mut status: Option<i64> = None;
@@ -1104,6 +1534,32 @@ impl Vm {
                         }
                         "body" => body = Some(v.clone()),
                         "error" => error = Some(v.clone()),
+                        "headers" => match v {
+                            Value::Dict(d) => {
+                                for (hk, hv) in d.borrow().iter() {
+                                    let ks = hk.format_with_tables(&self.module.tables);
+                                    let vs = hv.format_with_tables(&self.module.tables);
+                                    if !ks.contains(['\r', '\n', ':'])
+                                        && !vs.contains(['\r', '\n'])
+                                    {
+                                        extra_headers.push((ks, vs));
+                                    }
+                                }
+                            }
+                            Value::Rec(hr) => {
+                                for (hkid, hv) in hr.borrow().iter() {
+                                    if let Some(ks) = self.module.tables.keys.get(*hkid as usize) {
+                                        let vs = hv.format_with_tables(&self.module.tables);
+                                        if !ks.contains(['\r', '\n', ':'])
+                                            && !vs.contains(['\r', '\n'])
+                                        {
+                                            extra_headers.push((ks.clone(), vs));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -1114,16 +1570,23 @@ impl Vm {
                     return (
                         code,
                         "application/json",
+                        extra_headers,
                         format!("{{\"error\":{err_json}}}").into_bytes(),
                     );
                 }
                 if let Some(b) = body {
                     if let Value::Bytes(raw) = b {
-                        return (code, "application/octet-stream", raw.borrow().clone());
+                        return (
+                            code,
+                            "application/octet-stream",
+                            extra_headers,
+                            raw.borrow().clone(),
+                        );
                     }
                     return (
                         code,
                         "application/json",
+                        extra_headers,
                         dump_json(&b, &self.module.tables).into_bytes(),
                     );
                 }
@@ -1132,6 +1595,7 @@ impl Vm {
         (
             200,
             "application/json",
+            extra_headers,
             dump_json(val, &self.module.tables).into_bytes(),
         )
     }
@@ -1215,6 +1679,7 @@ impl Vm {
                 let local_base = self.local_stack.len();
                 self.exec_chunk(chunk_id, param_base, 1, local_base)
             }
+            Value::HttpNext(did, next_idx) => self.run_http_chain(*did, *next_idx, arg),
             other => Err(Signal::Error(format!(
                 "attempted to call non-callable value `{}`",
                 other.format_with_tables(&self.module.tables)
@@ -1269,6 +1734,16 @@ impl Vm {
                     self.local_stack.push(Slot::Val(a));
                 }
                 self.exec_chunk(cl.chunk_id, param_base, param_len, local_base)
+            }
+            Value::HttpNext(did, next_idx) => {
+                if args.len() != 1 {
+                    return Err(Signal::Error(format!(
+                        "http middleware `next` expects 1 arg, got {}",
+                        args.len()
+                    )));
+                }
+                let req = args.into_iter().next().unwrap();
+                self.run_http_chain(did, next_idx, req)
             }
             other => Err(Signal::Error(format!(
                 "attempted to call non-callable value `{}`",
@@ -1565,6 +2040,18 @@ impl Vm {
                                 )
                             }
                         }
+                        Value::HttpNext(did, next_idx) => {
+                            if n != 1 {
+                                self.val_stack.truncate(start - 1);
+                                Err(Signal::Error(format!(
+                                    "http middleware `next` expects 1 arg, got {n}"
+                                )))
+                            } else {
+                                let req = self.val_stack.pop().unwrap();
+                                self.val_stack.pop(); // pop target
+                                self.run_http_chain(did, next_idx, req)
+                            }
+                        }
                         other => {
                             self.val_stack.truncate(start - 1);
                             Err(Signal::Error(format!(
@@ -1668,6 +2155,10 @@ impl Vm {
                         Value::Range(a, b) => IterState::Range(a, b),
                         Value::List(l) => IterState::List { list: l, idx: 0 },
                         Value::Bytes(b) => IterState::Bytes { bytes: b, idx: 0 },
+                        Value::Set(s) => IterState::Vec {
+                            items: s.borrow().iter().cloned().collect(),
+                            idx: 0,
+                        },
                         Value::Str(s) => IterState::Vec {
                             items: s
                                 .chars()
@@ -2151,6 +2642,8 @@ impl Vm {
                         Value::Str(s) => s.chars().count() as i64,
                         Value::Rec(r) => r.borrow().len() as i64,
                         Value::Dict(d) => d.borrow().len() as i64,
+                        Value::Set(s) => s.borrow().len() as i64,
+                        Value::Chan(c) => c.len() as i64,
                         Value::Range(a, b) => (b - a).max(0),
                         _ => unwind_or_err!(Signal::Error(
                             "<LEN> requires collection or string".to_string()
@@ -2174,6 +2667,7 @@ impl Vm {
                             _ => false,
                         },
                         Value::Dict(d) => d.borrow().contains_key(&item),
+                        Value::Set(s) => s.borrow().contains(&item),
                         Value::Rec(r) => match item {
                             Value::Str(key) => self
                                 .module
@@ -2739,6 +3233,156 @@ impl Vm {
                     None => return Ok(Value::None),
                 }
             }
+            // #82 task.timeout(ms, fn) -> runs closure with cooperative cancellation after `ms` ms
+            82 => {
+                let ms_val = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::Int(0)
+                };
+                let task = if arg_len >= 2 {
+                    std::mem::replace(&mut self.val_stack[arg_base + 1], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let ms = as_i64(&ms_val)?.max(0) as u64;
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                let parent_cancel = self.cancel.clone();
+
+                if let Some(send_task) = to_send_val(&task, &self.module.tables) {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let program = Arc::clone(&self.program);
+                    let tables_snap = self.module.tables.clone();
+                    let live_stdout = self.live_stdout;
+
+                    let outcome: Option<(Result<SendVal, SendSignal>, Vec<String>)> =
+                        thread::scope(|scope| {
+                            let (tx, rx) = mpsc::channel();
+                            let c = Arc::clone(&cancel);
+                            scope.spawn(move || {
+                                let mut worker =
+                                    Vm::new_worker(tables_snap, program, Arc::clone(&c), live_stdout);
+                                let task_val = from_send_val(send_task, &mut worker.module.tables);
+                                let res = match worker.call_value(task_val, vec![]) {
+                                    Ok(v) => match to_send_val(&v, &worker.module.tables) {
+                                        Some(sv) => Ok(sv),
+                                        None => Err(SendSignal::Error(
+                                            "task.timeout result contains non-sendable mutable box"
+                                                .to_string(),
+                                        )),
+                                    },
+                                    Err(sig) => Err(to_send_signal(sig, &worker.module.tables)),
+                                };
+                                let _ = tx.send((res, worker.stdout));
+                            });
+                            loop {
+                                if parent_cancel
+                                    .as_ref()
+                                    .is_some_and(|pc| pc.load(Ordering::Relaxed))
+                                {
+                                    cancel.store(true, Ordering::Release);
+                                    return Some((Err(SendSignal::Cancelled), Vec::new()));
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    cancel.store(true, Ordering::Release);
+                                    return None;
+                                }
+                                let rem = deadline.saturating_duration_since(now);
+                                let wait = if parent_cancel.is_some() {
+                                    rem.min(Duration::from_millis(5))
+                                } else {
+                                    rem
+                                };
+                                match rx.recv_timeout(wait) {
+                                    Ok(pair) => return Some(pair),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                                }
+                            }
+                        });
+
+                    return match outcome {
+                        Some((Ok(sv), out_lines)) => {
+                            self.stdout.extend(out_lines);
+                            Ok(from_send_val(sv, &mut self.module.tables))
+                        }
+                        Some((Err(sig), out_lines)) => {
+                            self.stdout.extend(out_lines);
+                            Err(from_send_signal(sig, &mut self.module.tables))
+                        }
+                        None => Err(Signal::Throw(Value::Str(Rc::from("task.timeout")))),
+                    };
+                }
+
+                // Fallback for closures capturing outer mutable <BOX>: cooperative timer thread
+                let timer_cancel = Arc::new(AtomicBool::new(false));
+                let done = Arc::new(AtomicBool::new(false));
+                let prev_cancel = self.cancel.replace(Arc::clone(&timer_cancel));
+                let res = thread::scope(|scope| {
+                    let tc = Arc::clone(&timer_cancel);
+                    let dn = Arc::clone(&done);
+                    let pc = parent_cancel.clone();
+                    scope.spawn(move || {
+                        while !dn.load(Ordering::Acquire) {
+                            if pc.as_ref().is_some_and(|p| p.load(Ordering::Relaxed))
+                                || Instant::now() >= deadline
+                            {
+                                tc.store(true, Ordering::Release);
+                                break;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            thread::sleep(rem.min(Duration::from_millis(5)));
+                        }
+                    });
+                    let r = self.call_value(task, vec![]);
+                    done.store(true, Ordering::Release);
+                    r
+                });
+                self.cancel = prev_cancel;
+                return match res {
+                    Err(Signal::Cancelled) => {
+                        if parent_cancel
+                            .as_ref()
+                            .is_some_and(|p| p.load(Ordering::Relaxed))
+                        {
+                            Err(Signal::Cancelled)
+                        } else {
+                            Err(Signal::Throw(Value::Str(Rc::from("task.timeout"))))
+                        }
+                    }
+                    other => other,
+                };
+            }
+            // #90 atom.swap(a, fn) -> atomically apply `fn(cur)` under mutex and return new value
+            90 => {
+                let atom_val = if arg_len >= 1 {
+                    std::mem::replace(&mut self.val_stack[arg_base], Value::None)
+                } else {
+                    Value::None
+                };
+                let func = if arg_len >= 2 {
+                    std::mem::replace(&mut self.val_stack[arg_base + 1], Value::None)
+                } else {
+                    Value::None
+                };
+                self.val_stack.truncate(arg_base);
+                let Value::Atom(atom) = atom_val else {
+                    return Err(Signal::Error("atom.swap expects an atom handle".to_string()));
+                };
+                let mut guard = atom.inner.lock().unwrap();
+                let cur = from_send_val(guard.clone(), &mut self.module.tables);
+                let next_val = self.call_unary(&func, cur)?;
+                let Some(next_sv) = to_send_val(&next_val, &self.module.tables) else {
+                    return Err(Signal::Error(
+                        "atom.swap result contains non-sendable value".to_string(),
+                    ));
+                };
+                *guard = next_sv;
+                drop(guard);
+                return Ok(next_val);
+            }
             _ => {}
         }
 
@@ -2900,7 +3544,28 @@ impl Vm {
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             }
-            // #24 sum (borrows list directly, zero clone!)
+            // #13 sin(x)
+            13 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Float(f.sin()))
+            }
+            // #14 cos(x)
+            14 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Float(f.cos()))
+            }
+            // #15 atan2(y, x)
+            15 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (
+                    as_f64(args.first().unwrap_or(&Value::Int(0))),
+                    as_f64(args.get(1).unwrap_or(&Value::Int(0))),
+                ) {
+                    (Ok(y), Ok(x)) => Ok(Value::Float(y.atan2(x))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            // #24 sum (borrows list/set directly, zero clone!)
             24 => {
                 let args = &self.val_stack[arg_base..arg_base + arg_len];
                 match args.first() {
@@ -2908,11 +3573,15 @@ impl Vm {
                         let items = l.borrow();
                         sum_slice(&items)
                     }
+                    Some(Value::Set(s)) => {
+                        let items = s.borrow();
+                        sum_slice(&items.items)
+                    }
                     Some(Value::Range(a, b)) => {
                         let n = (*b - *a).max(0);
                         Ok(Value::Int(n * (*a + *b - 1) / 2))
                     }
-                    _ => Err(Signal::Error("expected list or range".to_string())),
+                    _ => Err(Signal::Error("expected list, set, or range".to_string())),
                 }
             }
             // #25 uniq (O(N) via HashSet for primitive values)
@@ -3276,13 +3945,14 @@ impl Vm {
                     Value::List(Rc::new(RefCell::new(Vec::new()))),
                 )]))))
             }
-            // #49..=#52 http.get / post / put / del
-            49..=52 => {
+            // #49..=#52 | #57 http.get / post / put / del / patch
+            49..=52 | 57 => {
                 let method = match id {
                     49 => "GET",
                     50 => "POST",
                     51 => "PUT",
                     52 => "DELETE",
+                    57 => "PATCH",
                     _ => unreachable!(),
                 };
                 let args = &self.val_stack[arg_base..arg_base + arg_len];
@@ -3306,7 +3976,7 @@ impl Vm {
                     Value::None
                 })
             }
-            // #54 http.send
+            // #54 http.send(status, body [, headers])
             54 => {
                 let status = self
                     .val_stack
@@ -3318,12 +3988,19 @@ impl Vm {
                 } else {
                     Value::None
                 };
+                let headers = if arg_len >= 3 {
+                    Some(self.val_stack[arg_base + 2].clone())
+                } else {
+                    None
+                };
                 let k_status = self.module.tables.intern_key("status");
                 let k_body = self.module.tables.intern_key("body");
-                Ok(Value::Rec(Rc::new(RefCell::new(vec![
-                    (k_status, status),
-                    (k_body, body),
-                ]))))
+                let mut fields = vec![(k_status, status), (k_body, body)];
+                if let Some(hdrs) = headers {
+                    let k_headers = self.module.tables.intern_key("headers");
+                    fields.push((k_headers, hdrs));
+                }
+                Ok(Value::Rec(Rc::new(RefCell::new(fields))))
             }
             // #55 http.err
             55 => {
@@ -3358,6 +4035,32 @@ impl Vm {
                     Err(e) => Err(e),
                 }
             }
+            // #58 http.use(fn) -> register router middleware `fn req next -> resp`
+            58 => {
+                let mw = if arg_len >= 1 {
+                    self.val_stack[arg_base].clone()
+                } else {
+                    Value::None
+                };
+                match mw {
+                    Value::FnRef(_) | Value::Closure(_) => {
+                        self.middlewares.push(mw);
+                        Ok(Value::None)
+                    }
+                    _ => Err(Signal::Error(
+                        "http.use expects a middleware function".to_string(),
+                    )),
+                }
+            }
+            // #59 url.encode(s) -> RFC 3986 percent-encoded str
+            59 => as_str(self.val_stack[arg_base..arg_base + arg_len].first())
+                .map(|s| Value::Str(Rc::from(url_encode(s)))),
+            // #60 url.decode(s) -> percent-decoded str (throws on invalid escape/UTF-8)
+            60 => as_str(self.val_stack[arg_base..arg_base + arg_len].first()).and_then(|s| {
+                url_decode(s)
+                    .map(|dec| Value::Str(Rc::from(dec)))
+                    .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))
+            }),
 
             // #64 json.parse
             64 => {
@@ -3530,6 +4233,109 @@ impl Vm {
                     Err(e) => Err(e),
                 }
             }
+            // #83 chan.new([cap]) -> bounded or unbounded channel handle
+            83 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    None | Some(Value::None) => Ok(Value::Chan(SharedChan::new(None))),
+                    Some(v) => as_i64(v).and_then(|cap| {
+                        if cap <= 0 {
+                            Err(Signal::Error(
+                                "chan.new capacity must be a positive integer".to_string(),
+                            ))
+                        } else {
+                            Ok(Value::Chan(SharedChan::new(Some(cap as usize))))
+                        }
+                    }),
+                }
+            }
+            // #84 chan.send(ch, val) -> bool (true if sent, false if closed)
+            84 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Chan(ch)), Some(val)) => {
+                        let ch = ch.clone();
+                        match to_send_val(val, &self.module.tables) {
+                            Some(sv) => ch.send(sv, self.cancel.as_deref()).map(Value::Bool),
+                            None => Err(Signal::Error(
+                                "chan.send value contains non-sendable mutable box or cycle"
+                                    .to_string(),
+                            )),
+                        }
+                    }
+                    _ => Err(Signal::Error("chan.send expects (chan, value)".to_string())),
+                }
+            }
+            // #85 chan.recv(ch [, timeout_ms]) -> value or none on close/timeout
+            85 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::Chan(ch)) => {
+                        let ch = ch.clone();
+                        let timeout_ms = match args.get(1) {
+                            None | Some(Value::None) => Ok(None),
+                            Some(v) => as_i64(v).map(|ms| Some(ms.max(0) as u64)),
+                        };
+                        match timeout_ms {
+                            Ok(tm) => ch.recv(tm, self.cancel.as_deref()).map(|opt| match opt {
+                                Some(sv) => from_send_val(sv, &mut self.module.tables),
+                                None => Value::None,
+                            }),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => Err(Signal::Error(
+                        "chan.recv expects (chan [, timeout_ms])".to_string(),
+                    )),
+                }
+            }
+            // #86 chan.close(ch) -> none
+            86 => match self.val_stack[arg_base..arg_base + arg_len].first() {
+                Some(Value::Chan(ch)) => {
+                    ch.close();
+                    Ok(Value::None)
+                }
+                _ => Err(Signal::Error("chan.close expects a chan handle".to_string())),
+            },
+            // #87 atom.new(val) -> thread-safe atomic cell handle
+            87 => {
+                let val = self.val_stack[arg_base..arg_base + arg_len]
+                    .first()
+                    .unwrap_or(&Value::None);
+                match to_send_val(val, &self.module.tables) {
+                    Some(sv) => Ok(Value::Atom(SharedAtom::new(sv))),
+                    None => Err(Signal::Error(
+                        "atom.new value contains non-sendable mutable box or cycle".to_string(),
+                    )),
+                }
+            }
+            // #88 atom.get(a) -> current value
+            88 => match self.val_stack[arg_base..arg_base + arg_len].first() {
+                Some(Value::Atom(a)) => {
+                    let sv = a.inner.lock().unwrap().clone();
+                    Ok(from_send_val(sv, &mut self.module.tables))
+                }
+                _ => Err(Signal::Error("atom.get expects an atom handle".to_string())),
+            },
+            // #89 atom.set(a, val) -> val
+            89 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Atom(a)), Some(val)) => {
+                        match to_send_val(val, &self.module.tables) {
+                            Some(sv) => {
+                                *a.inner.lock().unwrap() = sv;
+                                Ok(val.clone())
+                            }
+                            None => Err(Signal::Error(
+                                "atom.set value contains non-sendable mutable box or cycle"
+                                    .to_string(),
+                            )),
+                        }
+                    }
+                    _ => Err(Signal::Error("atom.set expects (atom, value)".to_string())),
+                }
+            }
             // #96 copy (deep-clone value)
             96 => {
                 let args = &self.val_stack[arg_base..arg_base + arg_len];
@@ -3648,8 +4454,15 @@ impl Vm {
                             Ok(Value::None)
                         }
                     }
+                    (Some(Value::Set(s)), Some(val)) => {
+                        let idx = s.borrow().find_index(val);
+                        Ok(idx
+                            .and_then(|i| s.borrow_mut().remove_at(i))
+                            .unwrap_or(Value::None))
+                    }
                     _ => Err(Signal::Error(
-                        "del expects (dict, key), (list, int), or (bytes, int)".to_string(),
+                        "del expects (dict, key), (set, val), (list, int), or (bytes, int)"
+                            .to_string(),
                     )),
                 }
             }
@@ -3899,6 +4712,210 @@ impl Vm {
                     .map(|raw| Value::Bytes(Rc::new(RefCell::new(raw))))
                     .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))
             }),
+            // #113 log(x [, base]) -> natural log (or log_base(x))
+            113 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match as_f64(args.first().unwrap_or(&Value::Int(0))) {
+                    Ok(x) if x <= 0.0 || x.is_nan() => Err(Signal::Throw(Value::Str(Rc::from(
+                        "log domain error: argument must be > 0",
+                    )))),
+                    Ok(x) => match args.get(1) {
+                        None | Some(Value::None) => Ok(Value::Float(x.ln())),
+                        Some(bv) => match as_f64(bv) {
+                            Ok(b) if b <= 0.0 || b == 1.0 || b.is_nan() => Err(Signal::Throw(
+                                Value::Str(Rc::from("log domain error: invalid base")),
+                            )),
+                            Ok(b) => Ok(Value::Float(x.log(b))),
+                            Err(e) => Err(e),
+                        },
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+            // #114 exp(x) -> e^x
+            114 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                as_f64(args.first().unwrap_or(&Value::Int(0))).map(|f| Value::Float(f.exp()))
+            }
+            // #115 rand() -> uniform float in [0.0, 1.0)
+            115 => Ok(Value::Float(csprng_f64())),
+            // #116 crypto.sha256(str_or_bytes) -> 64-char lowercase hex str
+            116 => match self.val_stack[arg_base..arg_base + arg_len].first() {
+                Some(Value::Str(s)) => Ok(Value::Str(Rc::from(hex_encode(&sha256_raw(
+                    s.as_bytes(),
+                ))))),
+                Some(Value::Bytes(b)) => Ok(Value::Str(Rc::from(hex_encode(&sha256_raw(
+                    &b.borrow(),
+                ))))),
+                _ => Err(Signal::Error(
+                    "crypto.sha256 expects str or bytes".to_string(),
+                )),
+            },
+            // #117 crypto.hmac_sha256(key, msg) -> 64-char lowercase hex str
+            117 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let key_bytes = match args.first() {
+                    Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+                    Some(Value::Bytes(b)) => Ok(b.borrow().clone()),
+                    _ => Err(Signal::Error(
+                        "crypto.hmac_sha256 expects (str|bytes, str|bytes)".to_string(),
+                    )),
+                };
+                let msg_bytes = match args.get(1) {
+                    Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+                    Some(Value::Bytes(b)) => Ok(b.borrow().clone()),
+                    _ => Err(Signal::Error(
+                        "crypto.hmac_sha256 expects (str|bytes, str|bytes)".to_string(),
+                    )),
+                };
+                match (key_bytes, msg_bytes) {
+                    (Ok(k), Ok(m)) => Ok(Value::Str(Rc::from(hex_encode(&hmac_sha256_raw(&k, &m))))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            // #118 crypto.random_bytes(n) -> n OS-CSPRNG bytes
+            118 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match as_i64(args.first().unwrap_or(&Value::Int(0))) {
+                    Ok(n) if n < 0 => Err(Signal::Error(
+                        "crypto.random_bytes length must be non-negative".to_string(),
+                    )),
+                    Ok(n) => {
+                        let mut buf = vec![0u8; n as usize];
+                        fill_random_bytes(&mut buf)
+                            .map(|()| Value::Bytes(Rc::new(RefCell::new(buf))))
+                            .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            // #119 crypto.eq(a, b) -> constant-time equality on str/bytes
+            119 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let a_bytes = match args.first() {
+                    Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+                    Some(Value::Bytes(b)) => Ok(b.borrow().clone()),
+                    _ => Err(Signal::Error(
+                        "crypto.eq expects (str|bytes, str|bytes)".to_string(),
+                    )),
+                };
+                let b_bytes = match args.get(1) {
+                    Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+                    Some(Value::Bytes(b)) => Ok(b.borrow().clone()),
+                    _ => Err(Signal::Error(
+                        "crypto.eq expects (str|bytes, str|bytes)".to_string(),
+                    )),
+                };
+                match (a_bytes, b_bytes) {
+                    (Ok(a), Ok(b)) => Ok(Value::Bool(constant_time_eq(&a, &b))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            // #120 set([iterable]) -> insertion-ordered hash set (T:11)
+            120 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    None | Some(Value::None) => {
+                        Ok(Value::Set(Rc::new(RefCell::new(OrderedSet::new()))))
+                    }
+                    Some(Value::Set(s)) => {
+                        Ok(Value::Set(Rc::new(RefCell::new(s.borrow().clone()))))
+                    }
+                    Some(Value::Dict(d)) => {
+                        let borrow = d.borrow();
+                        let mut set = OrderedSet::with_capacity(borrow.len());
+                        for (k, _) in borrow.iter() {
+                            set.insert(k.clone());
+                        }
+                        Ok(Value::Set(Rc::new(RefCell::new(set))))
+                    }
+                    Some(other) => collect_iterable(other.clone()).map(|items| {
+                        let mut set = OrderedSet::with_capacity(items.len());
+                        for item in items {
+                            set.insert(item);
+                        }
+                        Value::Set(Rc::new(RefCell::new(set)))
+                    }),
+                }
+            }
+            // #121 set.add(s, val) -> bool (true if newly inserted)
+            121 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Set(s)), Some(val)) => {
+                        let inserted = if matches!(val, Value::Str(_) | Value::Int(_)) {
+                            s.borrow_mut().insert(val.clone())
+                        } else {
+                            let existing = s.borrow().find_non_primitive_index(val);
+                            s.borrow_mut().insert_non_primitive(existing, val.clone())
+                        };
+                        Ok(Value::Bool(inserted))
+                    }
+                    _ => Err(Signal::Error("set.add expects (set, value)".to_string())),
+                }
+            }
+            // #122 set.del(s, val) -> bool (true if present and removed)
+            122 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Set(s)), Some(val)) => {
+                        let idx = s.borrow().find_index(val);
+                        let removed = idx.and_then(|i| s.borrow_mut().remove_at(i)).is_some();
+                        Ok(Value::Bool(removed))
+                    }
+                    _ => Err(Signal::Error("set.del expects (set, value)".to_string())),
+                }
+            }
+            // #123 set.union(a, b) -> new set
+            123 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Set(a)), Some(Value::Set(b))) => {
+                        let mut out = a.borrow().clone();
+                        for v in b.borrow().iter() {
+                            out.insert(v.clone());
+                        }
+                        Ok(Value::Set(Rc::new(RefCell::new(out))))
+                    }
+                    _ => Err(Signal::Error("set.union expects (set, set)".to_string())),
+                }
+            }
+            // #124 set.inter(a, b) -> new set
+            124 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Set(a)), Some(Value::Set(b))) => {
+                        let ab = a.borrow();
+                        let bb = b.borrow();
+                        let mut out = OrderedSet::with_capacity(ab.len().min(bb.len()));
+                        for v in ab.iter() {
+                            if bb.contains(v) {
+                                out.insert(v.clone());
+                            }
+                        }
+                        Ok(Value::Set(Rc::new(RefCell::new(out))))
+                    }
+                    _ => Err(Signal::Error("set.inter expects (set, set)".to_string())),
+                }
+            }
+            // #125 set.diff(a, b) -> new set
+            125 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match (args.first(), args.get(1)) {
+                    (Some(Value::Set(a)), Some(Value::Set(b))) => {
+                        let ab = a.borrow();
+                        let bb = b.borrow();
+                        let mut out = OrderedSet::with_capacity(ab.len());
+                        for v in ab.iter() {
+                            if !bb.contains(v) {
+                                out.insert(v.clone());
+                            }
+                        }
+                        Ok(Value::Set(Rc::new(RefCell::new(out))))
+                    }
+                    _ => Err(Signal::Error("set.diff expects (set, set)".to_string())),
+                }
+            }
             _ => Err(Signal::Error(format!("unimplemented intrinsic #{id}"))),
         };
         self.val_stack.truncate(arg_base);
@@ -3906,11 +4923,13 @@ impl Vm {
     }
 }
 
-type HttpReply = (i64, &'static str, Vec<u8>);
+type HttpReply = (i64, &'static str, Vec<(String, String)>, Vec<u8>);
 
 struct HttpJob {
     method: String,
     path: String,
+    query: String,
+    headers: Vec<(String, String)>,
     content_type: Option<String>,
     raw_bytes: Option<Vec<u8>>,
     reply: mpsc::SyncSender<HttpReply>,
@@ -3978,20 +4997,22 @@ fn serve_io_connection(
         let method = parts.next().unwrap_or("GET").to_string();
         let raw_target = parts.next().unwrap_or("/");
         let version = parts.next().unwrap_or("HTTP/1.1");
-        let path = raw_target
+        let (path_s, query_s) = raw_target
             .split_once('?')
-            .map(|(p, _)| p)
-            .unwrap_or(raw_target)
-            .to_string();
+            .unwrap_or((raw_target, ""));
+        let path = path_s.to_string();
+        let query = query_s.to_string();
 
         let mut content_length: usize = 0;
         let mut invalid_content_length = false;
         let mut content_type: Option<String> = None;
         let mut keep_alive = version.ends_with("1.1");
+        let mut req_headers: Vec<(String, String)> = Vec::new();
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim();
                 let vl = v.trim();
+                req_headers.push((kl.to_ascii_lowercase(), vl.to_string()));
                 if kl.eq_ignore_ascii_case("content-length") {
                     match vl.parse::<usize>() {
                         Ok(n) => content_length = n,
@@ -4059,6 +5080,8 @@ fn serve_io_connection(
             .send(HttpJob {
                 method,
                 path,
+                query,
+                headers: req_headers,
                 content_type,
                 raw_bytes,
                 reply: reply_tx.clone(),
@@ -4067,24 +5090,34 @@ fn serve_io_connection(
         {
             break;
         }
-        let Ok((status_code, resp_ct, payload_bytes)) = reply_rx.recv() else {
+        let Ok((status_code, resp_ct, extra_headers, payload_bytes)) = reply_rx.recv() else {
             break;
         };
         let reason = http_status_reason(status_code);
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+        let has_custom_ct = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
         let ct_hdr = if resp_ct == "application/json" {
             "application/json; charset=utf-8"
         } else {
             resp_ct
         };
-        let header = format!(
-            "HTTP/1.1 {status_code} {reason}\r\n\
-             Content-Type: {ct_hdr}\r\n\
-             Content-Length: {}\r\n\
-             Connection: {conn_hdr}\r\n\
-             \r\n",
+        let mut header = format!("HTTP/1.1 {status_code} {reason}\r\n");
+        if !has_custom_ct {
+            header.push_str(&format!("Content-Type: {ct_hdr}\r\n"));
+        }
+        for (hk, hv) in &extra_headers {
+            if !hk.eq_ignore_ascii_case("content-length")
+                && !hk.eq_ignore_ascii_case("connection")
+            {
+                header.push_str(&format!("{hk}: {hv}\r\n"));
+            }
+        }
+        header.push_str(&format!(
+            "Content-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
             payload_bytes.len()
-        );
+        ));
         let mut wire = Vec::with_capacity(header.len() + payload_bytes.len());
         wire.extend_from_slice(header.as_bytes());
         wire.extend_from_slice(&payload_bytes);
@@ -4284,8 +5317,14 @@ fn value_matches_type(val: &Value, tid: u16, tables: &SidecarTables) -> bool {
         TYPE_LIST => matches!(val, Value::List(_) | Value::Range(_, _)),
         TYPE_REC => matches!(val, Value::Rec(_)),
         TYPE_DICT => matches!(val, Value::Dict(_)),
-        TYPE_FN => matches!(val, Value::FnRef(_) | Value::Closure(_)),
+        TYPE_FN => matches!(
+            val,
+            Value::FnRef(_) | Value::Closure(_) | Value::HttpNext(_, _)
+        ),
         TYPE_BYTES => matches!(val, Value::Bytes(_)),
+        TYPE_SET => matches!(val, Value::Set(_)),
+        TYPE_CHAN => matches!(val, Value::Chan(_)),
+        TYPE_ATOM => matches!(val, Value::Atom(_)),
         user_tid => {
             let Some(schema) = tables.type_schema(user_tid) else {
                 return false;
@@ -4334,6 +5373,8 @@ fn http_status_reason(code: i64) -> &'static str {
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         422 => "Unprocessable Entity",
@@ -4453,12 +5494,15 @@ fn collect_iterable(v: Value) -> Result<Vec<Value>, Signal> {
             Err(l) => Ok(l.borrow().clone()),
         },
         Value::Bytes(b) => Ok(b.borrow().iter().map(|&x| Value::Int(x as i64)).collect()),
+        Value::Set(s) => Ok(s.borrow().iter().cloned().collect()),
         Value::Range(a, b) => Ok((a..b).map(Value::Int).collect()),
         Value::Str(s) => Ok(s
             .chars()
             .map(|c| Value::Str(Rc::from(c.to_string())))
             .collect()),
-        _ => Err(Signal::Error("expected list, bytes, or range".to_string())),
+        _ => Err(Signal::Error(
+            "expected list, set, bytes, or range".to_string(),
+        )),
     }
 }
 
@@ -4495,6 +5539,20 @@ fn dump_json_inner(val: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
             }
             seen.push(ptr);
             let parts: Vec<String> = l
+                .borrow()
+                .iter()
+                .map(|v| dump_json_inner(v, tables, seen))
+                .collect();
+            seen.pop();
+            format!("[{}]", parts.join(","))
+        }
+        Value::Set(s) => {
+            let ptr = Rc::as_ptr(s) as usize;
+            if seen.contains(&ptr) {
+                return "null".to_string();
+            }
+            seen.push(ptr);
+            let parts: Vec<String> = s
                 .borrow()
                 .iter()
                 .map(|v| dump_json_inner(v, tables, seen))
@@ -4539,6 +5597,7 @@ fn dump_json_inner(val: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
             seen.pop();
             format!("{{{}}}", parts.join(","))
         }
+        Value::Chan(_) | Value::Atom(_) => "null".to_string(),
         other => escape_json_str(&other.format_with_tables(tables)),
     }
 }
@@ -4769,6 +5828,7 @@ impl<'a> JsonParser<'a> {
 // Thread-Safe Value Snapshots (for Structured Parallel `task.all` / `task.race`)
 // =============================================================================
 
+#[derive(Clone)]
 enum SendVal {
     None,
     Bool(bool),
@@ -4779,6 +5839,9 @@ enum SendVal {
     List(Vec<SendVal>),
     Rec(Vec<(String, SendVal)>),
     Dict(Vec<(SendVal, SendVal)>),
+    Set(Vec<SendVal>),
+    Chan(SharedChan),
+    Atom(SharedAtom),
     Range(i64, i64),
     FnRef(u16),
     TypeRef(u16),
@@ -4813,9 +5876,12 @@ fn to_send_val_inner(v: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
         Value::Float(f) => SendVal::Float(*f),
         Value::Str(s) => SendVal::Str(s.to_string()),
         Value::Bytes(b) => SendVal::Bytes(b.borrow().clone()),
+        Value::Chan(c) => SendVal::Chan(c.clone()),
+        Value::Atom(a) => SendVal::Atom(a.clone()),
         Value::Range(a, b) => SendVal::Range(*a, *b),
         Value::FnRef(id) => SendVal::FnRef(*id),
         Value::TypeRef(tid) => SendVal::TypeRef(*tid),
+        Value::HttpNext(_, _) => return None,
         Value::List(l) => {
             let ptr = Rc::as_ptr(l) as usize;
             if seen.contains(&ptr) {
@@ -4878,6 +5944,24 @@ fn to_send_val_inner(v: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
             seen.pop();
             SendVal::Dict(out)
         }
+        Value::Set(s) => {
+            let ptr = Rc::as_ptr(s) as usize;
+            if seen.contains(&ptr) {
+                return None;
+            }
+            seen.push(ptr);
+            let borrow = s.borrow();
+            let mut out = Vec::with_capacity(borrow.len());
+            for item in borrow.iter() {
+                let Some(sv) = to_send_val_inner(item, tables, seen) else {
+                    seen.pop();
+                    return None;
+                };
+                out.push(sv);
+            }
+            seen.pop();
+            SendVal::Set(out)
+        }
         Value::Closure(cl) => {
             let ptr = Rc::as_ptr(cl) as usize;
             if seen.contains(&ptr) {
@@ -4928,6 +6012,8 @@ fn from_send_val(sv: SendVal, tables: &mut SidecarTables) -> Value {
         SendVal::Float(f) => Value::Float(f),
         SendVal::Str(s) => Value::Str(Rc::from(s)),
         SendVal::Bytes(b) => Value::Bytes(Rc::new(RefCell::new(b))),
+        SendVal::Chan(c) => Value::Chan(c),
+        SendVal::Atom(a) => Value::Atom(a),
         SendVal::Range(a, b) => Value::Range(a, b),
         SendVal::FnRef(id) => Value::FnRef(id),
         SendVal::TypeRef(tid) => Value::TypeRef(tid),
@@ -4954,6 +6040,13 @@ fn from_send_val(sv: SendVal, tables: &mut SidecarTables) -> Value {
                 d.set(from_send_val(k, tables), from_send_val(v, tables));
             }
             Value::Dict(Rc::new(RefCell::new(d)))
+        }
+        SendVal::Set(items) => {
+            let mut s = OrderedSet::with_capacity(items.len());
+            for item in items {
+                s.insert(from_send_val(item, tables));
+            }
+            Value::Set(Rc::new(RefCell::new(s)))
         }
         SendVal::Closure {
             chunk_id,
@@ -5622,5 +6715,211 @@ fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
         out.push((hi << 4) | lo);
     }
     Ok(out)
+}
+
+// =============================================================================
+// Pure-Rust URL Percent-Encoding & Cryptographic Primitives (Zero Dependencies)
+// =============================================================================
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn url_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("truncated percent-escape in url.decode".to_string());
+                }
+                let hi = hex_nibble(bytes[i + 1])
+                    .ok_or_else(|| "invalid hex digit in url.decode".to_string())?;
+                let lo = hex_nibble(bytes[i + 2])
+                    .ok_or_else(|| "invalid hex digit in url.decode".to_string())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 in url.decode: {e}"))
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_raw(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k0 = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_raw(key);
+        k0[..32].copy_from_slice(&hashed);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for &b in &k0 {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_raw(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k0[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256_raw(&outer)
+}
+
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(buf).is_ok()
+        {
+            return Ok(());
+        }
+    }
+    // Fallback PRNG seeded from OS RandomState + nanosecond clock + atomic counter
+    static FALLBACK_CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    let mut seed = RandomState::new().hash_one((
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        FALLBACK_CTR.fetch_add(1, Ordering::Relaxed),
+    ));
+    for chunk in buf.chunks_mut(8) {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    Ok(())
+}
+
+fn csprng_f64() -> f64 {
+    let mut buf = [0u8; 8];
+    let _ = fill_random_bytes(&mut buf);
+    let u = u64::from_le_bytes(buf);
+    ((u >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let min_len = a.len().min(b.len());
+    for i in 0..min_len {
+        diff |= (a[i] ^ b[i]) as usize;
+    }
+    std::hint::black_box(diff) == 0
 }
 
