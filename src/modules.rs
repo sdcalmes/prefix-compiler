@@ -16,7 +16,9 @@ use crate::compiler::{CompileError, CompileOptions, compile_program_with_options
 use crate::ir::{CompiledModule, SidecarTables, Span};
 use crate::parser::parse;
 
-const VIRTUAL_STD_MODULES: &[&str] = &["http", "json", "fs", "env", "time", "task", "math"];
+const VIRTUAL_STD_MODULES: &[&str] = &[
+    "http", "json", "fs", "env", "time", "task", "math", "net", "re", "db",
+];
 
 /// Compile a `.plang` file from disk, resolving and linking any local `use` module imports.
 pub fn compile_file(path: impl AsRef<Path>) -> Result<CompiledModule, CompileError> {
@@ -82,6 +84,33 @@ impl ModuleLoader {
                             span,
                         });
                     }
+                }
+                TopItem::ExternCrate {
+                    name,
+                    version,
+                    path,
+                    features,
+                    span,
+                } => {
+                    let resolved_path = path.map(|p| {
+                        let pb = PathBuf::from(&p);
+                        if pb.is_absolute() {
+                            p
+                        } else {
+                            let joined = base_dir.join(pb);
+                            fs::canonicalize(&joined)
+                                .unwrap_or(joined)
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                    });
+                    entry_items.push(TopItem::ExternCrate {
+                        name,
+                        version,
+                        path: resolved_path,
+                        features,
+                        span,
+                    });
                 }
                 other => entry_items.push(other),
             }
@@ -171,10 +200,37 @@ impl ModuleLoader {
                         });
                     }
                 }
+                TopItem::ExternCrate {
+                    name,
+                    version,
+                    path,
+                    features,
+                    span,
+                } => {
+                    let resolved_path = path.map(|p| {
+                        let pb = PathBuf::from(&p);
+                        if pb.is_absolute() {
+                            p
+                        } else {
+                            let joined = base_dir.join(pb);
+                            fs::canonicalize(&joined)
+                                .unwrap_or(joined)
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                    });
+                    raw_items.push(TopItem::ExternCrate {
+                        name,
+                        version,
+                        path: resolved_path,
+                        features,
+                        span,
+                    });
+                }
                 TopItem::Stmt(s) => {
                     return Err(CompileError {
                         message: format!(
-                            "imported module `{module_name}` may only contain `use`, `type`, and `fn` declarations"
+                            "imported module `{module_name}` may only contain `use`, `type`, `fn`, and `extern` declarations"
                         ),
                         span: s.span,
                     });
@@ -327,7 +383,7 @@ fn rewrite_top_item(
                 all_pub_fns,
             )?;
         }
-        TopItem::Use { .. } => {}
+        TopItem::Use { .. } | TopItem::ExternCrate { .. } | TopItem::ExternFn { .. } => {}
     }
     Ok(())
 }

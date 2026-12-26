@@ -5,20 +5,189 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::intrinsics::FIRST_USER_FN_ID;
-use crate::ir::{CompiledModule, NumValue, Token, decode_num_payload};
+use crate::intrinsics::{FIRST_USER_FN_ID, is_ext_intrinsic};
+use crate::ir::{
+    CompiledModule, ExternFn, ExternType, NumValue, Token, decode_num_payload,
+    peek_resolved_token, read_resolved_token,
+};
 use crate::opcode::Opcode;
 use crate::vm::skip_node;
 
 const AOT_RUNTIME_TEMPLATE: &str = include_str!("aot_runtime.rs");
+const NET_NATIVE_SRC: &str = include_str!("net_native.rs");
+const REGEX_ENGINE_SRC: &str = include_str!("regex_engine.rs");
+const SQLITE_NATIVE_SRC: &str = include_str!("sqlite_native.rs");
+const TLS_NATIVE_SRC: &str = include_str!("tls_native.rs");
 
-/// Emit a complete, self-contained Rust source file for `module`.
+/// Build configuration for Tier 3 AOT native compilation.
+#[derive(Debug, Clone, Default)]
+pub struct AotBuildOptions {
+    /// Generate a Cargo project (`Cargo.toml` + `src/main.rs` + `src/aot_runtime.rs`) and build
+    /// with `cargo build --release`. Automatically enabled when `extern crate` is declared.
+    pub cargo_mode: bool,
+    /// Optional directory where the generated Cargo project is written and preserved.
+    pub cargo_dir: Option<PathBuf>,
+    /// Enable native OpenSSL HTTPS/TLS support in `http.fetch` (`--tls`).
+    pub enable_tls: bool,
+    /// Enable embedded SQLite support for `db.*` (`--sqlite`).
+    pub enable_sqlite: bool,
+    /// Optional base directory of the source `.plang` file for resolving relative `extern crate` paths.
+    pub source_dir: Option<PathBuf>,
+}
+
+/// Emit a complete, self-contained Rust source file for `module` (default pure zero-dep mode).
 pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
-    let mut out = String::with_capacity(AOT_RUNTIME_TEMPLATE.len() + module.tokens.len() * 24);
+    emit_rust_with_options(module, &AotBuildOptions::default())
+}
+
+/// Emit a complete, self-contained Rust source file for `module` with custom AOT options.
+pub fn emit_rust_with_options(
+    module: &CompiledModule,
+    opts: &AotBuildOptions,
+) -> Result<String, String> {
+    let generated_body = emit_generated_module_code(module)?;
+    let mut out = String::with_capacity(
+        AOT_RUNTIME_TEMPLATE.len()
+            + NET_NATIVE_SRC.len()
+            + REGEX_ENGINE_SRC.len()
+            + generated_body.len()
+            + 1024,
+    );
     out.push_str(AOT_RUNTIME_TEMPLATE);
+    out.push_str("\nmod net_native {\n");
+    out.push_str(NET_NATIVE_SRC);
+    out.push_str("\n}\n\nmod regex_engine {\n");
+    out.push_str(REGEX_ENGINE_SRC);
+    out.push_str("\n}\n");
+    if opts.enable_sqlite {
+        out.push_str("\n#[cfg(any(plang_sqlite, feature = \"plang_sqlite\"))]\nmod sqlite_native {\n");
+        out.push_str(SQLITE_NATIVE_SRC);
+        out.push_str("\n}\n");
+    }
+    if opts.enable_tls {
+        out.push_str("\n#[cfg(any(plang_tls, feature = \"plang_tls\"))]\nmod tls_native {\n");
+        out.push_str(TLS_NATIVE_SRC);
+        out.push_str("\n}\n");
+    }
+    out.push_str(&generated_body);
+    Ok(out)
+}
+
+fn emit_extern_wrapper(out: &mut String, ef: &ExternFn) {
+    let arity = ef.params.len();
+    let _ = writeln!(
+        out,
+        "fn ext_fn_{}(rt: &mut Rt, args: &[Val]) -> Res {{",
+        ef.fn_id
+    );
+    let _ = writeln!(
+        out,
+        "    if args.len() != {arity} {{ return Err(Sig::Throw(Val::Str(Rc::from(format!(\"extern fn `{}` expects {arity} args, got {{}}\", args.len()))))); }}",
+        ef.name
+    );
+    let mut call_args = Vec::with_capacity(arity);
+    for (i, (_pname, pty)) in ef.params.iter().enumerate() {
+        match pty {
+            ExternType::Int => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_i64(&args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::Flt => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_f64(&args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::Bool => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_bool(&args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::Str => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_str(&args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::Bytes => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_bytes(&args[{i}])?;");
+                call_args.push(format!("__a{i}.as_slice()"));
+            }
+            ExternType::None => {
+                call_args.push("()".to_string());
+            }
+            ExternType::Any => {
+                let _ = writeln!(out, "    let __a{i} = args[{i}].format_rt(rt);");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::ListInt => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_list_i64(&args[{i}])?;");
+                call_args.push(format!("__a{i}.as_slice()"));
+            }
+            ExternType::ListFlt => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_list_f64(&args[{i}])?;");
+                call_args.push(format!("__a{i}.as_slice()"));
+            }
+            ExternType::ListStr | ExternType::ListAny => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_list_str(rt, &args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::Rec => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_rec_map(rt, &args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::DictStr => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_dict_str(rt, &args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::DictInt => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_dict_i64(rt, &args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+            ExternType::DictFlt => {
+                let _ = writeln!(out, "    let __a{i} = ext_to_dict_f64(rt, &args[{i}])?;");
+                call_args.push(format!("__a{i}"));
+            }
+        }
+    }
+    if ef.fallible {
+        let _ = writeln!(
+            out,
+            "    let __ret = {}({}).map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))?;",
+            ef.rust_path,
+            call_args.join(", ")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    let __ret = {}({});",
+            ef.rust_path,
+            call_args.join(", ")
+        );
+    }
+    match ef.ret {
+        ExternType::Int => out.push_str("    Ok(Val::Int(__ret as i64))\n"),
+        ExternType::Flt => out.push_str("    Ok(Val::Float(__ret as f64))\n"),
+        ExternType::Bool => out.push_str("    Ok(Val::Bool(__ret))\n"),
+        ExternType::Str => out.push_str("    Ok(Val::Str(Rc::from(__ret)))\n"),
+        ExternType::Bytes => {
+            out.push_str("    Ok(Val::Bytes(Rc::new(RefCell::new(Vec::<u8>::from(__ret)))))\n")
+        }
+        ExternType::None => out.push_str("    let _ = __ret;\n    Ok(Val::None)\n"),
+        ExternType::Any => out.push_str("    Ok(Val::Str(Rc::from(__ret.to_string())))\n"),
+        ExternType::ListInt => out.push_str("    Ok(ext_from_list_i64(__ret))\n"),
+        ExternType::ListFlt => out.push_str("    Ok(ext_from_list_f64(__ret))\n"),
+        ExternType::ListStr | ExternType::ListAny => {
+            out.push_str("    Ok(ext_from_list_str(__ret))\n")
+        }
+        ExternType::Rec => out.push_str("    Ok(ext_from_rec_map(rt, __ret))\n"),
+        ExternType::DictStr => out.push_str("    Ok(ext_from_dict_str(__ret))\n"),
+        ExternType::DictInt => out.push_str("    Ok(ext_from_dict_i64(__ret))\n"),
+        ExternType::DictFlt => out.push_str("    Ok(ext_from_dict_f64(__ret))\n"),
+    }
+    out.push_str("}\n\n");
+}
+
+fn emit_generated_module_code(module: &CompiledModule) -> Result<String, String> {
+    let mut out = String::with_capacity(module.tokens.len() * 24 + 512);
     out.push_str("\n// =============================================================================\n");
     out.push_str("// Generated AOT Module Code\n");
     out.push_str("// =============================================================================\n\n");
@@ -56,10 +225,12 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
     while pos < tokens.len() {
         match tokens[pos] {
             Token::Op(Opcode::Use) | Token::Op(Opcode::Export) => {
-                pos += 2;
+                pos += 1;
+                let _ = read_resolved_token(tokens, &mut pos)?;
             }
             Token::Op(Opcode::Type) => {
-                pos += 2; // <TYPE> T:id
+                pos += 1;
+                let _ = read_resolved_token(tokens, &mut pos)?; // T:id
                 let n = match tokens.get(pos) {
                     Some(&Token::Arity(n)) => {
                         pos += 1;
@@ -67,15 +238,14 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
                     }
                     other => return Err(format!("expected Arity in <TYPE>, got {other:?}")),
                 };
-                pos += n * 2;
+                for _ in 0..(n * 2) {
+                    let _ = read_resolved_token(tokens, &mut pos)?;
+                }
             }
             Token::Op(Opcode::Def) => {
                 pos += 1;
-                let fn_id = match tokens.get(pos) {
-                    Some(&Token::Fn(id)) => {
-                        pos += 1;
-                        id
-                    }
+                let fn_id = match read_resolved_token(tokens, &mut pos)? {
+                    Token::Fn(id) => id,
                     other => return Err(format!("expected FnId after <DEF>, got {other:?}")),
                 };
                 let arity = match tokens.get(pos) {
@@ -154,6 +324,11 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
         out.push_str("}\n\n");
     }
 
+    // 3b. Emit typed marshaling wrappers for `extern fn` declarations
+    for ef in &module.externs.fns {
+        emit_extern_wrapper(&mut out, ef);
+    }
+
     // 4. Emit bare expression runner if module had no `#main`
     if let Some((start, end)) = bare_expr {
         out.push_str("fn __run_bare(rt: &mut Rt) -> Res {\n");
@@ -180,7 +355,7 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
         out.push_str("}\n\n");
     }
 
-    // 5. Emit dynamic user-function dispatch table (for first-class FnRef calls)
+    // 5. Emit dynamic user-function, extern-function, and extended-stdlib dispatch table
     out.push_str("fn dispatch_user(rt: &mut Rt, id: u16, args: &[Val]) -> Res {\n");
     out.push_str("    match id {\n");
     for &(fn_id, arity, _, _) in &fn_defs {
@@ -194,6 +369,20 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
             let _ = write!(out, ", &args[{i}]");
         }
         out.push_str(")\n        }\n");
+    }
+    for ef in &module.externs.fns {
+        if !fn_arities.contains_key(&ef.fn_id) {
+            let _ = writeln!(out, "        {} => ext_fn_{}(rt, args),", ef.fn_id, ef.fn_id);
+        }
+    }
+    for (idx, name) in module.tables.fns.iter().enumerate() {
+        let fid = FIRST_USER_FN_ID + idx as u16;
+        if is_ext_intrinsic(name)
+            && !fn_arities.contains_key(&fid)
+            && module.externs.lookup_fn_by_id(fid).is_none()
+        {
+            let _ = writeln!(out, "        {fid} => rt_ext_intrinsic(rt, {name:?}, args),");
+        }
     }
     out.push_str("        _ => Err(Sig::Err(format!(\"undefined function #{id}\"))),\n");
     out.push_str("    }\n}\n\n");
@@ -234,16 +423,37 @@ pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
     Ok(out)
 }
 
-/// Compile `module` into a standalone optimized native binary at `out_bin` using `rustc -O`.
+/// Compile `module` into a standalone optimized native binary at `out_bin` using `rustc -O`
+/// (or automatically using Cargo when `extern crate` declarations are present).
 /// If `emit_rs` is `Some(path)`, writes and preserves the generated Rust source there.
 pub fn build_native_binary(
     module: &CompiledModule,
     out_bin: impl AsRef<Path>,
     emit_rs: Option<&Path>,
 ) -> Result<(), String> {
-    let rs_src = emit_rust(module)?;
-    let out_bin = out_bin.as_ref();
+    build_native_binary_with_options(module, out_bin, emit_rs, &AotBuildOptions::default())
+}
 
+/// Compile `module` into a native binary with explicit Tier 3 AOT options (`--cargo`, `--tls`, `--sqlite`).
+pub fn build_native_binary_with_options(
+    module: &CompiledModule,
+    out_bin: impl AsRef<Path>,
+    emit_rs: Option<&Path>,
+    opts: &AotBuildOptions,
+) -> Result<(), String> {
+    let out_bin = out_bin.as_ref();
+    if let Some(parent) = out_bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
+    }
+
+    let use_cargo = opts.cargo_mode || opts.cargo_dir.is_some() || !module.externs.crates.is_empty();
+    if use_cargo {
+        return build_cargo_binary(module, out_bin, emit_rs, opts);
+    }
+
+    let rs_src = emit_rust_with_options(module, opts)?;
     let (rs_path, cleanup) = if let Some(p) = emit_rs {
         (p.to_path_buf(), false)
     } else {
@@ -263,22 +473,24 @@ pub fn build_native_binary(
     {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
     }
-    if let Some(parent) = out_bin.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
-    }
 
     fs::write(&rs_path, &rs_src)
         .map_err(|e| format!("failed to write generated Rust `{}`: {e}", rs_path.display()))?;
 
-    let output = Command::new("rustc")
-        .arg("-O")
+    let mut cmd = Command::new("rustc");
+    cmd.arg("-O")
         .arg("--edition=2024")
         .arg("-C")
         .arg("opt-level=3")
         .arg("-C")
-        .arg("strip=symbols")
+        .arg("strip=symbols");
+    if opts.enable_tls {
+        cmd.arg("--cfg").arg("plang_tls");
+    }
+    if opts.enable_sqlite {
+        cmd.arg("--cfg").arg("plang_sqlite");
+    }
+    let output = cmd
         .arg(&rs_path)
         .arg("-o")
         .arg(out_bin)
@@ -292,6 +504,167 @@ pub fn build_native_binary(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("rustc failed to compile AOT output:\n{stderr}"));
+    }
+    Ok(())
+}
+
+fn build_cargo_binary(
+    module: &CompiledModule,
+    out_bin: &Path,
+    emit_rs: Option<&Path>,
+    opts: &AotBuildOptions,
+) -> Result<(), String> {
+    let (proj_dir, cleanup) = if let Some(ref dir) = opts.cargo_dir {
+        (dir.clone(), false)
+    } else {
+        let uniq = format!(
+            "prefix_aot_cargo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        (std::env::temp_dir().join(uniq), true)
+    };
+
+    let src_dir = proj_dir.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("failed to create Cargo project dir `{}`: {e}", src_dir.display()))?;
+
+    // 1. Write Cargo.toml
+    let bin_name = "plang_app";
+    let mut cargo_toml = format!(
+        "[package]\nname = \"{bin_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nplang_tls = []\nplang_sqlite = []\n\n[profile.release]\nopt-level = 3\nstrip = true\n\n[dependencies]\n"
+    );
+    let base_dir = opts
+        .source_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    for c in &module.externs.crates {
+        let mut parts = Vec::new();
+        if let Some(ref v) = c.version {
+            parts.push(format!("version = {v:?}"));
+        }
+        if let Some(ref p) = c.path {
+            let pb = PathBuf::from(p);
+            let abs = if pb.is_absolute() {
+                pb
+            } else {
+                let joined = base_dir.join(pb);
+                fs::canonicalize(&joined).unwrap_or(joined)
+            };
+            parts.push(format!("path = {:?}", abs.to_string_lossy()));
+        }
+        if !c.features.is_empty() {
+            let feats: Vec<String> = c.features.iter().map(|f| format!("{f:?}")).collect();
+            parts.push(format!("features = [{}]", feats.join(", ")));
+        }
+        if parts.is_empty() {
+            parts.push("version = \"*\"".to_string());
+        }
+        let _ = writeln!(cargo_toml, "{} = {{ {} }}", c.name, parts.join(", "));
+    }
+    fs::write(proj_dir.join("Cargo.toml"), &cargo_toml)
+        .map_err(|e| format!("failed to write Cargo.toml: {e}"))?;
+
+    // 2. Write src/aot_runtime.rs (stripping the crate-level `#![allow(...)]` line so `include!` is valid)
+    let runtime_body = AOT_RUNTIME_TEMPLATE
+        .split_once('\n')
+        .map(|(_, rest)| rest)
+        .unwrap_or(AOT_RUNTIME_TEMPLATE);
+    fs::write(src_dir.join("aot_runtime.rs"), runtime_body)
+        .map_err(|e| format!("failed to write src/aot_runtime.rs: {e}"))?;
+    fs::write(src_dir.join("net_native.rs"), NET_NATIVE_SRC)
+        .map_err(|e| format!("failed to write src/net_native.rs: {e}"))?;
+    fs::write(src_dir.join("regex_engine.rs"), REGEX_ENGINE_SRC)
+        .map_err(|e| format!("failed to write src/regex_engine.rs: {e}"))?;
+    if opts.enable_sqlite {
+        fs::write(src_dir.join("sqlite_native.rs"), SQLITE_NATIVE_SRC)
+            .map_err(|e| format!("failed to write src/sqlite_native.rs: {e}"))?;
+    }
+    if opts.enable_tls {
+        fs::write(src_dir.join("tls_native.rs"), TLS_NATIVE_SRC)
+            .map_err(|e| format!("failed to write src/tls_native.rs: {e}"))?;
+    }
+
+    // 3. Write src/main.rs
+    let generated_body = emit_generated_module_code(module)?;
+    let mut main_rs = String::with_capacity(generated_body.len() + 512);
+    main_rs.push_str("#![allow(unused, dead_code, unused_variables, unused_mut, unused_parens, unreachable_code, unexpected_cfgs, clippy::all)]\n\n");
+    main_rs.push_str("mod net_native;\n");
+    main_rs.push_str("mod regex_engine;\n");
+    if opts.enable_sqlite {
+        main_rs.push_str("#[cfg(feature = \"plang_sqlite\")]\nmod sqlite_native;\n");
+    }
+    if opts.enable_tls {
+        main_rs.push_str("#[cfg(feature = \"plang_tls\")]\nmod tls_native;\n");
+    }
+    main_rs.push_str("\ninclude!(\"aot_runtime.rs\");\n");
+    main_rs.push_str(&generated_body);
+    fs::write(src_dir.join("main.rs"), &main_rs)
+        .map_err(|e| format!("failed to write src/main.rs: {e}"))?;
+
+    if let Some(p) = emit_rs {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+        }
+        fs::write(p, &main_rs)
+            .map_err(|e| format!("failed to write generated Rust `{}`: {e}", p.display()))?;
+    }
+
+    // 4. Invoke `cargo build --release`
+    let mut features = Vec::new();
+    if opts.enable_tls {
+        features.push("plang_tls");
+    }
+    if opts.enable_sqlite {
+        features.push("plang_sqlite");
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(proj_dir.join("Cargo.toml"));
+    if !features.is_empty() {
+        cmd.arg("--features").arg(features.join(","));
+    }
+    // Note: pass `--offline` only if all extern crates are local path dependencies so builds
+    // never stall trying to hit crates.io in air-gapped environments.
+    let all_local = module
+        .externs
+        .crates
+        .iter()
+        .all(|c| c.path.is_some() && c.version.is_none());
+    if all_local {
+        cmd.arg("--offline");
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke `cargo`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if cleanup {
+            let _ = fs::remove_dir_all(&proj_dir);
+        }
+        return Err(format!("cargo build failed for AOT output:\n{stderr}"));
+    }
+
+    let built_bin = proj_dir.join("target").join("release").join(bin_name);
+    fs::copy(&built_bin, out_bin).map_err(|e| {
+        format!(
+            "failed to copy Cargo binary `{}` to `{}`: {e}",
+            built_bin.display(),
+            out_bin.display()
+        )
+    })?;
+
+    if cleanup {
+        let _ = fs::remove_dir_all(&proj_dir);
     }
     Ok(())
 }
@@ -338,12 +711,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn next_tok(&self, pos: &mut usize) -> Result<Token, String> {
-        let t = *self
-            .tokens
-            .get(*pos)
-            .ok_or_else(|| "unexpected EOF in AOT codegen".to_string())?;
-        *pos += 1;
-        Ok(t)
+        read_resolved_token(self.tokens, pos)
     }
 
     fn expect_arity(&self, pos: &mut usize) -> Result<usize, String> {
@@ -514,8 +882,8 @@ impl<'a> Codegen<'a> {
 
     fn emit_eq_bool(&mut self, negate: bool, pos: &mut usize, ctx: &mut FnCtx) -> Result<String, String> {
         let bang = if negate { "!" } else { "" };
-        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
-            *pos += 1;
+        if let Some((Token::Str(sid), consumed)) = peek_resolved_token(self.tokens, *pos) {
+            *pos += consumed;
             let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
             let mut binds = String::new();
             let rhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
@@ -523,8 +891,8 @@ impl<'a> Codegen<'a> {
         }
         let mut binds = String::new();
         let lhs = self.emit_arg_ref(pos, ctx, &mut binds)?;
-        if let Some(&Token::Str(sid)) = self.tokens.get(*pos) {
-            *pos += 1;
+        if let Some((Token::Str(sid), consumed)) = peek_resolved_token(self.tokens, *pos) {
+            *pos += consumed;
             let lit = self.strs.get(sid as usize).map(String::as_str).unwrap_or("");
             return Ok(wrap_binds(&binds, format!("{bang}rt_eq_str({lhs}, {lit:?})")));
         }
@@ -994,9 +1362,9 @@ impl<'a> Codegen<'a> {
                 ))
             }
             Opcode::Call => {
-                // Fast static call when target is a known FnId
-                if let Some(&Token::Fn(id)) = self.tokens.get(*pos) {
-                    *pos += 1;
+                // Fast static call when target is a known FnId (direct or <EXT>)
+                if let Some((Token::Fn(id), consumed)) = peek_resolved_token(self.tokens, *pos) {
+                    *pos += consumed;
                     let n = self.expect_arity(pos)?;
                     // Fast inline intrinsic `#2` (`str(x)`): move owned exprs without cloning Rc<str>
                     if id == 2 && n == 1 {
@@ -1539,10 +1907,7 @@ fn scan_vars(
         params: &mut BTreeSet<u8>,
         locals: &mut BTreeSet<usize>,
     ) -> Result<(), String> {
-        let tok = *tokens
-            .get(*pos)
-            .ok_or_else(|| "unexpected EOF in free-var scan".to_string())?;
-        *pos += 1;
+        let tok = read_resolved_token(tokens, pos)?;
         match tok {
             Token::Param(i) => {
                 if in_capture {
@@ -1565,7 +1930,7 @@ fn scan_vars(
             Token::Op(op) => match op {
                 Opcode::None | Opcode::True | Opcode::False | Opcode::Break | Opcode::Cont => Ok(()),
                 Opcode::Use | Opcode::Export => {
-                    *pos += 1;
+                    let _ = read_resolved_token(tokens, pos)?;
                     Ok(())
                 }
                 Opcode::Num => {
@@ -1584,7 +1949,7 @@ fn scan_vars(
                 | Opcode::Len => visit(tokens, pos, depth, outer_len, in_capture, params, locals),
                 Opcode::GetK | Opcode::OptGet => {
                     visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
-                    *pos += 1;
+                    let _ = read_resolved_token(tokens, pos)?;
                     Ok(())
                 }
                 Opcode::Set => {
@@ -1603,7 +1968,7 @@ fn scan_vars(
                 }
                 Opcode::SetK => {
                     visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
-                    *pos += 1;
+                    let _ = read_resolved_token(tokens, pos)?;
                     visit(tokens, pos, depth, outer_len, in_capture, params, locals)
                 }
                 Opcode::Let | Opcode::Box | Opcode::For | Opcode::Try => {
@@ -1690,7 +2055,7 @@ fn scan_vars(
                         other => return Err(format!("expected Arity in <REC>, got {other:?}")),
                     };
                     for _ in 0..n {
-                        *pos += 1; // KeyId
+                        let _ = read_resolved_token(tokens, pos)?; // KeyId
                         visit(tokens, pos, depth, outer_len, in_capture, params, locals)?;
                     }
                     Ok(())
@@ -1725,7 +2090,7 @@ fn scan_vars(
                     Ok(())
                 }
                 Opcode::Type => {
-                    *pos += 1; // TypeId
+                    let _ = read_resolved_token(tokens, pos)?; // TypeId
                     let n = match tokens.get(*pos) {
                         Some(&Token::Arity(a)) => {
                             *pos += 1;
@@ -1733,11 +2098,14 @@ fn scan_vars(
                         }
                         other => return Err(format!("expected Arity in <TYPE>, got {other:?}")),
                     };
-                    *pos += n * 2;
+                    for _ in 0..(n * 2) {
+                        let _ = read_resolved_token(tokens, pos)?;
+                    }
                     Ok(())
                 }
                 Opcode::Def => {
-                    *pos += 2; // FnId + Arity
+                    let _ = read_resolved_token(tokens, pos)?; // FnId
+                    *pos += 1; // Arity
                     skip_node(tokens, pos)
                 }
             },

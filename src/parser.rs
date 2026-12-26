@@ -140,6 +140,7 @@ impl Parser {
     fn parse_top_item(&mut self) -> Result<TopItem, ParseError> {
         match self.peek_kind() {
             LexKind::Use => self.parse_use(),
+            LexKind::Extern => self.parse_extern(),
             LexKind::Pub => {
                 let sp = self.span();
                 self.advance();
@@ -162,6 +163,193 @@ impl Parser {
             }
             _ => Ok(TopItem::Stmt(self.parse_stmt()?)),
         }
+    }
+
+    fn parse_extern(&mut self) -> Result<TopItem, ParseError> {
+        let sp = self.span();
+        self.expect(&LexKind::Extern)?;
+        match self.peek_kind() {
+            LexKind::Fn => self.parse_extern_fn(sp),
+            LexKind::Ident(kw) if kw == "crate" => self.parse_extern_crate(sp),
+            other => Err(ParseError {
+                message: format!("expected `crate` or `fn` after `extern`, found {other:?}"),
+                span: self.span(),
+            }),
+        }
+    }
+
+    fn parse_extern_crate(&mut self, sp: Span) -> Result<TopItem, ParseError> {
+        self.advance(); // consume `crate`
+        let name = self.expect_field_name()?;
+        let mut version: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut features: Vec<String> = Vec::new();
+
+        match self.peek_kind().clone() {
+            LexKind::Str(v) => {
+                self.advance();
+                version = Some(v);
+            }
+            LexKind::LBrace => {
+                self.advance();
+                while !matches!(self.peek_kind(), LexKind::RBrace | LexKind::Eof) {
+                    let key = self.expect_field_name()?;
+                    self.expect(&LexKind::Colon)?;
+                    match key.as_str() {
+                        "version" => match self.peek_kind().clone() {
+                            LexKind::Str(s) => {
+                                self.advance();
+                                version = Some(s);
+                            }
+                            other => {
+                                return Err(ParseError {
+                                    message: format!("expected string for `version`, found {other:?}"),
+                                    span: self.span(),
+                                });
+                            }
+                        },
+                        "path" => match self.peek_kind().clone() {
+                            LexKind::Str(s) => {
+                                self.advance();
+                                path = Some(s);
+                            }
+                            other => {
+                                return Err(ParseError {
+                                    message: format!("expected string for `path`, found {other:?}"),
+                                    span: self.span(),
+                                });
+                            }
+                        },
+                        "features" => {
+                            self.expect(&LexKind::LBracket)?;
+                            while !matches!(self.peek_kind(), LexKind::RBracket | LexKind::Eof) {
+                                match self.peek_kind().clone() {
+                                    LexKind::Str(s) => {
+                                        self.advance();
+                                        features.push(s);
+                                    }
+                                    other => {
+                                        return Err(ParseError {
+                                            message: format!(
+                                                "expected string feature name, found {other:?}"
+                                            ),
+                                            span: self.span(),
+                                        });
+                                    }
+                                }
+                                if matches!(self.peek_kind(), LexKind::Comma) {
+                                    self.advance();
+                                }
+                            }
+                            self.expect(&LexKind::RBracket)?;
+                        }
+                        other => {
+                            return Err(ParseError {
+                                message: format!(
+                                    "unknown `extern crate` option `{other}` (expected `version`, `path`, or `features`)"
+                                ),
+                                span: self.span(),
+                            });
+                        }
+                    }
+                    if matches!(self.peek_kind(), LexKind::Comma) {
+                        self.advance();
+                    }
+                }
+                self.expect(&LexKind::RBrace)?;
+            }
+            other => {
+                return Err(ParseError {
+                    message: format!(
+                        "expected version string or `{{...}}` spec after `extern crate {name}`, found {other:?}"
+                    ),
+                    span: self.span(),
+                });
+            }
+        }
+        self.skip_newlines();
+        Ok(TopItem::ExternCrate {
+            name,
+            version,
+            path,
+            features,
+            span: sp,
+        })
+    }
+
+    fn parse_extern_type_spec(&mut self) -> Result<String, ParseError> {
+        let mut spec = self.expect_field_name()?;
+        if matches!(self.peek_kind(), LexKind::Lt) {
+            self.advance();
+            let inner = self.expect_field_name()?;
+            self.expect(&LexKind::Gt)?;
+            spec.push('<');
+            spec.push_str(&inner);
+            spec.push('>');
+        }
+        Ok(spec)
+    }
+
+    fn parse_extern_fn(&mut self, sp: Span) -> Result<TopItem, ParseError> {
+        self.expect(&LexKind::Fn)?;
+        let mut name = self.expect_field_name()?;
+        while matches!(self.peek_kind(), LexKind::Dot) {
+            self.advance();
+            name.push('.');
+            name.push_str(&self.expect_field_name()?);
+        }
+
+        let mut params = Vec::new();
+        self.expect(&LexKind::LParen)?;
+        while !matches!(self.peek_kind(), LexKind::RParen | LexKind::Eof) {
+            let pname = self.expect_field_name()?;
+            self.expect(&LexKind::Colon)?;
+            let pty = self.parse_extern_type_spec()?;
+            params.push((pname, pty));
+            if matches!(self.peek_kind(), LexKind::Comma) {
+                self.advance();
+            }
+        }
+        self.expect(&LexKind::RParen)?;
+
+        let mut ret = "none".to_string();
+        let mut fallible = false;
+        if matches!(self.peek_kind(), LexKind::Arrow) {
+            self.advance();
+            ret = self.parse_extern_type_spec()?;
+            if matches!(self.peek_kind(), LexKind::Question) {
+                self.advance();
+                fallible = true;
+            }
+        }
+
+        let rust_path = if matches!(self.peek_kind(), LexKind::Ident(kw) if kw == "as") {
+            self.advance();
+            match self.peek_kind().clone() {
+                LexKind::Str(s) => {
+                    self.advance();
+                    s
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!("expected Rust path string after `as`, found {other:?}"),
+                        span: self.span(),
+                    });
+                }
+            }
+        } else {
+            name.replace('.', "::")
+        };
+
+        self.skip_newlines();
+        Ok(TopItem::ExternFn {
+            name,
+            rust_path,
+            params,
+            ret,
+            fallible,
+            span: sp,
+        })
     }
 
     /// Distinguish `fn name p0 ...` (named declaration) from `fn p0 -> expr` (anonymous closure).

@@ -6,14 +6,21 @@
 
 use std::fmt;
 
-use crate::intrinsics::{BUILTIN_TYPES, FIRST_USER_TYPE_ID, STD_INTRINSICS};
+use crate::intrinsics::{BUILTIN_TYPES, FIRST_USER_FN_ID, FIRST_USER_TYPE_ID, STD_INTRINSICS};
 use crate::ir::{CompiledModule, NumFlag, SidecarTables, Token};
 use crate::opcode::Opcode;
 use crate::vocab::{
     BASE_ARITY, BASE_KEY, BASE_LOCAL, BASE_PARAM, BASE_SMALL_INT, BASE_STR, BASE_TYPE,
-    BASE_USER_FN, MAX_ARITY, MAX_LOCALS, META_EXP_NEG, META_EXP_POS, META_FLOAT_NEG,
-    META_FLOAT_POS, META_INT_NEG, META_INT_POS, META_WILDCARD, VocabId, VocabMask,
+    BASE_USER_FN, EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_STR, EXT_CLASS_TYPE, MAX_ARITY, MAX_KEYS,
+    MAX_LOCALS, MAX_STRS, MAX_TYPES, MAX_USER_FNS, MAX_USER_TYPES, META_EXP_NEG, META_EXP_POS,
+    META_EXT, META_FLOAT_NEG, META_FLOAT_POS, META_INT_NEG, META_INT_POS, META_WILDCARD, VocabId,
+    VocabMask,
 };
+
+const EXT_MASK_FN: u8 = 1 << 0;
+const EXT_MASK_STR: u8 = 1 << 1;
+const EXT_MASK_KEY: u8 = 1 << 2;
+const EXT_MASK_TYPE: u8 = 1 << 3;
 
 /// Table cardinality limits used by the decoder to bound valid sidecar IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +118,10 @@ enum StackItem {
     NumFlag,
     SmallIntDigit,
     ExpFlag,
+    // <EXT> multi-token overflow escape states (`<EXT> <class> <hi> <lo>`)
+    ExtClass(u8),
+    ExtHi { min_id: u16, max_id: u16 },
+    ExtLo { min_lo: u16, max_lo: u16 },
     // State-transition actions executed automatically when exposed on top of stack
     PushDepth(u8),
     PopDepth(u8),
@@ -164,6 +175,24 @@ impl PrefixDecoder {
     /// True if all pending operands have been satisfied (valid EOS point).
     pub fn is_complete(&self) -> bool {
         self.stack.is_empty()
+    }
+
+    #[inline]
+    fn ext_mask_for(&self, allowed_classes: u8) -> u8 {
+        let mut m = 0u8;
+        if (allowed_classes & EXT_MASK_FN) != 0 && self.bounds.num_user_fns > MAX_USER_FNS {
+            m |= EXT_MASK_FN;
+        }
+        if (allowed_classes & EXT_MASK_STR) != 0 && self.bounds.num_strs > MAX_STRS {
+            m |= EXT_MASK_STR;
+        }
+        if (allowed_classes & EXT_MASK_KEY) != 0 && self.bounds.num_keys > MAX_KEYS {
+            m |= EXT_MASK_KEY;
+        }
+        if (allowed_classes & EXT_MASK_TYPE) != 0 && self.bounds.num_user_types > MAX_USER_TYPES {
+            m |= EXT_MASK_TYPE;
+        }
+        m
     }
 
     /// Drain any pending scope/frame state transitions on top of the stack.
@@ -226,23 +255,47 @@ impl PrefixDecoder {
                 mask.allow_range(BASE_LOCAL, self.local_depth.min(MAX_LOCALS) as u16);
             }
             StackItem::KeyId => {
-                mask.allow_range(BASE_KEY, self.bounds.num_keys);
+                mask.allow_range(BASE_KEY, self.bounds.num_keys.min(MAX_KEYS));
+                if self.ext_mask_for(EXT_MASK_KEY) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::TypeId => {
                 for &(id, _) in BUILTIN_TYPES {
                     mask.allow(VocabId(BASE_TYPE + id));
                 }
-                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+                mask.allow_range(
+                    BASE_TYPE + FIRST_USER_TYPE_ID,
+                    self.bounds.num_user_types.min(MAX_USER_TYPES),
+                );
+                if self.ext_mask_for(EXT_MASK_TYPE) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::UserTypeId => {
-                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+                mask.allow_range(
+                    BASE_TYPE + FIRST_USER_TYPE_ID,
+                    self.bounds.num_user_types.min(MAX_USER_TYPES),
+                );
+                if self.ext_mask_for(EXT_MASK_TYPE) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::UserFnId => {
-                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
+                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns.min(MAX_USER_FNS));
+                if self.ext_mask_for(EXT_MASK_FN) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::ExportSym => {
-                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
-                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+                mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns.min(MAX_USER_FNS));
+                mask.allow_range(
+                    BASE_TYPE + FIRST_USER_TYPE_ID,
+                    self.bounds.num_user_types.min(MAX_USER_TYPES),
+                );
+                if self.ext_mask_for(EXT_MASK_FN | EXT_MASK_TYPE) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::Arity(kind) => {
                 let (min_a, max_a) = match kind {
@@ -263,11 +316,17 @@ impl PrefixDecoder {
             StackItem::Pattern => {
                 mask.allow(VocabId(META_WILDCARD));
                 mask.allow_range(BASE_SMALL_INT, 1000);
-                mask.allow_range(BASE_STR, self.bounds.num_strs);
+                mask.allow_range(BASE_STR, self.bounds.num_strs.min(MAX_STRS));
                 for &(id, _) in BUILTIN_TYPES {
                     mask.allow(VocabId(BASE_TYPE + id));
                 }
-                mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+                mask.allow_range(
+                    BASE_TYPE + FIRST_USER_TYPE_ID,
+                    self.bounds.num_user_types.min(MAX_USER_TYPES),
+                );
+                if self.ext_mask_for(EXT_MASK_STR | EXT_MASK_TYPE) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
                 mask.allow_token(Token::Op(Opcode::None));
                 mask.allow_token(Token::Op(Opcode::True));
                 mask.allow_token(Token::Op(Opcode::False));
@@ -285,6 +344,32 @@ impl PrefixDecoder {
             StackItem::ExpFlag => {
                 mask.allow(VocabId(META_EXP_POS));
                 mask.allow(VocabId(META_EXP_NEG));
+            }
+            StackItem::ExtClass(classes) => {
+                if (classes & EXT_MASK_FN) != 0 {
+                    mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_FN));
+                }
+                if (classes & EXT_MASK_STR) != 0 {
+                    mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_STR));
+                }
+                if (classes & EXT_MASK_KEY) != 0 {
+                    mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_KEY));
+                }
+                if (classes & EXT_MASK_TYPE) != 0 {
+                    mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_TYPE));
+                }
+            }
+            StackItem::ExtHi { min_id, max_id } => {
+                let min_hi = min_id / 1000;
+                let max_hi = max_id / 1000;
+                if min_hi <= max_hi {
+                    mask.allow_range(BASE_SMALL_INT + min_hi, max_hi - min_hi + 1);
+                }
+            }
+            StackItem::ExtLo { min_lo, max_lo } => {
+                if min_lo <= max_lo {
+                    mask.allow_range(BASE_SMALL_INT + min_lo, max_lo - min_lo + 1);
+                }
             }
             StackItem::PushDepth(_)
             | StackItem::PopDepth(_)
@@ -306,12 +391,18 @@ impl PrefixDecoder {
         for &(id, _) in STD_INTRINSICS {
             mask.allow_token(Token::Fn(id));
         }
-        mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns);
-        mask.allow_range(BASE_STR, self.bounds.num_strs);
+        mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns.min(MAX_USER_FNS));
+        mask.allow_range(BASE_STR, self.bounds.num_strs.min(MAX_STRS));
         for &(id, _) in BUILTIN_TYPES {
             mask.allow(VocabId(BASE_TYPE + id));
         }
-        mask.allow_range(BASE_TYPE + FIRST_USER_TYPE_ID, self.bounds.num_user_types);
+        mask.allow_range(
+            BASE_TYPE + FIRST_USER_TYPE_ID,
+            self.bounds.num_user_types.min(MAX_USER_TYPES),
+        );
+        if self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE) != 0 {
+            mask.allow(VocabId(META_EXT));
+        }
 
         // Expression opcodes
         for op in Opcode::ALL {
@@ -385,14 +476,72 @@ impl PrefixDecoder {
                 }
                 _ => unreachable!("mask guarantees top-level opcode"),
             },
-            StackItem::Expr => self.advance_expr(tok),
-            StackItem::LocalRef
-            | StackItem::KeyId
-            | StackItem::TypeId
-            | StackItem::UserTypeId
-            | StackItem::UserFnId
-            | StackItem::ExportSym
-            | StackItem::SmallIntDigit => {}
+            StackItem::Expr => {
+                if matches!(tok, Token::Ext(_)) {
+                    let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE);
+                    self.stack.push(StackItem::ExtClass(classes));
+                } else {
+                    self.advance_expr(tok);
+                }
+            }
+            StackItem::KeyId => {
+                if matches!(tok, Token::Ext(_)) {
+                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_KEY)));
+                }
+            }
+            StackItem::TypeId | StackItem::UserTypeId => {
+                if matches!(tok, Token::Ext(_)) {
+                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_TYPE)));
+                }
+            }
+            StackItem::UserFnId => {
+                if matches!(tok, Token::Ext(_)) {
+                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_FN)));
+                }
+            }
+            StackItem::ExportSym => {
+                if matches!(tok, Token::Ext(_)) {
+                    let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_TYPE);
+                    self.stack.push(StackItem::ExtClass(classes));
+                }
+            }
+            StackItem::LocalRef | StackItem::SmallIntDigit | StackItem::ExtLo { .. } => {}
+            StackItem::ExtClass(_) => {
+                let Token::SmallInt(class) = tok else {
+                    unreachable!("mask guarantees SmallInt class after <EXT>");
+                };
+                let (min_id, max_id) = match class {
+                    EXT_CLASS_FN => (
+                        FIRST_USER_FN_ID + MAX_USER_FNS,
+                        FIRST_USER_FN_ID.saturating_add(self.bounds.num_user_fns.saturating_sub(1)),
+                    ),
+                    EXT_CLASS_STR => (MAX_STRS, self.bounds.num_strs.saturating_sub(1)),
+                    EXT_CLASS_KEY => (MAX_KEYS, self.bounds.num_keys.saturating_sub(1)),
+                    EXT_CLASS_TYPE => (
+                        MAX_TYPES,
+                        FIRST_USER_TYPE_ID
+                            .saturating_add(self.bounds.num_user_types.saturating_sub(1)),
+                    ),
+                    _ => unreachable!("mask guarantees valid EXT class"),
+                };
+                self.stack.push(StackItem::ExtHi { min_id, max_id });
+            }
+            StackItem::ExtHi { min_id, max_id } => {
+                let Token::SmallInt(hi) = tok else {
+                    unreachable!("mask guarantees SmallInt hi in <EXT>");
+                };
+                let min_lo = if hi == min_id / 1000 {
+                    min_id % 1000
+                } else {
+                    0
+                };
+                let max_lo = if hi == max_id / 1000 {
+                    max_id % 1000
+                } else {
+                    999
+                };
+                self.stack.push(StackItem::ExtLo { min_lo, max_lo });
+            }
             StackItem::ExpFlag => {
                 self.stack.push(StackItem::SmallIntDigit);
             }
@@ -407,6 +556,9 @@ impl PrefixDecoder {
             StackItem::Pattern => {
                 if tok == Token::Op(Opcode::Num) {
                     self.stack.push(StackItem::NumFlag);
+                } else if matches!(tok, Token::Ext(_)) {
+                    let classes = self.ext_mask_for(EXT_MASK_STR | EXT_MASK_TYPE);
+                    self.stack.push(StackItem::ExtClass(classes));
                 }
             }
             StackItem::Arity(kind) => {

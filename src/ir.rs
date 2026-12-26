@@ -99,8 +99,152 @@ impl fmt::Display for Token {
             Token::Type(id) => write!(f, "T:{id}"),
             Token::Wildcard => write!(f, "_"),
             Token::NumFlag(flag) => write!(f, "{}", flag.as_str()),
+            Token::Ext(0) => write!(f, "<EXT>"),
             Token::Ext(v) => write!(f, "<EXT:{v}>"),
         }
+    }
+}
+
+/// Encode a function ID (`#0..=#1151` direct single token; `#1152+` 4-token `<EXT>` escape).
+pub fn encode_fn_id(id: u16) -> Vec<Token> {
+    use crate::vocab::{EXT_CLASS_FN, MAX_USER_FNS};
+    if id < FIRST_USER_FN_ID + MAX_USER_FNS {
+        vec![Token::Fn(id)]
+    } else {
+        vec![
+            Token::Ext(0),
+            Token::SmallInt(EXT_CLASS_FN),
+            Token::SmallInt(id / 1000),
+            Token::SmallInt(id % 1000),
+        ]
+    }
+}
+
+/// Encode a string ID (`S:0..=S:1023` direct single token; `S:1024+` 4-token `<EXT>` escape).
+pub fn encode_str_id(id: u16) -> Vec<Token> {
+    use crate::vocab::{EXT_CLASS_STR, MAX_STRS};
+    if id < MAX_STRS {
+        vec![Token::Str(id)]
+    } else {
+        vec![
+            Token::Ext(0),
+            Token::SmallInt(EXT_CLASS_STR),
+            Token::SmallInt(id / 1000),
+            Token::SmallInt(id % 1000),
+        ]
+    }
+}
+
+/// Encode a field key ID (`K:0..=K:511` direct single token; `K:512+` 4-token `<EXT>` escape).
+pub fn encode_key_id(id: u16) -> Vec<Token> {
+    use crate::vocab::{EXT_CLASS_KEY, MAX_KEYS};
+    if id < MAX_KEYS {
+        vec![Token::Key(id)]
+    } else {
+        vec![
+            Token::Ext(0),
+            Token::SmallInt(EXT_CLASS_KEY),
+            Token::SmallInt(id / 1000),
+            Token::SmallInt(id % 1000),
+        ]
+    }
+}
+
+/// Encode a type/schema ID (`T:0..=T:255` direct single token; `T:256+` 4-token `<EXT>` escape).
+pub fn encode_type_id(id: u16) -> Vec<Token> {
+    use crate::vocab::{EXT_CLASS_TYPE, MAX_TYPES};
+    if id < MAX_TYPES {
+        vec![Token::Type(id)]
+    } else {
+        vec![
+            Token::Ext(0),
+            Token::SmallInt(EXT_CLASS_TYPE),
+            Token::SmallInt(id / 1000),
+            Token::SmallInt(id % 1000),
+        ]
+    }
+}
+
+/// Decode a 3-token `<EXT>` payload starting *immediately after* `Token::Ext(_)`.
+/// Format: `<EXT> <class:0..=3> <hi:0..=65> <lo:0..=999>`.
+/// Returns `(resolved_token, 3)`.
+pub fn decode_ext_payload(tokens: &[Token]) -> Result<(Token, usize), String> {
+    use crate::vocab::{
+        EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_STR, EXT_CLASS_TYPE, MAX_KEYS, MAX_STRS, MAX_TYPES,
+        MAX_USER_FNS,
+    };
+    if tokens.len() < 3 {
+        return Err("truncated <EXT> payload (expected class, hi, lo)".to_string());
+    }
+    let class = match tokens[0] {
+        Token::SmallInt(c) => c,
+        other => return Err(format!("expected SmallInt class after <EXT>, got {other:?}")),
+    };
+    let hi = match tokens[1] {
+        Token::SmallInt(h) if h <= 65 => h as u32,
+        other => return Err(format!("expected SmallInt hi (0..=65) in <EXT>, got {other:?}")),
+    };
+    let lo = match tokens[2] {
+        Token::SmallInt(l) if l <= 999 => l as u32,
+        other => return Err(format!("expected SmallInt lo (0..=999) in <EXT>, got {other:?}")),
+    };
+    let raw = hi * 1000 + lo;
+    let id = u16::try_from(raw).map_err(|_| format!("<EXT> table ID overflow: {raw}"))?;
+    let resolved = match class {
+        EXT_CLASS_FN => {
+            if id < FIRST_USER_FN_ID + MAX_USER_FNS {
+                return Err(format!("<EXT> Fn ID #{id} is within direct range"));
+            }
+            Token::Fn(id)
+        }
+        EXT_CLASS_STR => {
+            if id < MAX_STRS {
+                return Err(format!("<EXT> Str ID S:{id} is within direct range"));
+            }
+            Token::Str(id)
+        }
+        EXT_CLASS_KEY => {
+            if id < MAX_KEYS {
+                return Err(format!("<EXT> Key ID K:{id} is within direct range"));
+            }
+            Token::Key(id)
+        }
+        EXT_CLASS_TYPE => {
+            if id < MAX_TYPES {
+                return Err(format!("<EXT> Type ID T:{id} is within direct range"));
+            }
+            Token::Type(id)
+        }
+        _ => return Err(format!("invalid <EXT> table class {class}")),
+    };
+    Ok((resolved, 3))
+}
+
+/// Read the next token at `*pos`, transparently resolving any 4-token `<EXT>` sequence
+/// into its logical `Token::Fn` / `Token::Str` / `Token::Key` / `Token::Type`.
+pub fn read_resolved_token(tokens: &[Token], pos: &mut usize) -> Result<Token, String> {
+    let tok = *tokens
+        .get(*pos)
+        .ok_or_else(|| "unexpected EOF in prefix token stream".to_string())?;
+    *pos += 1;
+    if matches!(tok, Token::Ext(_)) {
+        let (resolved, consumed) = decode_ext_payload(&tokens[*pos..])?;
+        *pos += consumed;
+        Ok(resolved)
+    } else {
+        Ok(tok)
+    }
+}
+
+/// Peek the next token at `pos`, resolving `<EXT>` if present.
+/// Returns `(resolved_token, token_count_consumed)` (`1` for direct, `4` for `<EXT>`).
+pub fn peek_resolved_token(tokens: &[Token], pos: usize) -> Option<(Token, usize)> {
+    let tok = *tokens.get(pos)?;
+    if matches!(tok, Token::Ext(_)) {
+        let (resolved, consumed) = decode_ext_payload(&tokens[pos + 1..]).ok()?;
+        Some((resolved, 1 + consumed))
+    } else {
+        Some((tok, 1))
     }
 }
 
@@ -415,17 +559,173 @@ impl SidecarTables {
     }
 }
 
+/// External Rust crate dependency declared via `extern crate ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternCrate {
+    /// Crate name (as used in `Cargo.toml` and Rust paths).
+    pub name: String,
+    /// Optional crates.io version requirement (e.g. `"1.0"`).
+    pub version: Option<String>,
+    /// Optional local filesystem path (resolved relative to source `.plang` file when building).
+    pub path: Option<String>,
+    /// Optional Cargo feature list.
+    pub features: Vec<String>,
+}
+
+/// Typed marshaling descriptor for `extern fn` parameters and return values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternType {
+    Int,
+    Flt,
+    Bool,
+    Str,
+    Bytes,
+    None,
+    Any,
+    ListInt,
+    ListFlt,
+    ListStr,
+    ListAny,
+    Rec,
+    DictStr,
+    DictInt,
+    DictFlt,
+}
+
+impl ExternType {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim() {
+            "int" => Ok(ExternType::Int),
+            "flt" | "float" => Ok(ExternType::Flt),
+            "bool" => Ok(ExternType::Bool),
+            "str" => Ok(ExternType::Str),
+            "bytes" => Ok(ExternType::Bytes),
+            "none" => Ok(ExternType::None),
+            "any" => Ok(ExternType::Any),
+            "list<int>" => Ok(ExternType::ListInt),
+            "list<flt>" | "list<float>" => Ok(ExternType::ListFlt),
+            "list<str>" => Ok(ExternType::ListStr),
+            "list" | "list<any>" => Ok(ExternType::ListAny),
+            "rec" => Ok(ExternType::Rec),
+            "dict" | "dict<str>" => Ok(ExternType::DictStr),
+            "dict<int>" => Ok(ExternType::DictInt),
+            "dict<flt>" | "dict<float>" => Ok(ExternType::DictFlt),
+            other => Err(format!("unsupported extern type `{other}`")),
+        }
+    }
+
+    pub fn as_dsl(&self) -> &'static str {
+        match self {
+            ExternType::Int => "int",
+            ExternType::Flt => "flt",
+            ExternType::Bool => "bool",
+            ExternType::Str => "str",
+            ExternType::Bytes => "bytes",
+            ExternType::None => "none",
+            ExternType::Any => "any",
+            ExternType::ListInt => "list<int>",
+            ExternType::ListFlt => "list<flt>",
+            ExternType::ListStr => "list<str>",
+            ExternType::ListAny => "list",
+            ExternType::Rec => "rec",
+            ExternType::DictStr => "dict",
+            ExternType::DictInt => "dict<int>",
+            ExternType::DictFlt => "dict<flt>",
+        }
+    }
+
+    fn tag(&self) -> u8 {
+        match self {
+            ExternType::Int => 0,
+            ExternType::Flt => 1,
+            ExternType::Bool => 2,
+            ExternType::Str => 3,
+            ExternType::Bytes => 4,
+            ExternType::None => 5,
+            ExternType::Any => 6,
+            ExternType::ListInt => 7,
+            ExternType::ListFlt => 8,
+            ExternType::ListStr => 9,
+            ExternType::ListAny => 10,
+            ExternType::Rec => 11,
+            ExternType::DictStr => 12,
+            ExternType::DictInt => 13,
+            ExternType::DictFlt => 14,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, String> {
+        match tag {
+            0 => Ok(ExternType::Int),
+            1 => Ok(ExternType::Flt),
+            2 => Ok(ExternType::Bool),
+            3 => Ok(ExternType::Str),
+            4 => Ok(ExternType::Bytes),
+            5 => Ok(ExternType::None),
+            6 => Ok(ExternType::Any),
+            7 => Ok(ExternType::ListInt),
+            8 => Ok(ExternType::ListFlt),
+            9 => Ok(ExternType::ListStr),
+            10 => Ok(ExternType::ListAny),
+            11 => Ok(ExternType::Rec),
+            12 => Ok(ExternType::DictStr),
+            13 => Ok(ExternType::DictInt),
+            14 => Ok(ExternType::DictFlt),
+            _ => Err(format!("invalid extern type tag: {tag}")),
+        }
+    }
+}
+
+/// External native Rust function declaration (`extern fn ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFn {
+    /// Qualified `.plang` name interned in `tables.fns` (e.g. `"my_math.hypotenuse"`).
+    pub name: String,
+    /// Assigned user function ID (`#128+`) in `tables.fns`.
+    pub fn_id: u16,
+    /// Target Rust path to call (e.g. `"my_math::hypotenuse"`).
+    pub rust_path: String,
+    /// Typed parameter list `(param_name, extern_type)`.
+    pub params: Vec<(String, ExternType)>,
+    /// Return type.
+    pub ret: ExternType,
+    /// True if the Rust function returns `Result<T, E>` (mapped to catchable `.plang` fault).
+    pub fallible: bool,
+}
+
+/// Sidecar metadata for Tier 3 AOT `--cargo` / `extern` Rust crate bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternTable {
+    pub crates: Vec<ExternCrate>,
+    pub fns: Vec<ExternFn>,
+}
+
+impl ExternTable {
+    pub fn is_empty(&self) -> bool {
+        self.crates.is_empty() && self.fns.is_empty()
+    }
+
+    pub fn lookup_fn_by_id(&self, id: u16) -> Option<&ExternFn> {
+        self.fns.iter().find(|f| f.fn_id == id)
+    }
+
+    pub fn lookup_fn_by_name(&self, name: &str) -> Option<&ExternFn> {
+        self.fns.iter().find(|f| f.name == name)
+    }
+}
+
 /// Optional debug source map mapping token indices to source spans.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceMap {
     pub token_spans: Vec<Span>,
 }
 
-/// A compiled module: flat prefix token stream + four sidecar tables + optional source map.
+/// A compiled module: flat prefix token stream + four sidecar tables + optional extern table & source map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledModule {
     pub tokens: Vec<Token>,
     pub tables: SidecarTables,
+    pub externs: ExternTable,
     pub source_map: Option<SourceMap>,
 }
 
@@ -446,6 +746,7 @@ impl CompiledModule {
             || !self.tables.strs.is_empty()
             || !self.tables.keys.is_empty()
             || !self.tables.types.is_empty()
+            || !self.externs.is_empty()
         {
             out.push_str("; === Sidecar Tables ===\n");
             for (i, name) in self.tables.fns.iter().enumerate() {
@@ -479,6 +780,21 @@ impl CompiledModule {
                     fields.join(", ")
                 ));
             }
+            for c in &self.externs.crates {
+                out.push_str(&format!(
+                    "; extern crate {} (version={:?}, path={:?}, features={:?})\n",
+                    c.name, c.version, c.path, c.features
+                ));
+            }
+            for ef in &self.externs.fns {
+                out.push_str(&format!(
+                    "; extern fn #{} {} -> {} (rust: {})\n",
+                    ef.fn_id,
+                    ef.name,
+                    ef.ret.as_dsl(),
+                    ef.rust_path
+                ));
+            }
             out.push('\n');
         }
 
@@ -490,7 +806,7 @@ impl CompiledModule {
         out
     }
 
-    /// Serialize the compiled module (magic header + tables + token stream) to compact binary bytes.
+    /// Serialize the compiled module (magic header + tables + token stream + optional EXTN) to compact binary bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"PLBC");
@@ -528,6 +844,45 @@ impl CompiledModule {
             let (tag, payload) = encode_wire_token(tok);
             buf.push(tag);
             write_varint(&mut buf, payload as u64);
+        }
+        // Optional trailing EXTN section (omitted when no externs are declared)
+        if !self.externs.is_empty() {
+            buf.extend_from_slice(b"EXTN");
+            write_varint(&mut buf, self.externs.crates.len() as u64);
+            for c in &self.externs.crates {
+                write_str(&mut buf, &c.name);
+                match &c.version {
+                    Some(v) => {
+                        buf.push(1);
+                        write_str(&mut buf, v);
+                    }
+                    None => buf.push(0),
+                }
+                match &c.path {
+                    Some(p) => {
+                        buf.push(1);
+                        write_str(&mut buf, p);
+                    }
+                    None => buf.push(0),
+                }
+                write_varint(&mut buf, c.features.len() as u64);
+                for feat in &c.features {
+                    write_str(&mut buf, feat);
+                }
+            }
+            write_varint(&mut buf, self.externs.fns.len() as u64);
+            for ef in &self.externs.fns {
+                write_str(&mut buf, &ef.name);
+                write_varint(&mut buf, ef.fn_id as u64);
+                write_str(&mut buf, &ef.rust_path);
+                write_varint(&mut buf, ef.params.len() as u64);
+                for (pname, pty) in &ef.params {
+                    write_str(&mut buf, pname);
+                    buf.push(pty.tag());
+                }
+                buf.push(ef.ret.tag());
+                buf.push(u8::from(ef.fallible));
+            }
         }
         buf
     }
@@ -581,9 +936,70 @@ impl CompiledModule {
             tokens.push(decode_wire_token(tag, payload)?);
         }
 
+        let mut externs = ExternTable::default();
+        if bytes.get(cur..cur + 4) == Some(b"EXTN") {
+            cur += 4;
+            let crate_len = read_varint(bytes, &mut cur)? as usize;
+            for _ in 0..crate_len {
+                let name = read_str(bytes, &mut cur)?;
+                let has_ver = *bytes.get(cur).ok_or("EOF reading extern crate version")?;
+                cur += 1;
+                let version = if has_ver != 0 {
+                    Some(read_str(bytes, &mut cur)?)
+                } else {
+                    None
+                };
+                let has_path = *bytes.get(cur).ok_or("EOF reading extern crate path")?;
+                cur += 1;
+                let path = if has_path != 0 {
+                    Some(read_str(bytes, &mut cur)?)
+                } else {
+                    None
+                };
+                let feat_len = read_varint(bytes, &mut cur)? as usize;
+                let mut features = Vec::with_capacity(feat_len);
+                for _ in 0..feat_len {
+                    features.push(read_str(bytes, &mut cur)?);
+                }
+                externs.crates.push(ExternCrate {
+                    name,
+                    version,
+                    path,
+                    features,
+                });
+            }
+            let efn_len = read_varint(bytes, &mut cur)? as usize;
+            for _ in 0..efn_len {
+                let name = read_str(bytes, &mut cur)?;
+                let fn_id = read_varint(bytes, &mut cur)? as u16;
+                let rust_path = read_str(bytes, &mut cur)?;
+                let plen = read_varint(bytes, &mut cur)? as usize;
+                let mut params = Vec::with_capacity(plen);
+                for _ in 0..plen {
+                    let pname = read_str(bytes, &mut cur)?;
+                    let ptag = *bytes.get(cur).ok_or("EOF reading extern param type")?;
+                    cur += 1;
+                    params.push((pname, ExternType::from_tag(ptag)?));
+                }
+                let rtag = *bytes.get(cur).ok_or("EOF reading extern ret type")?;
+                cur += 1;
+                let fallible = *bytes.get(cur).ok_or("EOF reading extern fallible")? != 0;
+                cur += 1;
+                externs.fns.push(ExternFn {
+                    name,
+                    fn_id,
+                    rust_path,
+                    params,
+                    ret: ExternType::from_tag(rtag)?,
+                    fallible,
+                });
+            }
+        }
+
         Ok(CompiledModule {
             tokens,
             tables,
+            externs,
             source_map: None,
         })
     }
@@ -691,6 +1107,18 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
+fn format_id_tok(tokens: &[Token], pos: &mut usize, out: &mut String) {
+    if let Some((resolved, consumed)) = peek_resolved_token(tokens, *pos) {
+        out.push(' ');
+        out.push_str(&resolved.to_string());
+        *pos += consumed;
+    } else if let Some(&t) = tokens.get(*pos) {
+        out.push(' ');
+        out.push_str(&t.to_string());
+        *pos += 1;
+    }
+}
+
 /// Pretty-print one prefix AST node starting at `*pos` with indentation.
 fn format_node(tokens: &[Token], pos: &mut usize, depth: usize, out: &mut String) {
     if *pos >= tokens.len() {
@@ -703,11 +1131,7 @@ fn format_node(tokens: &[Token], pos: &mut usize, depth: usize, out: &mut String
         Token::Op(Opcode::Def) => {
             indent(out, depth);
             out.push_str("<DEF>");
-            if let Some(&f) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&f.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
             if let Some(&a) = tokens.get(*pos) {
                 out.push(' ');
                 out.push_str(&a.to_string());
@@ -719,11 +1143,7 @@ fn format_node(tokens: &[Token], pos: &mut usize, depth: usize, out: &mut String
         Token::Op(Opcode::Type) => {
             indent(out, depth);
             out.push_str("<TYPE>");
-            if let Some(&t) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&t.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
             let n = if let Some(&Token::Arity(n)) = tokens.get(*pos) {
                 out.push_str(&format!(" <ARITY:{n}>"));
                 *pos += 1;
@@ -732,23 +1152,14 @@ fn format_node(tokens: &[Token], pos: &mut usize, depth: usize, out: &mut String
                 0
             };
             for _ in 0..n {
-                for _ in 0..2 {
-                    if let Some(&item) = tokens.get(*pos) {
-                        out.push(' ');
-                        out.push_str(&item.to_string());
-                        *pos += 1;
-                    }
-                }
+                format_id_tok(tokens, pos, out);
+                format_id_tok(tokens, pos, out);
             }
         }
         Token::Op(Opcode::Use | Opcode::Export) => {
             indent(out, depth);
             out.push_str(&tok.to_string());
-            if let Some(&id) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&id.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
         }
         Token::Op(Opcode::Let | Opcode::Box) => {
             indent(out, depth);
@@ -842,6 +1253,13 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
     }
     let tok = tokens[*pos];
     *pos += 1;
+    if matches!(tok, Token::Ext(_)) {
+        if let Ok((resolved, consumed)) = decode_ext_payload(&tokens[*pos..]) {
+            *pos += consumed;
+            out.push_str(&resolved.to_string());
+            return;
+        }
+    }
     out.push_str(&tok.to_string());
 
     let Token::Op(op) = tok else {
@@ -851,11 +1269,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
     match op {
         Opcode::None | Opcode::True | Opcode::False | Opcode::Break | Opcode::Cont => {}
         Opcode::Use | Opcode::Export => {
-            if let Some(&t) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&t.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
         }
         Opcode::Num => {
             if let Ok((_, consumed)) = decode_num_payload(&tokens[*pos..]) {
@@ -883,11 +1297,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
         Opcode::GetK | Opcode::OptGet => {
             out.push(' ');
             format_inline(tokens, pos, out);
-            if let Some(&k) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&k.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
         }
         // 2 expr operands
         Opcode::Let
@@ -930,11 +1340,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
         Opcode::SetK => {
             out.push(' ');
             format_inline(tokens, pos, out);
-            if let Some(&k) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&k.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
             out.push(' ');
             format_inline(tokens, pos, out);
         }
@@ -957,12 +1363,11 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
         }
         // <DEF> #fn <ARITY:n> body
         Opcode::Def => {
-            for _ in 0..2 {
-                if let Some(&t) = tokens.get(*pos) {
-                    out.push(' ');
-                    out.push_str(&t.to_string());
-                    *pos += 1;
-                }
+            format_id_tok(tokens, pos, out);
+            if let Some(&t) = tokens.get(*pos) {
+                out.push(' ');
+                out.push_str(&t.to_string());
+                *pos += 1;
             }
             out.push(' ');
             format_inline(tokens, pos, out);
@@ -1007,11 +1412,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
                 0
             };
             for _ in 0..n {
-                if let Some(&k) = tokens.get(*pos) {
-                    out.push(' ');
-                    out.push_str(&k.to_string());
-                    *pos += 1;
-                }
+                format_id_tok(tokens, pos, out);
                 out.push(' ');
                 format_inline(tokens, pos, out);
             }
@@ -1052,11 +1453,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
         }
         // <TYPE> T:id <ARITY:n> K:0 T:0 ...
         Opcode::Type => {
-            if let Some(&t) = tokens.get(*pos) {
-                out.push(' ');
-                out.push_str(&t.to_string());
-                *pos += 1;
-            }
+            format_id_tok(tokens, pos, out);
             let n = if let Some(&Token::Arity(n)) = tokens.get(*pos) {
                 out.push_str(&format!(" <ARITY:{n}>"));
                 *pos += 1;
@@ -1065,11 +1462,7 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
                 0
             };
             for _ in 0..(n * 2) {
-                if let Some(&t) = tokens.get(*pos) {
-                    out.push(' ');
-                    out.push_str(&t.to_string());
-                    *pos += 1;
-                }
+                format_id_tok(tokens, pos, out);
             }
         }
     }

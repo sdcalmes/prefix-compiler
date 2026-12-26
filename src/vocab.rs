@@ -25,6 +25,13 @@ pub const MAX_USER_FNS: u16 = 1024;
 pub const MAX_STRS: u16 = 1024;
 pub const MAX_KEYS: u16 = 512;
 pub const MAX_TYPES: u16 = 256;
+pub const MAX_USER_TYPES: u16 = MAX_TYPES - 16;
+
+/// Table class selector following `META_EXT` (`<EXT> <class> <hi> <lo>`).
+pub const EXT_CLASS_FN: u16 = 0;
+pub const EXT_CLASS_STR: u16 = 1;
+pub const EXT_CLASS_KEY: u16 = 2;
+pub const EXT_CLASS_TYPE: u16 = 3;
 
 pub const META_WILDCARD: u16 = BASE_META;
 pub const META_INT_POS: u16 = BASE_META + 1;
@@ -64,6 +71,28 @@ impl VocabId {
             _ => return None,
         };
         Some(VocabId(id))
+    }
+
+    /// Encode any `Token` into one or more `VocabId`s (`1` for direct range, `4` for `<EXT>` overflow).
+    pub fn encode_token(tok: Token) -> Option<Vec<Self>> {
+        if let Some(id) = Self::from_token(tok) {
+            return Some(vec![id]);
+        }
+        let (class, raw_id) = match tok {
+            Token::Fn(id) if id >= 128 + MAX_USER_FNS => (EXT_CLASS_FN, id),
+            Token::Str(id) if id >= MAX_STRS => (EXT_CLASS_STR, id),
+            Token::Key(id) if id >= MAX_KEYS => (EXT_CLASS_KEY, id),
+            Token::Type(id) if id >= MAX_TYPES => (EXT_CLASS_TYPE, id),
+            _ => return None,
+        };
+        let hi = raw_id / 1000;
+        let lo = raw_id % 1000;
+        Some(vec![
+            VocabId(META_EXT),
+            VocabId(BASE_SMALL_INT + class),
+            VocabId(BASE_SMALL_INT + hi),
+            VocabId(BASE_SMALL_INT + lo),
+        ])
     }
 
     /// Convert a `VocabId` back into a `Token`.

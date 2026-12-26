@@ -26,6 +26,21 @@ pub enum TopItem {
         body: Vec<Stmt>,
         span: Span,
     },
+    ExternCrate {
+        name: String,
+        version: Option<String>,
+        path: Option<String>,
+        features: Vec<String>,
+        span: Span,
+    },
+    ExternFn {
+        name: String,
+        rust_path: String,
+        params: Vec<(String, String)>,
+        ret: String,
+        fallible: bool,
+        span: Span,
+    },
     Stmt(Stmt),
 }
 

@@ -15,11 +15,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{BytecodeProgram, Inst, Pat, lower_module};
 use crate::intrinsics::{
-    TYPE_ANY, TYPE_ATOM, TYPE_BOOL, TYPE_BYTES, TYPE_CHAN, TYPE_DICT, TYPE_FLT, TYPE_FN, TYPE_INT,
-    TYPE_LIST, TYPE_NONE, TYPE_REC, TYPE_SET, TYPE_STR,
+    TYPE_ANY, TYPE_ATOM, TYPE_BOOL, TYPE_BYTES, TYPE_CHAN, TYPE_DB, TYPE_DICT, TYPE_FLT, TYPE_FN,
+    TYPE_INT, TYPE_LIST, TYPE_NONE, TYPE_REC, TYPE_REGEX, TYPE_SET, TYPE_STR,
 };
 use crate::ir::{CompiledModule, SidecarTables, Token, decode_num_payload};
+use crate::net_native::{NetErr, SharedTcpListener, SharedTcpStream, tcp_connect};
 use crate::opcode::Opcode;
+use crate::regex_engine::{CompiledRegex, RegexMatch};
+#[cfg(feature = "sqlite")]
+use crate::sqlite_native::{DbParams, DbVal, SharedDb};
+#[cfg(not(feature = "sqlite"))]
+#[derive(Debug, Clone)]
+pub struct SharedDb;
+#[cfg(not(feature = "sqlite"))]
+impl SharedDb {
+    fn ptr_eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 // =============================================================================
 // O(1) HashMap-Backed OrderedDict (zero-alloc lookups + preserves insertion order)
@@ -539,6 +552,10 @@ pub enum Value {
     Set(Rc<RefCell<OrderedSet>>),
     Chan(SharedChan),
     Atom(SharedAtom),
+    TcpStream(SharedTcpStream),
+    TcpListener(SharedTcpListener),
+    Regex(Arc<CompiledRegex>),
+    Db(SharedDb),
     Range(i64, i64),
     FnRef(u16),
     Closure(Rc<ClosureObj>),
@@ -567,6 +584,10 @@ impl Value {
             Value::Range(a, b) => a < b,
             Value::Chan(_)
             | Value::Atom(_)
+            | Value::TcpStream(_)
+            | Value::TcpListener(_)
+            | Value::Regex(_)
+            | Value::Db(_)
             | Value::FnRef(_)
             | Value::Closure(_)
             | Value::HttpNext(_, _)
@@ -588,8 +609,10 @@ impl Value {
             Value::Set(_) => TYPE_SET,
             Value::Chan(_) => TYPE_CHAN,
             Value::Atom(_) => TYPE_ATOM,
+            Value::Regex(_) => TYPE_REGEX,
+            Value::Db(_) => TYPE_DB,
             Value::FnRef(_) | Value::Closure(_) | Value::HttpNext(_, _) => TYPE_FN,
-            Value::TypeRef(_) => TYPE_ANY,
+            Value::TcpStream(_) | Value::TcpListener(_) | Value::TypeRef(_) => TYPE_ANY,
         }
     }
 
@@ -708,6 +731,10 @@ impl Value {
             (Value::Bytes(a), Value::Bytes(b)) => Rc::ptr_eq(a, b) || *a.borrow() == *b.borrow(),
             (Value::Chan(a), Value::Chan(b)) => Arc::ptr_eq(&a.inner, &b.inner),
             (Value::Atom(a), Value::Atom(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (Value::TcpStream(a), Value::TcpStream(b)) => a.ptr_eq(b),
+            (Value::TcpListener(a), Value::TcpListener(b)) => a.ptr_eq(b),
+            (Value::Regex(a), Value::Regex(b)) => a.pattern == b.pattern,
+            (Value::Db(a), Value::Db(b)) => a.ptr_eq(b),
             (Value::Range(a1, b1), Value::Range(a2, b2)) => a1 == a2 && b1 == b2,
             (Value::FnRef(a), Value::FnRef(b)) => a == b,
             (Value::TypeRef(a), Value::TypeRef(b)) => a == b,
@@ -905,6 +932,10 @@ impl Value {
             }
             Value::Chan(_) => "<chan>".to_string(),
             Value::Atom(_) => "<atom>".to_string(),
+            Value::TcpStream(_) => "<tcp:stream>".to_string(),
+            Value::TcpListener(_) => "<tcp:listener>".to_string(),
+            Value::Regex(r) => format!("<regex:/{}/>", r.pattern),
+            Value::Db(_) => "<db:sqlite>".to_string(),
             Value::Range(a, b) => format!("{a}..{b}"),
             Value::FnRef(id) => {
                 let name = tables.fn_name(*id).unwrap_or("?");
@@ -1067,6 +1098,8 @@ pub struct Vm {
     pending_http_bytes: Option<Vec<u8>>,
     pending_http_headers: Option<Vec<(String, String)>>,
     pending_http_query: Option<String>,
+    /// Optional host-registered callbacks for `extern fn` declarations in VM mode.
+    extern_fns: HashMap<String, Rc<dyn Fn(&[Value]) -> Result<Value, String>>>,
 }
 
 impl Vm {
@@ -1110,7 +1143,16 @@ impl Vm {
             pending_http_bytes: None,
             pending_http_headers: None,
             pending_http_query: None,
+            extern_fns: HashMap::new(),
         })
+    }
+
+    /// Register a host-provided Rust callback for an `extern fn` name (e.g. `"my_math.hypotenuse"`).
+    pub fn register_extern<F>(&mut self, name: impl Into<String>, callback: F)
+    where
+        F: Fn(&[Value]) -> Result<Value, String> + 'static,
+    {
+        self.extern_fns.insert(name.into(), Rc::new(callback));
     }
 
     fn new_worker(
@@ -1123,6 +1165,7 @@ impl Vm {
         let module = CompiledModule {
             tokens: Vec::new(),
             tables,
+            externs: crate::ir::ExternTable::default(),
             source_map: None,
         };
         Self {
@@ -1155,6 +1198,7 @@ impl Vm {
             pending_http_bytes: None,
             pending_http_headers: None,
             pending_http_query: None,
+            extern_fns: HashMap::new(),
         }
     }
 
@@ -1665,25 +1709,183 @@ impl Vm {
                 self.call_intrinsic_stack(*id, arg_base, 1)
             }
             Value::FnRef(id) => {
-                let Some(&chunk_id) = self.program.fn_chunks.get(id) else {
-                    return Err(Signal::Error(format!("undefined function #{id}")));
-                };
-                let expected_arity = self.program.chunks[chunk_id as usize].arity;
-                if expected_arity != 1 {
-                    return Err(Signal::Error(format!(
-                        "function expects {expected_arity} args, got 1"
-                    )));
+                if let Some(&chunk_id) = self.program.fn_chunks.get(id) {
+                    let expected_arity = self.program.chunks[chunk_id as usize].arity;
+                    if expected_arity != 1 {
+                        return Err(Signal::Error(format!(
+                            "function expects {expected_arity} args, got 1"
+                        )));
+                    }
+                    let param_base = self.param_stack.len();
+                    self.param_stack.push(arg);
+                    let local_base = self.local_stack.len();
+                    self.exec_chunk(chunk_id, param_base, 1, local_base)
+                } else {
+                    self.call_ext_fn(*id, &[arg])
                 }
-                let param_base = self.param_stack.len();
-                self.param_stack.push(arg);
-                let local_base = self.local_stack.len();
-                self.exec_chunk(chunk_id, param_base, 1, local_base)
             }
             Value::HttpNext(did, next_idx) => self.run_http_chain(*did, *next_idx, arg),
             other => Err(Signal::Error(format!(
                 "attempted to call non-callable value `{}`",
                 other.format_with_tables(&self.module.tables)
             ))),
+        }
+    }
+
+    fn call_ext_fn(&mut self, id: u16, args: &[Value]) -> EvalResult {
+        let name = self
+            .module
+            .tables
+            .fn_name(id)
+            .map(str::to_string)
+            .ok_or_else(|| Signal::Error(format!("undefined function #{id}")))?;
+
+        // 1. Check host-registered extern callbacks first (allows overriding/mocking in VM)
+        if let Some(cb) = self.extern_fns.get(&name).cloned() {
+            return cb(args).map_err(|msg| Signal::Throw(Value::str_val(&msg)));
+        }
+
+        // 2. Built-in extended stdlib intrinsics (`db.*`)
+        if crate::intrinsics::is_ext_intrinsic(&name) {
+            return self.call_ext_intrinsic(&name, args);
+        }
+
+        // 3. Declared `extern fn` without host callback in VM mode
+        if self.module.externs.lookup_fn_by_id(id).is_some()
+            || self.module.externs.lookup_fn_by_name(&name).is_some()
+        {
+            return Err(Signal::Throw(Value::str_val(&format!(
+                "extern function `{name}` requires Tier 3 AOT (--cargo) or Vm::register_extern"
+            ))));
+        }
+
+        Err(Signal::Error(format!("undefined function `{name}` (#{id})")))
+    }
+
+    fn call_ext_intrinsic(&mut self, name: &str, args: &[Value]) -> EvalResult {
+        #[cfg(feature = "sqlite")]
+        {
+            return self.call_db_intrinsic(name, args);
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = args;
+            Err(Signal::Throw(Value::str_val(&format!(
+                "`{name}` requires SQLite support (compile with `--features sqlite` or `--features full`)"
+            ))))
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn parse_db_params(&self, val: Option<&Value>) -> Result<DbParams, Signal> {
+        let to_db_val = |v: &Value| -> Result<DbVal, Signal> {
+            match v {
+                Value::None => Ok(DbVal::Null),
+                Value::Bool(b) => Ok(DbVal::Int(i64::from(*b))),
+                Value::Int(i) => Ok(DbVal::Int(*i)),
+                Value::Float(f) => Ok(DbVal::Float(*f)),
+                Value::Str(s) => Ok(DbVal::Text(s.to_string())),
+                Value::Bytes(b) => Ok(DbVal::Blob(b.borrow().clone())),
+                other => Err(Signal::Throw(Value::str_val(&format!(
+                    "unsupported SQL parameter value: {}",
+                    other.format_with_tables(&self.module.tables)
+                )))),
+            }
+        };
+        match val {
+            None | Some(Value::None) => Ok(DbParams::Positional(Vec::new())),
+            Some(Value::List(l)) => {
+                let items = l.borrow();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(to_db_val(item)?);
+                }
+                Ok(DbParams::Positional(out))
+            }
+            Some(Value::Rec(r)) => {
+                let fields = r.borrow();
+                let mut out = Vec::with_capacity(fields.len());
+                for (kid, v) in fields.iter() {
+                    if let Some(kname) = self.module.tables.keys.get(*kid as usize) {
+                        out.push((kname.clone(), to_db_val(v)?));
+                    }
+                }
+                Ok(DbParams::Named(out))
+            }
+            Some(Value::Dict(d)) => {
+                let mut out = Vec::new();
+                for (k, v) in d.borrow().iter() {
+                    out.push((k.format_with_tables(&self.module.tables), to_db_val(v)?));
+                }
+                Ok(DbParams::Named(out))
+            }
+            _ => Err(Signal::Throw(Value::str_val(
+                "db params must be a list, record, dict, or none",
+            ))),
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn call_db_intrinsic(&mut self, name: &str, args: &[Value]) -> EvalResult {
+        match name {
+            "db.open" => {
+                let path = as_str(args.first())?;
+                SharedDb::open(path)
+                    .map(Value::Db)
+                    .map_err(|e| Signal::Throw(Value::str_val(&e)))
+            }
+            "db.exec" => {
+                let Some(Value::Db(db)) = args.first() else {
+                    return Err(Signal::Throw(Value::str_val(
+                        "db.exec expects (db, sql, params?)",
+                    )));
+                };
+                let sql = as_str(args.get(1))?;
+                let params = self.parse_db_params(args.get(2))?;
+                db.exec(sql, &params)
+                    .map(Value::Int)
+                    .map_err(|e| Signal::Throw(Value::str_val(&e)))
+            }
+            "db.query" => {
+                let Some(Value::Db(db)) = args.first() else {
+                    return Err(Signal::Throw(Value::str_val(
+                        "db.query expects (db, sql, params?)",
+                    )));
+                };
+                let sql = as_str(args.get(1))?;
+                let params = self.parse_db_params(args.get(2))?;
+                let rows = db
+                    .query(sql, &params)
+                    .map_err(|e| Signal::Throw(Value::str_val(&e)))?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut fields = Vec::with_capacity(row.len());
+                    for (col, v) in row {
+                        let kid = self.module.tables.intern_key(&col);
+                        let val = match v {
+                            DbVal::Null => Value::None,
+                            DbVal::Int(i) => Value::Int(i),
+                            DbVal::Float(f) => Value::Float(f),
+                            DbVal::Text(s) => Value::Str(Rc::from(s)),
+                            DbVal::Blob(b) => Value::Bytes(Rc::new(RefCell::new(b))),
+                        };
+                        fields.push((kid, val));
+                    }
+                    out.push(Value::Rec(Rc::new(RefCell::new(fields))));
+                }
+                Ok(Value::List(Rc::new(RefCell::new(out))))
+            }
+            "db.close" => {
+                if let Some(Value::Db(db)) = args.first() {
+                    db.close();
+                    Ok(Value::None)
+                } else {
+                    Err(Signal::Throw(Value::str_val(
+                        "db.close expects a db handle",
+                    )))
+                }
+            }
+            _ => Err(Signal::Error(format!("unknown extended intrinsic `{name}`"))),
         }
     }
 
@@ -1696,22 +1898,23 @@ impl Vm {
                 self.call_intrinsic_stack(id, arg_base, arg_len)
             }
             Value::FnRef(id) => {
-                let Some(&chunk_id) = self.program.fn_chunks.get(&id) else {
-                    return Err(Signal::Error(format!("undefined function #{id}")));
-                };
-                let expected_arity = self.program.chunks[chunk_id as usize].arity;
-                if args.len() != expected_arity as usize {
-                    return Err(Signal::Error(format!(
-                        "function expects {} args, got {}",
-                        expected_arity,
-                        args.len()
-                    )));
+                if let Some(&chunk_id) = self.program.fn_chunks.get(&id) {
+                    let expected_arity = self.program.chunks[chunk_id as usize].arity;
+                    if args.len() != expected_arity as usize {
+                        return Err(Signal::Error(format!(
+                            "function expects {} args, got {}",
+                            expected_arity,
+                            args.len()
+                        )));
+                    }
+                    let param_base = self.param_stack.len();
+                    let param_len = args.len();
+                    self.param_stack.extend(args);
+                    let local_base = self.local_stack.len();
+                    self.exec_chunk(chunk_id, param_base, param_len, local_base)
+                } else {
+                    self.call_ext_fn(id, &args)
                 }
-                let param_base = self.param_stack.len();
-                let param_len = args.len();
-                self.param_stack.extend(args);
-                let local_base = self.local_stack.len();
-                self.exec_chunk(chunk_id, param_base, param_len, local_base)
             }
             Value::Closure(cl) => {
                 if args.len() != cl.arity as usize {
@@ -1978,6 +2181,15 @@ impl Vm {
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
+                Inst::CallExtFn(fid, n) => {
+                    let n = *n as usize;
+                    let start = self.val_stack.len() - n;
+                    let args: Vec<Value> = self.val_stack.drain(start..).collect();
+                    match self.call_ext_fn(*fid, &args) {
+                        Ok(v) => self.val_stack.push(v),
+                        Err(sig) => unwind_or_err!(sig),
+                    }
+                }
                 Inst::Call(n) => {
                     let n = *n as usize;
                     let start = self.val_stack.len() - n;
@@ -2004,8 +2216,9 @@ impl Vm {
                                     self.exec_chunk_with(prog, cid, pbase, n, lbase, lbase, true)
                                 }
                             } else {
-                                self.val_stack.truncate(start - 1);
-                                Err(Signal::Error(format!("undefined function #{id}")))
+                                let args: Vec<Value> = self.val_stack.drain(start..).collect();
+                                self.val_stack.pop(); // pop target
+                                self.call_ext_fn(id, &args)
                             }
                         }
                         Value::Closure(cl) => {
@@ -2506,6 +2719,46 @@ impl Vm {
                                 .unwrap_or(Value::None);
                             self.val_stack.push(val);
                         }
+                        Value::TcpListener(l) => {
+                            let kname = self
+                                .module
+                                .tables
+                                .keys
+                                .get(*kid as usize)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let val = match kname {
+                                "port" => l.local_port().map(Value::Int).unwrap_or(Value::None),
+                                "addr" | "local_addr" => l
+                                    .local_addr()
+                                    .map(|s| Value::Str(Rc::from(s)))
+                                    .unwrap_or(Value::None),
+                                _ => Value::None,
+                            };
+                            self.val_stack.push(val);
+                        }
+                        Value::TcpStream(s) => {
+                            let kname = self
+                                .module
+                                .tables
+                                .keys
+                                .get(*kid as usize)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let val = match kname {
+                                "port" => s.local_port().map(Value::Int).unwrap_or(Value::None),
+                                "addr" | "local_addr" => s
+                                    .local_addr()
+                                    .map(|a| Value::Str(Rc::from(a)))
+                                    .unwrap_or(Value::None),
+                                "peer_addr" => s
+                                    .peer_addr()
+                                    .map(|a| Value::Str(Rc::from(a)))
+                                    .unwrap_or(Value::None),
+                                _ => Value::None,
+                            };
+                            self.val_stack.push(val);
+                        }
                         _ => unwind_or_err!(Signal::Error(
                             "<GET_K> requires record operand".to_string()
                         )),
@@ -2520,6 +2773,44 @@ impl Vm {
                             .find(|(k, _)| k == kid)
                             .map(|(_, v)| v.clone())
                             .unwrap_or(Value::None),
+                        Value::TcpListener(l) => {
+                            let kname = self
+                                .module
+                                .tables
+                                .keys
+                                .get(*kid as usize)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            match kname {
+                                "port" => l.local_port().map(Value::Int).unwrap_or(Value::None),
+                                "addr" | "local_addr" => l
+                                    .local_addr()
+                                    .map(|s| Value::Str(Rc::from(s)))
+                                    .unwrap_or(Value::None),
+                                _ => Value::None,
+                            }
+                        }
+                        Value::TcpStream(s) => {
+                            let kname = self
+                                .module
+                                .tables
+                                .keys
+                                .get(*kid as usize)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            match kname {
+                                "port" => s.local_port().map(Value::Int).unwrap_or(Value::None),
+                                "addr" | "local_addr" => s
+                                    .local_addr()
+                                    .map(|a| Value::Str(Rc::from(a)))
+                                    .unwrap_or(Value::None),
+                                "peer_addr" => s
+                                    .peer_addr()
+                                    .map(|a| Value::Str(Rc::from(a)))
+                                    .unwrap_or(Value::None),
+                                _ => Value::None,
+                            }
+                        }
                         _ => Value::None,
                     };
                     self.val_stack.push(val);
@@ -3936,6 +4227,74 @@ impl Vm {
                     Value::List(Rc::new(RefCell::new(items)))
                 })
             }
+            // #45 net.read(sock, max_bytes, timeout_ms?) -> bytes
+            45 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let sock = match args.first() {
+                    Some(Value::TcpStream(s)) => s.clone(),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "net.read expects a TCP socket handle",
+                        )));
+                    }
+                };
+                let max_bytes = match args.get(1) {
+                    Some(v) => as_i64(v)?.max(0) as usize,
+                    None => 4096,
+                };
+                let timeout_ms = match args.get(2) {
+                    Some(Value::None) | None => None,
+                    Some(v) => Some(as_i64(v)?.max(1) as u64),
+                };
+                match sock.read(max_bytes, timeout_ms, self.cancel.as_deref()) {
+                    Ok(buf) => Ok(Value::Bytes(Rc::new(RefCell::new(buf)))),
+                    Err(NetErr::Cancelled) => Err(Signal::Cancelled),
+                    Err(NetErr::Failed(msg)) => Err(Signal::Throw(Value::str_val(&msg))),
+                }
+            }
+            // #46 net.write(sock, data) -> bytes written (int)
+            46 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let sock = match args.first() {
+                    Some(Value::TcpStream(s)) => s.clone(),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "net.write expects a TCP socket handle",
+                        )));
+                    }
+                };
+                let data: Vec<u8> = match args.get(1) {
+                    Some(Value::Bytes(b)) => b.borrow().clone(),
+                    Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "net.write expects bytes or str data",
+                        )));
+                    }
+                };
+                match sock.write(&data, self.cancel.as_deref()) {
+                    Ok(n) => Ok(Value::Int(n as i64)),
+                    Err(NetErr::Cancelled) => Err(Signal::Cancelled),
+                    Err(NetErr::Failed(msg)) => Err(Signal::Throw(Value::str_val(&msg))),
+                }
+            }
+            // #47 net.close(sock_or_listener) -> none
+            47 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                match args.first() {
+                    Some(Value::TcpStream(s)) => {
+                        s.close();
+                        Ok(Value::None)
+                    }
+                    Some(Value::TcpListener(l)) => {
+                        l.close();
+                        Ok(Value::None)
+                    }
+                    _ => Err(Signal::Throw(Value::str_val(
+                        "net.close expects a TCP socket or listener handle",
+                    ))),
+                }
+            }
 
             // #48 http.app
             48 => {
@@ -4061,6 +4420,63 @@ impl Vm {
                     .map(|dec| Value::Str(Rc::from(dec)))
                     .map_err(|e| Signal::Throw(Value::Str(Rc::from(e))))
             }),
+            // #61 net.tcp_connect(host, port, timeout_ms?) -> opaque TcpStream handle
+            61 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let host = as_str(args.first())?.to_string();
+                let port_i = as_i64(args.get(1).unwrap_or(&Value::None))?;
+                let port = u16::try_from(port_i).map_err(|_| {
+                    Signal::Throw(Value::str_val(&format!(
+                        "net.tcp_connect: invalid port {port_i}"
+                    )))
+                })?;
+                let timeout_ms = match args.get(2) {
+                    Some(Value::None) | None => None,
+                    Some(v) => Some(as_i64(v)?.max(1) as u64),
+                };
+                match tcp_connect(&host, port, timeout_ms, self.cancel.as_deref()) {
+                    Ok(sock) => Ok(Value::TcpStream(sock)),
+                    Err(NetErr::Cancelled) => Err(Signal::Cancelled),
+                    Err(NetErr::Failed(msg)) => Err(Signal::Throw(Value::str_val(&msg))),
+                }
+            }
+            // #62 net.tcp_listen(host, port) -> opaque TcpListener handle
+            62 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let host = as_str(args.first())?.to_string();
+                let port_i = as_i64(args.get(1).unwrap_or(&Value::None))?;
+                let port = u16::try_from(port_i).map_err(|_| {
+                    Signal::Throw(Value::str_val(&format!(
+                        "net.tcp_listen: invalid port {port_i}"
+                    )))
+                })?;
+                match SharedTcpListener::listen(&host, port) {
+                    Ok(l) => Ok(Value::TcpListener(l)),
+                    Err(NetErr::Cancelled) => Err(Signal::Cancelled),
+                    Err(NetErr::Failed(msg)) => Err(Signal::Throw(Value::str_val(&msg))),
+                }
+            }
+            // #63 net.tcp_accept(listener, timeout_ms?) -> opaque TcpStream handle
+            63 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let listener = match args.first() {
+                    Some(Value::TcpListener(l)) => l.clone(),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "net.tcp_accept expects a TCP listener handle",
+                        )));
+                    }
+                };
+                let timeout_ms = match args.get(1) {
+                    Some(Value::None) | None => None,
+                    Some(v) => Some(as_i64(v)?.max(1) as u64),
+                };
+                match listener.accept(timeout_ms, self.cancel.as_deref()) {
+                    Ok(sock) => Ok(Value::TcpStream(sock)),
+                    Err(NetErr::Cancelled) => Err(Signal::Cancelled),
+                    Err(NetErr::Failed(msg)) => Err(Signal::Throw(Value::str_val(&msg))),
+                }
+            }
 
             // #64 json.parse
             64 => {
@@ -4335,6 +4751,92 @@ impl Vm {
                     }
                     _ => Err(Signal::Error("atom.set expects (atom, value)".to_string())),
                 }
+            }
+            // #91 re.compile(pattern) -> regex (T:14)
+            91 => {
+                let pat = as_str(self.val_stack[arg_base..arg_base + arg_len].first())?;
+                CompiledRegex::compile(pat)
+                    .map(|r| Value::Regex(Arc::new(r)))
+                    .map_err(|e| Signal::Throw(Value::str_val(&e)))
+            }
+            // #92 re.match(pat_or_re, text) -> bool
+            92 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let re = match args.first() {
+                    Some(Value::Regex(r)) => Arc::clone(r),
+                    Some(Value::Str(p)) => Arc::new(
+                        CompiledRegex::compile(p)
+                            .map_err(|e| Signal::Throw(Value::str_val(&e)))?,
+                    ),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "re.match expects (regex_or_str, text)",
+                        )));
+                    }
+                };
+                let text = as_str(args.get(1))?;
+                Ok(Value::Bool(re.is_match(text)))
+            }
+            // #93 re.find(pat_or_re, text) -> {text, start, end, groups} or none
+            93 => {
+                let re = match self.val_stack[arg_base..arg_base + arg_len].first() {
+                    Some(Value::Regex(r)) => Arc::clone(r),
+                    Some(Value::Str(p)) => Arc::new(
+                        CompiledRegex::compile(p)
+                            .map_err(|e| Signal::Throw(Value::str_val(&e)))?,
+                    ),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "re.find expects (regex_or_str, text)",
+                        )));
+                    }
+                };
+                let text = as_str(self.val_stack[arg_base..arg_base + arg_len].get(1))?.to_string();
+                match re.find(&text) {
+                    Some(m) => Ok(regex_match_to_value(m, &mut self.module.tables)),
+                    None => Ok(Value::None),
+                }
+            }
+            // #94 re.find_all(pat_or_re, text) -> list of {text, start, end, groups}
+            94 => {
+                let re = match self.val_stack[arg_base..arg_base + arg_len].first() {
+                    Some(Value::Regex(r)) => Arc::clone(r),
+                    Some(Value::Str(p)) => Arc::new(
+                        CompiledRegex::compile(p)
+                            .map_err(|e| Signal::Throw(Value::str_val(&e)))?,
+                    ),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "re.find_all expects (regex_or_str, text)",
+                        )));
+                    }
+                };
+                let text = as_str(self.val_stack[arg_base..arg_base + arg_len].get(1))?.to_string();
+                let matches: Vec<Value> = re
+                    .find_all(&text)
+                    .into_iter()
+                    .map(|m| regex_match_to_value(m, &mut self.module.tables))
+                    .collect();
+                Ok(Value::List(Rc::new(RefCell::new(matches))))
+            }
+            // #95 re.replace(pat_or_re, text, replacement) -> str
+            95 => {
+                let args = &self.val_stack[arg_base..arg_base + arg_len];
+                let re = match args.first() {
+                    Some(Value::Regex(r)) => Arc::clone(r),
+                    Some(Value::Str(p)) => Arc::new(
+                        CompiledRegex::compile(p)
+                            .map_err(|e| Signal::Throw(Value::str_val(&e)))?,
+                    ),
+                    _ => {
+                        return Err(Signal::Throw(Value::str_val(
+                            "re.replace expects (regex_or_str, text, replacement)",
+                        )));
+                    }
+                };
+                let text = as_str(args.get(1))?;
+                let repl = as_str(args.get(2))?;
+                Ok(Value::Str(Rc::from(re.replace_all(text, repl))))
             }
             // #96 copy (deep-clone value)
             96 => {
@@ -5132,10 +5634,7 @@ fn serve_io_connection(
 
 /// Skip exactly one prefix AST node starting at `*pos` (used by Tier 2 bytecode lowering).
 pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
-    let tok = *tokens
-        .get(*pos)
-        .ok_or_else(|| "unexpected EOF while skipping node".to_string())?;
-    *pos += 1;
+    let tok = crate::ir::read_resolved_token(tokens, pos)?;
 
     let Token::Op(op) = tok else {
         return Ok(());
@@ -5144,7 +5643,7 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
     match op {
         Opcode::None | Opcode::True | Opcode::False | Opcode::Break | Opcode::Cont => Ok(()),
         Opcode::Use | Opcode::Export => {
-            *pos += 1;
+            let _ = crate::ir::read_resolved_token(tokens, pos)?;
             Ok(())
         }
         Opcode::Num => {
@@ -5163,7 +5662,7 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
         | Opcode::Len => skip_node(tokens, pos),
         Opcode::GetK | Opcode::OptGet => {
             skip_node(tokens, pos)?;
-            *pos += 1;
+            let _ = crate::ir::read_resolved_token(tokens, pos)?;
             Ok(())
         }
         Opcode::Set => {
@@ -5172,7 +5671,7 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
         }
         Opcode::SetK => {
             skip_node(tokens, pos)?;
-            *pos += 1;
+            let _ = crate::ir::read_resolved_token(tokens, pos)?;
             skip_node(tokens, pos)
         }
         Opcode::Let
@@ -5218,11 +5717,12 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
             skip_node(tokens, pos)
         }
         Opcode::Def => {
-            *pos += 2;
+            let _ = crate::ir::read_resolved_token(tokens, pos)?;
+            *pos += 1;
             skip_node(tokens, pos)
         }
         Opcode::Type => {
-            *pos += 1;
+            let _ = crate::ir::read_resolved_token(tokens, pos)?;
             let n = match tokens.get(*pos) {
                 Some(&Token::Arity(n)) => {
                     *pos += 1;
@@ -5230,7 +5730,9 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
                 }
                 other => return Err(format!("expected Arity in <TYPE>, got {other:?}")),
             };
-            *pos += n * 2;
+            for _ in 0..(n * 2) {
+                let _ = crate::ir::read_resolved_token(tokens, pos)?;
+            }
             Ok(())
         }
         Opcode::Seq | Opcode::StrCat | Opcode::List => {
@@ -5269,7 +5771,7 @@ pub fn skip_node(tokens: &[Token], pos: &mut usize) -> Result<(), String> {
                 other => return Err(format!("expected Arity in <REC>, got {other:?}")),
             };
             for _ in 0..n {
-                *pos += 1;
+                let _ = crate::ir::read_resolved_token(tokens, pos)?;
                 skip_node(tokens, pos)?;
             }
             Ok(())
@@ -5325,6 +5827,8 @@ fn value_matches_type(val: &Value, tid: u16, tables: &SidecarTables) -> bool {
         TYPE_SET => matches!(val, Value::Set(_)),
         TYPE_CHAN => matches!(val, Value::Chan(_)),
         TYPE_ATOM => matches!(val, Value::Atom(_)),
+        TYPE_REGEX => matches!(val, Value::Regex(_)),
+        TYPE_DB => matches!(val, Value::Db(_)),
         user_tid => {
             let Some(schema) = tables.type_schema(user_tid) else {
                 return false;
@@ -5341,6 +5845,27 @@ fn value_matches_type(val: &Value, tid: u16, tables: &SidecarTables) -> bool {
             })
         }
     }
+}
+
+fn regex_match_to_value(m: RegexMatch, tables: &mut SidecarTables) -> Value {
+    let k_text = tables.intern_key("text");
+    let k_start = tables.intern_key("start");
+    let k_end = tables.intern_key("end");
+    let k_groups = tables.intern_key("groups");
+    let groups: Vec<Value> = m
+        .groups
+        .into_iter()
+        .map(|g| match g {
+            Some(s) => Value::Str(Rc::from(s)),
+            None => Value::None,
+        })
+        .collect();
+    Value::Rec(Rc::new(RefCell::new(vec![
+        (k_text, Value::Str(Rc::from(m.text))),
+        (k_start, Value::Int(m.start as i64)),
+        (k_end, Value::Int(m.end as i64)),
+        (k_groups, Value::List(Rc::new(RefCell::new(groups)))),
+    ])))
 }
 
 fn match_route_path(
@@ -5597,7 +6122,12 @@ fn dump_json_inner(val: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
             seen.pop();
             format!("{{{}}}", parts.join(","))
         }
-        Value::Chan(_) | Value::Atom(_) => "null".to_string(),
+        Value::Chan(_)
+        | Value::Atom(_)
+        | Value::TcpStream(_)
+        | Value::TcpListener(_)
+        | Value::Regex(_)
+        | Value::Db(_) => "null".to_string(),
         other => escape_json_str(&other.format_with_tables(tables)),
     }
 }
@@ -5842,6 +6372,10 @@ enum SendVal {
     Set(Vec<SendVal>),
     Chan(SharedChan),
     Atom(SharedAtom),
+    TcpStream(SharedTcpStream),
+    TcpListener(SharedTcpListener),
+    Regex(Arc<CompiledRegex>),
+    Db(SharedDb),
     Range(i64, i64),
     FnRef(u16),
     TypeRef(u16),
@@ -5878,6 +6412,10 @@ fn to_send_val_inner(v: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
         Value::Bytes(b) => SendVal::Bytes(b.borrow().clone()),
         Value::Chan(c) => SendVal::Chan(c.clone()),
         Value::Atom(a) => SendVal::Atom(a.clone()),
+        Value::TcpStream(s) => SendVal::TcpStream(s.clone()),
+        Value::TcpListener(l) => SendVal::TcpListener(l.clone()),
+        Value::Regex(r) => SendVal::Regex(Arc::clone(r)),
+        Value::Db(d) => SendVal::Db(d.clone()),
         Value::Range(a, b) => SendVal::Range(*a, *b),
         Value::FnRef(id) => SendVal::FnRef(*id),
         Value::TypeRef(tid) => SendVal::TypeRef(*tid),
@@ -6014,6 +6552,10 @@ fn from_send_val(sv: SendVal, tables: &mut SidecarTables) -> Value {
         SendVal::Bytes(b) => Value::Bytes(Rc::new(RefCell::new(b))),
         SendVal::Chan(c) => Value::Chan(c),
         SendVal::Atom(a) => Value::Atom(a),
+        SendVal::TcpStream(s) => Value::TcpStream(s),
+        SendVal::TcpListener(l) => Value::TcpListener(l),
+        SendVal::Regex(r) => Value::Regex(r),
+        SendVal::Db(d) => Value::Db(d),
         SendVal::Range(a, b) => Value::Range(a, b),
         SendVal::FnRef(id) => Value::FnRef(id),
         SendVal::TypeRef(tid) => Value::TypeRef(tid),
@@ -6102,6 +6644,8 @@ struct HttpFetchReq {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     timeout_ms: u64,
+    ca_cert: Option<String>,
+    insecure: bool,
 }
 
 struct HttpFetchResp {
@@ -6124,6 +6668,8 @@ impl Vm {
         let mut auto_json_ct = false;
         let mut auto_bin_ct = false;
         let mut timeout_ms: u64 = 10_000;
+        let mut ca_cert: Option<String> = None;
+        let mut insecure = false;
 
         if let Some(opt_val) = opts {
             let get_opt = |name: &str| -> Option<Value> {
@@ -6145,6 +6691,12 @@ impl Vm {
             }
             if let Some(Value::Int(t)) = get_opt("timeout_ms") {
                 timeout_ms = t.max(1) as u64;
+            }
+            if let Some(Value::Str(ca)) = get_opt("ca_cert") {
+                ca_cert = Some(ca.to_string());
+            }
+            if let Some(Value::Bool(ins)) = get_opt("insecure") {
+                insecure = ins;
             }
             if let Some(hdrs) = get_opt("headers") {
                 match hdrs {
@@ -6207,6 +6759,8 @@ impl Vm {
             headers,
             body,
             timeout_ms,
+            ca_cert,
+            insecure,
         };
         let resp = match http_fetch_raw(&req, self.cancel.as_deref()) {
             Ok(r) => r,
@@ -6244,16 +6798,27 @@ impl Vm {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
-    if url.starts_with("https://") {
-        return Err(
-            "https:// requires TLS (use http:// or a local TLS proxy in zero-dep std mode)"
-                .to_string(),
-        );
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("http.fetch requires an `http://` URL, got `{url}`"))?;
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), String> {
+    let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = r;
+            return Err(
+                "https:// requires TLS (build with `--features tls` / `--tls`, or use http:// in zero-dep std mode)"
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "tls")]
+        {
+            (true, r, 443u16)
+        }
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err(format!(
+            "http.fetch requires an `http://` or `https://` URL, got `{url}`"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => match rest.find('?') {
@@ -6276,7 +6841,7 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
             ps.parse::<u16>()
                 .map_err(|_| format!("invalid port in URL `{url}`"))?
         } else {
-            80
+            default_port
         };
         (h.to_string(), p)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
@@ -6285,12 +6850,64 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String, String), String> {
             .map_err(|_| format!("invalid port in URL `{url}`"))?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return Err(format!("missing host in URL `{url}`"));
     }
-    Ok((host, port, authority.to_string(), req_target))
+    Ok((is_https, host, port, authority.to_string(), req_target))
+}
+
+enum HttpTransport {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(crate::tls_native::TlsStream),
+}
+
+impl HttpTransport {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.set_read_timeout(dur),
+            #[cfg(feature = "tls")]
+            HttpTransport::Tls(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.set_write_timeout(dur),
+            #[cfg(feature = "tls")]
+            HttpTransport::Tls(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for HttpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HttpTransport::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            HttpTransport::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HttpTransport::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            HttpTransport::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HttpTransport::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            HttpTransport::Tls(s) => s.flush(),
+        }
+    }
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -6326,7 +6943,7 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(HttpFetchErr::Cancelled);
     }
-    let (host, port, authority, target) =
+    let (is_https, host, port, authority, target) =
         parse_http_url(&req.url).map_err(HttpFetchErr::Failed)?;
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
 
@@ -6340,7 +6957,7 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
         )));
     }
 
-    let mut stream = None;
+    let mut tcp = None;
     let mut last_err = String::new();
     for addr in addrs {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -6352,16 +6969,42 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
         }
         match TcpStream::connect_timeout(&addr, rem) {
             Ok(s) => {
-                stream = Some(s);
+                tcp = Some(s);
                 break;
             }
             Err(e) => last_err = e.to_string(),
         }
     }
-    let mut stream = stream.ok_or_else(|| {
+    let tcp = tcp.ok_or_else(|| {
         HttpFetchErr::Failed(format!("http.fetch connect `{host}:{port}` failed: {last_err}"))
     })?;
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+
+    let rem_hs = deadline.saturating_duration_since(Instant::now());
+    let _ = tcp.set_read_timeout(Some(rem_hs.max(Duration::from_millis(1))));
+    let _ = tcp.set_write_timeout(Some(rem_hs.max(Duration::from_millis(1))));
+
+    let mut stream = if is_https {
+        #[cfg(feature = "tls")]
+        {
+            let tls = crate::tls_native::TlsStream::connect(
+                tcp,
+                &host,
+                req.ca_cert.as_deref(),
+                req.insecure,
+            )
+            .map_err(HttpFetchErr::Failed)?;
+            HttpTransport::Tls(tls)
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = (&req.ca_cert, req.insecure);
+            unreachable!("parse_http_url rejects https:// without tls feature")
+        }
+    } else {
+        let _ = (&req.ca_cert, req.insecure);
+        HttpTransport::Plain(tcp)
+    };
 
     let rem_write = deadline.saturating_duration_since(Instant::now());
     let _ = stream.set_write_timeout(Some(rem_write.max(Duration::from_millis(1))));

@@ -14,9 +14,10 @@ use crate::ast::{
     AssignTarget, BinOp, CompoundOp, Expr, ExprKind, HttpMethod, Pattern, Program, RouteDecl, Stmt,
     StmtKind, TopItem, UnaryOp,
 };
-use crate::intrinsics::{lookup_builtin_type, lookup_intrinsic};
+use crate::intrinsics::{is_ext_intrinsic, lookup_builtin_type, lookup_intrinsic};
 use crate::ir::{
-    CompiledModule, SidecarTables, SourceMap, Span, Token, encode_float, encode_int,
+    CompiledModule, ExternTable, SidecarTables, SourceMap, Span, Token, encode_float, encode_fn_id,
+    encode_int, encode_key_id, encode_str_id, encode_type_id,
 };
 use crate::opcode::Opcode;
 use crate::parser::parse;
@@ -89,6 +90,7 @@ pub fn compile_program_with_options(
 
 struct Compiler {
     tables: SidecarTables,
+    externs: ExternTable,
     options: CompileOptions,
     tokens: Vec<Token>,
     spans: Vec<Span>,
@@ -108,6 +110,7 @@ impl Compiler {
     fn new(tables: SidecarTables, options: CompileOptions) -> Self {
         Self {
             tables,
+            externs: ExternTable::default(),
             options,
             tokens: Vec::new(),
             spans: Vec::new(),
@@ -131,6 +134,7 @@ impl Compiler {
         CompiledModule {
             tokens: final_tokens,
             tables: self.tables,
+            externs: self.externs,
             source_map: if self.options.emit_source_map {
                 Some(SourceMap {
                     token_spans: final_spans,
@@ -150,6 +154,30 @@ impl Compiler {
 
     fn emit_op(&mut self, op: Opcode, span: Span) {
         self.emit(Token::Op(op), span);
+    }
+
+    fn emit_fn_id(&mut self, id: u16, span: Span) {
+        for tok in encode_fn_id(id) {
+            self.emit(tok, span);
+        }
+    }
+
+    fn emit_str_id(&mut self, id: u16, span: Span) {
+        for tok in encode_str_id(id) {
+            self.emit(tok, span);
+        }
+    }
+
+    fn emit_key_id(&mut self, id: u16, span: Span) {
+        for tok in encode_key_id(id) {
+            self.emit(tok, span);
+        }
+    }
+
+    fn emit_type_id(&mut self, id: u16, span: Span) {
+        for tok in encode_type_id(id) {
+            self.emit(tok, span);
+        }
     }
 
     fn push_local(&mut self, name: String, span: Span) -> Result<(), CompileError> {
@@ -218,6 +246,13 @@ impl Compiler {
                     }
                     self.tables.intern_fn(name);
                 }
+                TopItem::ExternCrate { .. } => {
+                    has_decls = true;
+                }
+                TopItem::ExternFn { name, .. } => {
+                    has_decls = true;
+                    self.tables.intern_fn(name);
+                }
                 TopItem::Stmt(stmt) => {
                     top_stmts.push(stmt);
                 }
@@ -238,7 +273,63 @@ impl Compiler {
                 TopItem::Use { module, span } => {
                     let mod_id = self.tables.intern_fn(module);
                     self.emit_op(Opcode::Use, *span);
-                    self.emit(Token::Fn(mod_id), *span);
+                    self.emit_fn_id(mod_id, *span);
+                }
+                TopItem::ExternCrate {
+                    name,
+                    version,
+                    path,
+                    features,
+                    ..
+                } => {
+                    if !self.externs.crates.iter().any(|c| c.name == *name) {
+                        self.externs.crates.push(crate::ir::ExternCrate {
+                            name: name.clone(),
+                            version: version.clone(),
+                            path: path.clone(),
+                            features: features.clone(),
+                        });
+                    }
+                }
+                TopItem::ExternFn {
+                    name,
+                    rust_path,
+                    params,
+                    ret,
+                    fallible,
+                    span,
+                } => {
+                    if params.len() > MAX_PARAMS as usize {
+                        return Err(CompileError {
+                            message: format!(
+                                "extern function `{name}` exceeds max params ({MAX_PARAMS})"
+                            ),
+                            span: *span,
+                        });
+                    }
+                    let fn_id = self.tables.intern_fn(name);
+                    let mut parsed_params = Vec::with_capacity(params.len());
+                    for (pname, pty) in params {
+                        let et = crate::ir::ExternType::parse(pty).map_err(|msg| CompileError {
+                            message: format!("in extern fn `{name}` param `{pname}`: {msg}"),
+                            span: *span,
+                        })?;
+                        parsed_params.push((pname.clone(), et));
+                    }
+                    let parsed_ret = crate::ir::ExternType::parse(ret).map_err(|msg| CompileError {
+                        message: format!("in extern fn `{name}` return type: {msg}"),
+                        span: *span,
+                    })?;
+                    if !self.externs.fns.iter().any(|f| f.fn_id == fn_id) {
+                        self.externs.fns.push(crate::ir::ExternFn {
+                            name: name.clone(),
+                            fn_id,
+                            rust_path: rust_path.clone(),
+                            params: parsed_params,
+                            ret: parsed_ret,
+                            fallible: *fallible,
+                        });
+                    }
                 }
                 TopItem::TypeDecl {
                     public,
@@ -264,15 +355,15 @@ impl Compiler {
                     self.tables.set_type_fields(type_id, pairs.clone());
 
                     self.emit_op(Opcode::Type, *span);
-                    self.emit(Token::Type(type_id), *span);
+                    self.emit_type_id(type_id, *span);
                     self.emit(Token::Arity(pairs.len() as u8), *span);
                     for (kid, tid) in pairs {
-                        self.emit(Token::Key(kid), *span);
-                        self.emit(Token::Type(tid), *span);
+                        self.emit_key_id(kid, *span);
+                        self.emit_type_id(tid, *span);
                     }
                     if *public {
                         self.emit_op(Opcode::Export, *span);
-                        self.emit(Token::Type(type_id), *span);
+                        self.emit_type_id(type_id, *span);
                     }
                 }
                 TopItem::FnDecl {
@@ -321,7 +412,7 @@ impl Compiler {
         }
         let fn_id = self.tables.intern_fn(name);
         self.emit_op(Opcode::Def, span);
-        self.emit(Token::Fn(fn_id), span);
+        self.emit_fn_id(fn_id, span);
         self.emit(Token::Arity(params.len() as u8), span);
 
         let saved_params = std::mem::replace(&mut self.def_params, params.to_vec());
@@ -354,7 +445,7 @@ impl Compiler {
 
         if public {
             self.emit_op(Opcode::Export, span);
-            self.emit(Token::Fn(fn_id), span);
+            self.emit_fn_id(fn_id, span);
         }
         Ok(())
     }
@@ -481,7 +572,7 @@ impl Compiler {
                     self.emit_op(Opcode::SetK, sp);
                     self.compile_expr(obj)?;
                     let kid = self.tables.intern_key(field);
-                    self.emit(Token::Key(kid), sp);
+                    self.emit_key_id(kid, sp);
                     self.compile_expr(value)?;
                 }
                 AssignTarget::Index(col, idx) => {
@@ -518,11 +609,11 @@ impl Compiler {
                         let kid = self.tables.intern_key(field);
                         self.emit_op(Opcode::SetK, sp);
                         self.compile_expr(obj)?;
-                        self.emit(Token::Key(kid), sp);
+                        self.emit_key_id(kid, sp);
                         self.emit_op(bin_op, sp);
                         self.emit_op(Opcode::GetK, sp);
                         self.compile_expr(obj)?;
-                        self.emit(Token::Key(kid), sp);
+                        self.emit_key_id(kid, sp);
                         self.compile_expr(value)?;
                     }
                     AssignTarget::Index(col, idx) => {
@@ -697,11 +788,11 @@ impl Compiler {
             }
             Pattern::Str(s) => {
                 let sid = self.tables.intern_str(s);
-                self.emit(Token::Str(sid), span);
+                self.emit_str_id(sid, span);
             }
             Pattern::TypeName(name) => {
                 let tid = self.resolve_type_id(name, span)?;
-                self.emit(Token::Type(tid), span);
+                self.emit_type_id(tid, span);
             }
         }
         Ok(())
@@ -746,12 +837,18 @@ impl Compiler {
             self.tables.set_type_fields(tid, schema_fields.clone());
             // Hoist `<TYPE> T:id <ARITY:n> K:0 T:0 ...` to top-level prelude
             self.hoisted_types.push((Token::Op(Opcode::Type), span));
-            self.hoisted_types.push((Token::Type(tid), span));
+            for tok in encode_type_id(tid) {
+                self.hoisted_types.push((tok, span));
+            }
             self.hoisted_types
                 .push((Token::Arity(schema_fields.len() as u8), span));
             for (k, t) in schema_fields {
-                self.hoisted_types.push((Token::Key(k), span));
-                self.hoisted_types.push((Token::Type(t), span));
+                for tok in encode_key_id(k) {
+                    self.hoisted_types.push((tok, span));
+                }
+                for tok in encode_type_id(t) {
+                    self.hoisted_types.push((tok, span));
+                }
             }
             Some(tid)
         } else {
@@ -762,9 +859,9 @@ impl Compiler {
         self.emit_op(Opcode::Call, span);
         self.emit(Token::Fn(intrinsic_id), span);
         self.emit(Token::Arity(3), span);
-        self.emit(Token::Str(path_sid), span);
+        self.emit_str_id(path_sid, span);
         match schema_type_id {
-            Some(tid) => self.emit(Token::Type(tid), span),
+            Some(tid) => self.emit_type_id(tid, span),
             None => self.emit_op(Opcode::None, span),
         }
 
@@ -800,16 +897,16 @@ impl Compiler {
             }
             ExprKind::Str(s) => {
                 let sid = self.tables.intern_str(s);
-                self.emit(Token::Str(sid), sp);
+                self.emit_str_id(sid, sp);
             }
             ExprKind::Interp(parts) => {
                 if parts.is_empty() {
                     let sid = self.tables.intern_str("");
-                    self.emit(Token::Str(sid), sp);
+                    self.emit_str_id(sid, sp);
                 } else if parts.len() == 1 {
                     if let ExprKind::Str(s) = &parts[0].kind {
                         let sid = self.tables.intern_str(s);
-                        self.emit(Token::Str(sid), sp);
+                        self.emit_str_id(sid, sp);
                     } else {
                         self.emit_op(Opcode::StrCat, sp);
                         self.emit(Token::Arity(1), sp);
@@ -825,13 +922,13 @@ impl Compiler {
                 } else if let Some(i) = self.resolve_param(name) {
                     self.emit(Token::Param(i), sp);
                 } else if let Some(fid) = self.tables.lookup_user_fn(name) {
-                    self.emit(Token::Fn(fid), sp);
+                    self.emit_fn_id(fid, sp);
                 } else if let Some(id) = lookup_intrinsic(name) {
                     self.emit(Token::Fn(id), sp);
                 } else if let Some(tid) = lookup_builtin_type(name) {
-                    self.emit(Token::Type(tid), sp);
+                    self.emit_type_id(tid, sp);
                 } else if let Some(tid) = self.tables.lookup_user_type(name) {
-                    self.emit(Token::Type(tid), sp);
+                    self.emit_type_id(tid, sp);
                 } else {
                     return Err(CompileError {
                         message: format!("unbound identifier `{name}`"),
@@ -849,14 +946,22 @@ impl Compiler {
                 self.compile_chunked_dict(entries, sp)?;
             }
             ExprKind::GetField(obj, field) => {
-                // Check for namespaced stdlib intrinsic (e.g., `http.send`, `json.parse`, `fs.read`)
-                if let ExprKind::Ident(ns) = &obj.kind {
+                // Check for namespaced stdlib intrinsic, extended stdlib (`db.*`), or extern/module fn
+                if let Some((root, qualified)) = flatten_dotted_name(obj, field) {
                     let is_var =
-                        self.resolve_local(ns).is_some() || self.resolve_param(ns).is_some();
+                        self.resolve_local(root).is_some() || self.resolve_param(root).is_some();
                     if !is_var {
-                        let qualified = format!("{ns}.{field}");
                         if let Some(id) = lookup_intrinsic(&qualified) {
                             self.emit(Token::Fn(id), sp);
+                            return Ok(());
+                        }
+                        if is_ext_intrinsic(&qualified) {
+                            let fid = self.tables.intern_fn(&qualified);
+                            self.emit_fn_id(fid, sp);
+                            return Ok(());
+                        }
+                        if let Some(fid) = self.tables.lookup_user_fn(&qualified) {
+                            self.emit_fn_id(fid, sp);
                             return Ok(());
                         }
                     }
@@ -864,13 +969,13 @@ impl Compiler {
                 self.emit_op(Opcode::GetK, sp);
                 self.compile_expr(obj)?;
                 let kid = self.tables.intern_key(field);
-                self.emit(Token::Key(kid), sp);
+                self.emit_key_id(kid, sp);
             }
             ExprKind::OptGetField(obj, field) => {
                 self.emit_op(Opcode::OptGet, sp);
                 self.compile_expr(obj)?;
                 let kid = self.tables.intern_key(field);
-                self.emit(Token::Key(kid), sp);
+                self.emit_key_id(kid, sp);
             }
             ExprKind::Index(col, idx) => {
                 self.emit_op(Opcode::GetI, sp);
@@ -1108,7 +1213,7 @@ impl Compiler {
             self.emit(Token::Arity(fields.len() as u8), span);
             for (k, v) in fields {
                 let kid = self.tables.intern_key(k);
-                self.emit(Token::Key(kid), span);
+                self.emit_key_id(kid, span);
                 self.compile_expr(v)?;
             }
             return Ok(());
@@ -1476,5 +1581,18 @@ fn walk_expr_for_mutations(
             }
         }
         _ => {}
+    }
+}
+
+fn flatten_dotted_name<'a>(obj: &'a Expr, field: &str) -> Option<(&'a str, String)> {
+    match &obj.kind {
+        ExprKind::Ident(root) => Some((root.as_str(), format!("{root}.{field}"))),
+        ExprKind::GetField(inner, mid) => {
+            let (root, mut prefix) = flatten_dotted_name(inner, mid)?;
+            prefix.push('.');
+            prefix.push_str(field);
+            Some((root, prefix))
+        }
+        _ => None,
     }
 }

@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{CompiledModule, NumValue, Token, decode_num_payload};
+use crate::ir::{
+    CompiledModule, NumValue, Token, decode_num_payload, peek_resolved_token, read_resolved_token,
+};
 use crate::opcode::Opcode;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +47,7 @@ pub enum Inst {
     Call(u8),
     CallIntrinsic(u16, u8),
     CallUserFn(u32, u8),
+    CallExtFn(u16, u8),
     Ret,
 
     // Control Flow Jumps
@@ -164,44 +167,49 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
         match module.tokens[pos] {
             Token::Op(Opcode::Use) => {
                 pos += 1;
-                if let Some(&Token::Fn(id)) = module.tokens.get(pos) {
-                    if let Some(name) = module.tables.fn_name(id) {
-                        lowerer.imports.push(name.to_string());
-                    }
-                    pos += 1;
+                if let Ok(Token::Fn(id)) = read_resolved_token(&module.tokens, &mut pos)
+                    && let Some(name) = module.tables.fn_name(id)
+                {
+                    lowerer.imports.push(name.to_string());
                 }
             }
             Token::Op(Opcode::Export) => {
                 pos += 1;
-                match module.tokens.get(pos) {
-                    Some(&Token::Fn(id)) | Some(&Token::Type(id)) => {
+                match read_resolved_token(&module.tokens, &mut pos) {
+                    Ok(Token::Fn(id)) | Ok(Token::Type(id)) => {
                         lowerer.exports.insert(id);
-                        pos += 1;
                     }
                     _ => {}
                 }
             }
             Token::Op(Opcode::Type) => {
-                pos += 2;
+                pos += 1;
+                let _ = read_resolved_token(&module.tokens, &mut pos)?; // T:id
                 if let Some(&Token::Arity(n)) = module.tokens.get(pos) {
-                    pos += 1 + (n as usize) * 2;
+                    pos += 1;
+                    for _ in 0..(n as usize * 2) {
+                        let _ = read_resolved_token(&module.tokens, &mut pos)?;
+                    }
                 }
             }
             Token::Op(Opcode::Def) => {
-                let fn_id = match module.tokens.get(pos + 1) {
-                    Some(&Token::Fn(id)) => id,
+                pos += 1;
+                let fn_id = match read_resolved_token(&module.tokens, &mut pos)? {
+                    Token::Fn(id) => id,
                     other => return Err(format!("expected #fn after <DEF>, got {other:?}")),
                 };
-                let arity = match module.tokens.get(pos + 2) {
-                    Some(&Token::Arity(n)) => n,
+                let arity = match module.tokens.get(pos) {
+                    Some(&Token::Arity(n)) => {
+                        pos += 1;
+                        n
+                    }
                     other => return Err(format!("expected <ARITY:n> in <DEF>, got {other:?}")),
                 };
-                let body_offset = pos + 3;
+                let body_offset = pos;
                 let chunk_id = lowerer.chunks.len() as u32;
                 lowerer.chunks.push(Chunk::new(arity));
                 lowerer.fn_chunks.insert(fn_id, chunk_id);
                 def_positions.push((fn_id, arity, body_offset, chunk_id));
-                pos = body_offset;
                 crate::vm::skip_node(&module.tokens, &mut pos)?;
             }
             _ => {
@@ -311,12 +319,7 @@ struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     fn next_tok(&self, pos: &mut usize) -> Result<Token, String> {
-        let tok = *self
-            .tokens
-            .get(*pos)
-            .ok_or_else(|| "unexpected EOF lowering prefix bytecode".to_string())?;
-        *pos += 1;
-        Ok(tok)
+        read_resolved_token(self.tokens, pos)
     }
 
     fn expect_arity(&self, pos: &mut usize) -> Result<u8, String> {
@@ -456,9 +459,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Opcode::Call => {
-                // Fast path: static direct intrinsic or user `<DEF>` call!
-                if let Some(&Token::Fn(fid)) = self.tokens.get(*pos) {
-                    *pos += 1;
+                // Fast path: static direct intrinsic, extended stdlib, extern, or user `<DEF>` call!
+                if let Some((Token::Fn(fid), consumed)) = peek_resolved_token(self.tokens, *pos) {
+                    *pos += consumed;
                     let n = self.expect_arity(pos)?;
                     for _ in 0..n {
                         self.lower_expr(pos, f)?;
@@ -468,10 +471,7 @@ impl<'a> Lowerer<'a> {
                     } else if let Some(&chunk_id) = self.fn_chunks.get(&fid) {
                         f.emit(Inst::CallUserFn(chunk_id, n));
                     } else {
-                        // Unknown user fn id — let runtime report undefined function
-                        f.emit(Inst::PushFn(fid));
-                        // Fallback isn't aligned unless target is first, so emit via runtime error
-                        return Err(format!("undefined function #{fid}"));
+                        f.emit(Inst::CallExtFn(fid, n));
                     }
                 } else {
                     self.lower_expr(pos, f)?;
