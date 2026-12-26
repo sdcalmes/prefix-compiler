@@ -925,6 +925,9 @@ impl Compiler {
                     self.emit_fn_id(fid, sp);
                 } else if let Some(id) = lookup_intrinsic(name) {
                     self.emit(Token::Fn(id), sp);
+                } else if is_ext_intrinsic(name) {
+                    let fid = self.tables.intern_fn(name);
+                    self.emit_fn_id(fid, sp);
                 } else if let Some(tid) = lookup_builtin_type(name) {
                     self.emit_type_id(tid, sp);
                 } else if let Some(tid) = self.tables.lookup_user_type(name) {

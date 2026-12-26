@@ -161,6 +161,26 @@ impl Parser {
                 let sp = self.span();
                 self.parse_fn_decl(false, sp)
             }
+            LexKind::Ident(kw)
+                if kw == "test"
+                    && matches!(self.peek_at(1), LexKind::Str(_))
+                    && matches!(self.peek_at(2), LexKind::Newline) =>
+            {
+                let sp = self.span();
+                self.advance(); // consume `test`
+                let desc = match self.advance().kind {
+                    LexKind::Str(s) => s,
+                    _ => unreachable!(),
+                };
+                let body = self.parse_block()?;
+                Ok(TopItem::FnDecl {
+                    public: false,
+                    name: format!("test:{desc}"),
+                    params: Vec::new(),
+                    body,
+                    span: sp,
+                })
+            }
             _ => Ok(TopItem::Stmt(self.parse_stmt()?)),
         }
     }
