@@ -1,10 +1,11 @@
 //! Verified synthetic dataset generator for fine-tuning Qwen3.5-9B (Path 1: English DSL via mlx-lm,
 //! Path 2: Native 4,120-token Prefix IR with VocabMask).
 //!
-//! Covers 29 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
+//! Covers 37 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
 //! (from-scratch function, multi-function micro-app, multi-file architecture/consumption/refactoring,
-//! bug-fix/code-repair, and refactoring), spanning all 64 core opcodes, #0–#99 standard library
-//! intrinsics, and multi-module linking (`use` / `pub fn` / `pub type`).
+//! bug-fix/code-repair, and refactoring), spanning all 64 core opcodes, #0–#125 standard library
+//! intrinsics, built-in types T:0–T:13 (`bytes`, `set`, `chan`, `atom`), and multi-module linking
+//! (`use` / `pub fn` / `pub type`).
 //!
 //! Every generated example is compiled (via `compile` or `compile_file`), verified with
 //! `verify_module` (520-byte `VocabMask`), deduplicated globally across all splits (zero
@@ -12,7 +13,7 @@
 //! its test driver before being written to disk.
 //!
 //! Usage:
-//!   cargo run --release --example gen_dataset -- --out training/data --count 5800 --seed 42
+//!   cargo run --release --example gen_dataset -- --out training/data --count 7400 --seed 42
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -34,17 +35,18 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "`x = val` binds/reassigns; `+=` `-=` `*=` mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), ",
     "`for x in iter`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; ",
     "arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`; string interpolation `\"$a\"` / `\"${a + b}\"`; ",
-    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
+    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, sets `set()` / `set xs` (`set` type: `set.add`, `set.del`, `set.union`, `set.inter`, `set.diff`), ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
     "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
     "records/dicts `keys`, `vals`, `copy`, `merge`; ",
-    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`; ",
+    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`, `url.encode`, `url.decode`; ",
     "bytes (`bytes` type): `bytes.new`, `bytes.from_str`, `bytes.to_str`, `bytes.b64_enc`, `bytes.b64_dec`, `bytes.hex_enc`, `bytes.hex_dec`; ",
+    "crypto: `crypto.sha256`, `crypto.hmac_sha256`, `crypto.random_bytes`, `crypto.eq`; ",
     "fs/cli/proc: `fs.read`, `fs.write`, `fs.read_bytes`, `fs.write_bytes`, `fs.exists`, `fs.list`, `fs.remove`, `fs.mkdir`, `fs.stat`, `io.stdin`, `io.read_line`, `proc.run`, `proc.exit`; ",
-    "http routes `get \"/path/:id:int\" req`, `post \"/path\" {name: str} req`, `http.send 200 body`, `http.err 400 \"msg\"` (`req.bytes` / binary `http.send` supported); ",
+    "http routes `get \"/path/:id:int\" req`, `post`/`put`/`patch`/`del`, `http.use fn req next -> ...`, `http.send 200 body [headers]`, `http.err 400 \"msg\"` (`req.method`, `req.headers`, `req.query`, `req.bytes`); ",
     "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body bytes json}`; ",
-    "concurrency `task.all [fn -> a, fn -> b]`, `task.race [fn -> a, fn -> b]`; ",
+    "concurrency: `task.all`, `task.race`, `task.timeout ms fn -> ...`, `chan.new`/`chan.send`/`chan.recv`/`chan.close` (`chan` type), `atom.new`/`atom.get`/`atom.set`/`atom.swap` (`atom` type); ",
     "json `json.parse`, `json.dump`; env/time `env.get`, `env.args`, `time.now`, `time.sleep`, `time.fmt`; ",
-    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`.\n",
+    "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`, `sin`, `cos`, `atan2`, `log`, `exp`, `rand`.\n",
     "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type`, keep internal helpers private (`fn`), and import via `use <mod>` + `<mod>.<fn>`."
 );
 
@@ -97,7 +99,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 33;
+const NUM_FAMILIES: usize = 37;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
@@ -133,7 +135,11 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
         29 => gen_collections_chars(rng).into(),
         30 => gen_fs_ops(rng).into(),
         31 => gen_cli_proc(rng).into(),
-        _ => gen_bytes_binary(rng).into(),
+        32 => gen_bytes_binary(rng).into(),
+        33 => gen_math_crypto(rng).into(),
+        34 => gen_http_patch_url(rng).into(),
+        35 => gen_hash_set(rng).into(),
+        _ => gen_shared_concurrency(rng).into(),
     }
 }
 
@@ -3926,6 +3932,655 @@ fn gen_bytes_binary(rng: &mut Rng) -> Sample {
 }
 
 // ---------------------------------------------------------------------------
+// NEW Family 33: Math & Crypto (`sin`/`cos`/`atan2`/`log`/`exp`/`rand`, `crypto.*`)
+// ---------------------------------------------------------------------------
+
+fn gen_math_crypto(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 4);
+    match variant {
+        0 => {
+            // Webhook HMAC-SHA256 verification with constant-time crypto.eq
+            let fname = *rng.pick(&[
+                "verify_webhook",
+                "check_hmac_sig",
+                "validate_sig",
+                "auth_payload",
+                "verify_mac",
+                "check_signed_body",
+            ]);
+            let p_sec = *rng.pick(&["secret", "key", "signing_key", "mac_key"]);
+            let p_body = *rng.pick(&["body", "payload", "msg", "data"]);
+            let p_sig = *rng.pick(&["sig", "header_sig", "token", "digest"]);
+            let prefix = *rng.pick(&["sha256=", "hmac:", "v1=", "sig-", ""]);
+            let sec = format!(
+                "{}_{}",
+                *rng.pick(&["whsec", "sk", "hmac", "key", "tok"]),
+                rng.range(100, 9999)
+            );
+            let msg = format!(
+                "{{\"ev\":\"{}\",\"n\":{}}}",
+                *rng.pick(&["paid", "created", "updated", "deleted", "synced"]),
+                rng.range(1, 999)
+            );
+            let (prompt, dsl, driver) = if prefix.is_empty() {
+                (
+                    format!(
+                        "Write `fn {fname} {p_sec} {p_body} {p_sig}` that computes `crypto.hmac_sha256 {p_sec} {p_body}` and compares it against `{p_sig}` using constant-time `crypto.eq`."
+                    ),
+                    format!(
+                        "fn {fname} {p_sec} {p_body} {p_sig}\n  expected = crypto.hmac_sha256 {p_sec} {p_body}\n  crypto.eq expected {p_sig}\n"
+                    ),
+                    format!(
+                        "good = crypto.hmac_sha256 \"{sec}\" \"{msg_esc}\"\n\
+                         out ({fname} \"{sec}\" \"{msg_esc}\" good)\n\
+                         out ({fname} \"{sec}\" \"{msg_esc}\" \"0000\")\n",
+                        msg_esc = msg.replace('"', "\\\"")
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "Write `fn {fname} {p_sec} {p_body} {p_sig}` that computes `mac = crypto.hmac_sha256 {p_sec} {p_body}` and returns `crypto.eq \"{prefix}$mac\" {p_sig}`."
+                    ),
+                    format!(
+                        "fn {fname} {p_sec} {p_body} {p_sig}\n  mac = crypto.hmac_sha256 {p_sec} {p_body}\n  crypto.eq \"{prefix}$mac\" {p_sig}\n"
+                    ),
+                    format!(
+                        "mac = crypto.hmac_sha256 \"{sec}\" \"{msg_esc}\"\n\
+                         out ({fname} \"{sec}\" \"{msg_esc}\" \"{prefix}$mac\")\n\
+                         out ({fname} \"{sec}\" \"{msg_esc}\" \"{prefix}deadbeef\")\n",
+                        msg_esc = msg.replace('"', "\\\"")
+                    ),
+                )
+            };
+            Sample {
+                category: "math_crypto",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["true".to_string(), "false".to_string()],
+            }
+        }
+        1 => {
+            // Content-addressed short SHA-256 fingerprint
+            let fname = *rng.pick(&[
+                "short_hash",
+                "content_id",
+                "digest_prefix",
+                "fingerprint",
+                "hash_tag",
+                "blob_id",
+            ]);
+            let p_ns = *rng.pick(&["ns", "prefix", "bucket", "tag"]);
+            let p_txt = *rng.pick(&["text", "body", "data", "content"]);
+            let k = rng.irange(8, 24);
+            let sep = *rng.pick(&[":", "-", "_", "/"]);
+            let ns = *rng.pick(&["doc", "img", "cfg", "pkg", "obj", "key"]);
+            let body = format!(
+                "{}-{}",
+                *rng.pick(&["alpha", "beta", "gamma", "delta", "omega"]),
+                rng.range(10, 9999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} {p_ns} {p_txt}` that hashes `\"${{{p_ns}}}{sep}${p_txt}\"` with `crypto.sha256` and returns `\"${{{p_ns}}}{sep}${{h[0..{k}]}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_ns} {p_txt}\n  h = crypto.sha256 \"${{{p_ns}}}{sep}${p_txt}\"\n  \"${{{p_ns}}}{sep}${{h[0..{k}]}}\"\n"
+            );
+            let driver = format!(
+                "got = {fname} \"{ns}\" \"{body}\"\n\
+                 h = crypto.sha256 \"{ns}{sep}{body}\"\n\
+                 out (got == \"{ns}{sep}${{h[0..{k}]}}\")\n\
+                 out (len got == {})\n",
+                ns.len() + sep.len() + k as usize
+            );
+            Sample {
+                category: "math_crypto",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["true".to_string(), "true".to_string()],
+            }
+        }
+        2 => {
+            // Transcendental math: sin/cos/atan2/log/exp
+            let fname = *rng.pick(&[
+                "polar_mag",
+                "trig_log_score",
+                "math_identity",
+                "wave_norm",
+                "calc_polar",
+                "log_exp_norm",
+            ]);
+            let r = rng.irange(3, 40);
+            let pow2 = rng.irange(2, 10);
+            let exp_v = rng.irange(1, 6);
+            let angle_idx = rng.range(0, 4);
+            let (angle_expr, desc) = match angle_idx {
+                0 => ("atan2 1 1", "atan2 1 1"),
+                1 => ("atan2 3 4", "atan2 3 4"),
+                2 => ("atan2 5 12", "atan2 5 12"),
+                _ => ("atan2 8 15", "atan2 8 15"),
+            };
+            let prompt = format!(
+                "Write `fn {fname} r` that sets `theta = {desc}`, computes `x = r * cos theta` and `y = r * sin theta`, and returns `round (sqrt (x * x + y * y) + log (exp {exp_v}) + log {} 2)`.",
+                1i64 << pow2
+            );
+            let dsl = format!(
+                "fn {fname} r\n  theta = {angle_expr}\n  x = r * cos theta\n  y = r * sin theta\n  round (sqrt (x * x + y * y) + log (exp {exp_v}) + log {} 2)\n",
+                1i64 << pow2
+            );
+            let driver = format!("out ({fname} {r})\n");
+            let expected = r + exp_v + pow2;
+            Sample {
+                category: "math_crypto",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+        }
+        _ => {
+            // CSPRNG token generator using crypto.random_bytes + bytes.hex_enc + rand()
+            let fname = *rng.pick(&[
+                "make_token",
+                "gen_nonce",
+                "random_key",
+                "new_session_id",
+                "mint_token",
+                "issue_nonce",
+            ]);
+            let p_pfx = *rng.pick(&["pfx", "prefix", "tag", "kind"]);
+            let nbytes = rng.irange(8, 33);
+            let sep = *rng.pick(&["_", "-", ":", "."]);
+            let pfx = *rng.pick(&["tok", "sid", "key", "nonce", "req", "csrf"]);
+            let prompt = format!(
+                "Write `fn {fname} {p_pfx}` that generates `{nbytes}` random bytes via `crypto.random_bytes {nbytes}`, hex-encodes them with `bytes.hex_enc`, and returns `\"${{{p_pfx}}}{sep}$hex\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_pfx}\n  raw = crypto.random_bytes {nbytes}\n  hex = bytes.hex_enc raw\n  \"${{{p_pfx}}}{sep}$hex\"\n"
+            );
+            let expected_len = pfx.len() + sep.len() + (nbytes as usize) * 2;
+            let driver = format!(
+                "t1 = {fname} \"{pfx}\"\n\
+                 t2 = {fname} \"{pfx}\"\n\
+                 out (len t1 == {expected_len})\n\
+                 out (t1 != t2)\n\
+                 r = rand()\n\
+                 out (r >= 0.0 and r < 1.0)\n"
+            );
+            Sample {
+                category: "math_crypto",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["true".to_string(), "true".to_string(), "true".to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 34: Large Literals (>31 items), URL Encoding, HTTP PATCH & Middleware
+// ---------------------------------------------------------------------------
+
+fn gen_http_patch_url(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 4);
+    match variant {
+        0 => {
+            // Build percent-encoded URL query string with url.encode
+            let fname = *rng.pick(&[
+                "build_query",
+                "make_search_url",
+                "encode_params",
+                "format_url",
+                "query_url",
+                "build_link",
+            ]);
+            let k1 = *rng.pick(&["q", "query", "search", "term", "filter"]);
+            let k2 = *rng.pick(&["tag", "cat", "sort", "lang", "scope"]);
+            let p_base = *rng.pick(&["base", "endpoint", "path", "host"]);
+            let v1 = *rng.pick(&["hello world", "a+b&c=d", "rust/plang", "foo?bar=1", "c++ 20"]);
+            let v2 = *rng.pick(&["top rated", "v1/beta", "a&b", "us east", "fast+safe"]);
+            let base = *rng.pick(&["/search", "/api/v1/find", "/items", "/docs"]);
+            let enc = |s: &str| -> String {
+                let mut out = String::new();
+                for &b in s.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            };
+            let prompt = format!(
+                "Write `fn {fname} {p_base} a b` that returns `\"${p_base}?{k1}=${{url.encode a}}&{k2}=${{url.encode b}}\"` using `url.encode`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_base} a b\n  ea = url.encode a\n  eb = url.encode b\n  \"${p_base}?{k1}=$ea&{k2}=$eb\"\n"
+            );
+            let driver = format!("out ({fname} \"{base}\" \"{v1}\" \"{v2}\")\n");
+            let expected = format!("{base}?{k1}={}&{k2}={}", enc(v1), enc(v2));
+            Sample {
+                category: "http_patch_url",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected],
+            }
+        }
+        1 => {
+            // Parse & url.decode query string into dict
+            let fname = *rng.pick(&[
+                "parse_query",
+                "decode_qs",
+                "split_query",
+                "extract_params",
+                "read_query",
+                "query_to_dict",
+            ]);
+            let p_qs = *rng.pick(&["qs", "query", "raw", "params"]);
+            let k1 = *rng.pick(&["name", "city", "title", "user", "role"]);
+            let k2 = *rng.pick(&["note", "tag", "msg", "path", "mode"]);
+            let (raw1, dec1) = *rng.pick(&[
+                ("Ada+Lovelace", "Ada Lovelace"),
+                ("New%20York", "New York"),
+                ("a%2Fb%26c", "a/b&c"),
+                ("hello%20world%21", "hello world!"),
+            ]);
+            let (raw2, dec2) = *rng.pick(&[
+                ("fast+safe", "fast safe"),
+                ("v1%2Fprod", "v1/prod"),
+                ("ok%3D1", "ok=1"),
+                ("alpha%20beta", "alpha beta"),
+            ]);
+            let prompt = format!(
+                "Write `fn {fname} {p_qs}` that splits `{p_qs}` on `\"&\"`, splits each non-empty pair on `\"=\"`, decodes both key and value with `url.decode`, and stores them in a `dict{{}}`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_qs}\n  out_d = dict{{}}\n  for part in {p_qs} | split \"&\"\n    if len part > 0\n      kv = part | split \"=\"\n      if len kv >= 2\n        out_d[url.decode kv[0]] = url.decode kv[1]\n  out_d\n"
+            );
+            let driver = format!(
+                "d = {fname} \"{k1}={raw1}&{k2}={raw2}\"\n\
+                 out d[\"{k1}\"]\n\
+                 out d[\"{k2}\"]\n"
+            );
+            Sample {
+                category: "http_patch_url",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![dec1.to_string(), dec2.to_string()],
+            }
+        }
+        2 => {
+            // Large >31 element lookup table literal (exercises auto-chunking)
+            let fname = *rng.pick(&[
+                "lookup_table",
+                "table_entry",
+                "get_weight",
+                "read_lut",
+                "score_slot",
+                "quant_lookup",
+            ]);
+            let n = rng.range(36, 48);
+            let start = rng.irange(1, 10);
+            let step = rng.irange(1, 5);
+            let idx = rng.range(32, n);
+            let vals: Vec<i64> = (0..n).map(|i| start + (i as i64) * step).collect();
+            let list_s = vals
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let prompt = format!(
+                "Write `fn {fname} idx` containing a {n}-element literal lookup table `[{list_s}]` and returning `tbl[idx] + len tbl`."
+            );
+            let dsl = format!("fn {fname} idx\n  tbl = [{list_s}]\n  tbl[idx] + len tbl\n");
+            let driver = format!("out ({fname} {idx})\n");
+            let expected = vals[idx] + n as i64;
+            Sample {
+                category: "http_patch_url",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+        }
+        _ => {
+            // HTTP PATCH route + http.use auth/CORS middleware setup
+            let res = *rng.pick(&["items", "tasks", "users", "notes", "books", "tickets", "jobs"]);
+            let field = *rng.pick(&["name", "title", "status", "label", "summary"]);
+            let hdr_key = *rng.pick(&["x-api-key", "x-token", "x-auth", "x-secret"]);
+            let secret = format!(
+                "{}_{}",
+                *rng.pick(&["sec", "key", "tok", "api"]),
+                rng.range(10, 999)
+            );
+            let store_var = *rng.pick(&["store", "db", "repo", "state"]);
+            let err_msg = *rng.pick(&["unauthorized", "forbidden", "invalid key", "denied"]);
+            let prompt = format!(
+                "Write an HTTP router module using `use http` with `{store_var} = {{items: []}}`, a middleware via `http.use fn req next ->` that returns `http.err 401 \"{err_msg}\"` when `req.headers[\"{hdr_key}\"] != \"{secret}\"` and otherwise calls `next req`, plus a `patch \"/{res}/:id:int\" {{{field}: str}} req` route that finds the item by `req.params.id`, updates `{field}` to `req.json.{field}`, and responds with `http.send 200 hit` (or `http.err 404 \"not found\"`)."
+            );
+            let dsl = format!(
+                "use http\n\n\
+                 {store_var} = {{items: []}}\n\n\
+                 http.use fn req next ->\n  \
+                   if req.headers[\"{hdr_key}\"] != \"{secret}\"\n    \
+                     ret http.err 401 \"{err_msg}\"\n  \
+                   next req\n\n\
+                 patch \"/{res}/:id:int\" {{{field}: str}} req\n  \
+                   hit = {store_var}.items | find it.id == req.params.id\n  \
+                   if not hit\n    \
+                     ret http.err 404 \"not found\"\n  \
+                   hit.{field} = req.json.{field}\n  \
+                   http.send 200 hit\n"
+            );
+            let driver = format!("out len {store_var}.items\n");
+            Sample {
+                category: "http_patch_url",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["0".to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 35: Hash Set Built-in Type (`T:11`, `set.*`)
+// ---------------------------------------------------------------------------
+
+fn gen_hash_set(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            // Set algebra: union, inter, diff on two lists
+            let fname = *rng.pick(&[
+                "set_summary",
+                "compare_sets",
+                "tag_overlap",
+                "set_metrics",
+                "diff_and_inter",
+                "analyze_tags",
+            ]);
+            let op_idx = rng.range(0, 3);
+            let (op_name, op_fn) = match op_idx {
+                0 => ("union", "set.union"),
+                1 => ("intersection", "set.inter"),
+                _ => ("difference", "set.diff"),
+            };
+            let sep = *rng.pick(&[",", "|", "-", " ", "/"]);
+            let words = [
+                "alpha", "beta", "gamma", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+                "juliet",
+            ];
+            let i0 = rng.range(0, 3);
+            let i1 = rng.range(3, 6);
+            let i2 = rng.range(6, 8);
+            let i3 = rng.range(8, 10);
+            let a = [words[i0], words[i1], words[i2]];
+            let b = [words[i1], words[i2], words[i3]];
+            let mut exp_v: Vec<&str> = match op_idx {
+                0 => vec![words[i0], words[i1], words[i2], words[i3]],
+                1 => vec![words[i1], words[i2]],
+                _ => vec![words[i0]],
+            };
+            exp_v.sort_unstable();
+            let prompt = format!(
+                "Write `fn {fname} a b` that converts `a` and `b` to hash sets with `set`, computes their {op_name} with `{op_fn}`, sorts the result, and joins it with `\"{sep}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} a b\n  sa = set a\n  sb = set b\n  {op_fn} sa sb | sort | join \"{sep}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} [\"{}\" \"{}\" \"{}\"] [\"{}\" \"{}\" \"{}\"])\n",
+                a[0], a[1], a[2], b[0], b[1], b[2]
+            );
+            Sample {
+                category: "hash_set",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![exp_v.join(sep)],
+            }
+        }
+        1 => {
+            // Mutable set tracking unique additions + removal + membership
+            let fname = *rng.pick(&[
+                "track_unique",
+                "count_new_items",
+                "unique_after_drop",
+                "dedup_and_drop",
+                "filter_set",
+                "set_ledger",
+            ]);
+            let p_xs = *rng.pick(&["xs", "items", "nums", "vals"]);
+            let p_drop = *rng.pick(&["drop_v", "ban", "remove_v", "skip"]);
+            let a = rng.irange(1, 20);
+            let b = rng.irange(21, 40);
+            let c = rng.irange(41, 60);
+            let d = rng.irange(61, 80);
+            let prompt = format!(
+                "Write `fn {fname} {p_xs} {p_drop}` that starts with `seen = set()`, iterates over `{p_xs}` calling `set.add seen x` and counting how many additions returned `true`, removes `{p_drop}` via `set.del seen {p_drop}`, and returns `\"$added:${{len seen}}:${{{p_drop} in seen}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_xs} {p_drop}\n  seen = set()\n  added = 0\n  for x in {p_xs}\n    if set.add seen x\n      added += 1\n  set.del seen {p_drop}\n  \"$added:${{len seen}}:${{{p_drop} in seen}}\"\n"
+            );
+            let driver = format!("out ({fname} [{a} {b} {a} {c} {b} {d}] {b})\n");
+            Sample {
+                category: "hash_set",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec!["4:3:false".to_string()],
+            }
+        }
+        _ => {
+            // Pattern matching on `set` (T:11) + json.dump
+            let fname = *rng.pick(&[
+                "describe_collection",
+                "classify_set",
+                "inspect_set",
+                "tag_set_val",
+                "format_set_or_list",
+                "match_set_kind",
+            ]);
+            let p_v = *rng.pick(&["v", "x", "val", "col"]);
+            let pfx_set = *rng.pick(&["set", "unique", "hashset", "S"]);
+            let pfx_list = *rng.pick(&["list", "seq", "arr", "L"]);
+            let other_tag = *rng.pick(&["other", "unknown", "misc", "none"]);
+            let n1 = rng.irange(1, 30);
+            let n2 = rng.irange(31, 60);
+            let n3 = rng.irange(61, 90);
+            let prompt = format!(
+                "Write `fn {fname} {p_v}` using `match {p_v}`: if `set`, return `\"{pfx_set}:${{len {p_v}}}\"`; if `list`, return `\"{pfx_list}:${{len {p_v}}}\"`; otherwise return `\"{other_tag}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} {p_v}\n  match {p_v}\n    set -> \"{pfx_set}:${{len {p_v}}}\"\n    list -> \"{pfx_list}:${{len {p_v}}}\"\n    _ -> \"{other_tag}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} (set [{n1} {n2} {n1} {n3}]))\n\
+                 out ({fname} [{n1} {n2}])\n\
+                 out ({fname} 42)\n"
+            );
+            Sample {
+                category: "hash_set",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![
+                    format!("{pfx_set}:3"),
+                    format!("{pfx_list}:2"),
+                    other_tag.to_string(),
+                ],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NEW Family 36: Shared Concurrency (`chan` T:12, `atom` T:13, `task.timeout`)
+// ---------------------------------------------------------------------------
+
+fn gen_shared_concurrency(rng: &mut Rng) -> Sample {
+    let variant = rng.range(0, 3);
+    match variant {
+        0 => {
+            // Bounded channel producer-consumer via task.all
+            let fname = *rng.pick(&[
+                "pipe_sum",
+                "chan_worker_sum",
+                "stream_total",
+                "produce_consume",
+                "channel_pipeline",
+                "queued_sum",
+            ]);
+            let cap = rng.irange(2, 9);
+            let scale = rng.irange(1, 7);
+            let n = rng.irange(5, 25);
+            let ch_var = *rng.pick(&["ch", "q", "pipe", "bus"]);
+            let prompt = format!(
+                "Write `fn {fname} n` that creates a bounded channel `{ch_var} = chan.new {cap}`, runs a producer and consumer in parallel via `task.all`, where the producer sends `i * {scale}` for `i` in `1..(n + 1)` via `chan.send` and then calls `chan.close {ch_var}`, and the consumer loops calling `chan.recv {ch_var}` until `none`, returning the total sum."
+            );
+            let dsl = format!(
+                "fn {fname} n\n  \
+                   {ch_var} = chan.new {cap}\n  \
+                   prod = fn ->\n    \
+                     for i in 1..(n + 1)\n      \
+                       chan.send {ch_var} (i * {scale})\n    \
+                     chan.close {ch_var}\n    \
+                     0\n  \
+                   cons = fn ->\n    \
+                     total = 0\n    \
+                     while true\n      \
+                       v = chan.recv {ch_var}\n      \
+                       if v == none\n        \
+                         break\n      \
+                       total += v\n    \
+                     total\n  \
+                   res = task.all [prod cons]\n  \
+                   res[1]\n"
+            );
+            let driver = format!("out ({fname} {n})\n");
+            let expected: i64 = (1..=n).map(|i| i * scale).sum();
+            Sample {
+                category: "shared_concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+        }
+        1 => {
+            // Concurrent atom.swap counter across parallel workers
+            let fname = *rng.pick(&[
+                "parallel_count",
+                "atomic_total",
+                "shared_tally",
+                "concurrent_sum",
+                "atom_workers",
+                "sync_counter",
+            ]);
+            let init = rng.irange(0, 20);
+            let step = rng.irange(1, 6);
+            let workers = rng.range(2, 5);
+            let iters = rng.irange(10, 40);
+            let a_var = *rng.pick(&["acc", "counter", "state", "tally"]);
+            let worker_list = vec!["work"; workers].join(" ");
+            let prompt = format!(
+                "Write `fn {fname} n` that creates `{a_var} = atom.new {init}`, spawns {workers} parallel workers with `task.all` where each worker runs `n` iterations of `atom.swap {a_var} fn v -> v + {step}`, and returns `atom.get {a_var}`."
+            );
+            let dsl = format!(
+                "fn {fname} n\n  \
+                   {a_var} = atom.new {init}\n  \
+                   work = fn ->\n    \
+                     for i in 0..n\n      \
+                       atom.swap {a_var} fn v -> v + {step}\n    \
+                     0\n  \
+                   task.all [{worker_list}]\n  \
+                   atom.get {a_var}\n"
+            );
+            let driver = format!("out ({fname} {iters})\n");
+            let expected = init + (workers as i64) * iters * step;
+            Sample {
+                category: "shared_concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+        }
+        _ => {
+            // task.timeout with try/catch fallback
+            let fname = *rng.pick(&[
+                "with_timeout",
+                "run_bounded",
+                "guarded_job",
+                "timed_exec",
+                "safe_deadline",
+                "deadline_call",
+            ]);
+            let limit_ms = rng.irange(12, 26);
+            let fallback = *rng.pick(&["timed_out", "expired", "deadline", "fallback", "aborted"]);
+            let ok_val = format!(
+                "{}_{}",
+                *rng.pick(&["ok", "done", "ready", "result", "value"]),
+                rng.range(1, 999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} work` that executes `task.timeout {limit_ms} work` inside `try`/`catch e`, returning the result if it finishes in time or `\"{fallback}\"` on timeout."
+            );
+            let dsl = format!(
+                "fn {fname} work\n  try\n    task.timeout {limit_ms} work\n  catch e\n    \"{fallback}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} fn -> \"{ok_val}\")\n\
+                 slow = fn ->\n  time.sleep 150\n  \"late\"\n\
+                 out ({fname} slow)\n"
+            );
+            Sample {
+                category: "shared_concurrency",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![ok_val, fallback.to_string()],
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JSONL Serialization & Main Driver
 // ---------------------------------------------------------------------------
 
@@ -3997,7 +4652,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 6600;
+    let mut count: usize = 7400;
     let mut seed: u64 = 42;
 
     let mut i = 1;

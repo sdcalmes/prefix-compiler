@@ -392,6 +392,7 @@ impl Parser {
                 "post" => HttpMethod::Post,
                 "put" => HttpMethod::Put,
                 "del" => HttpMethod::Del,
+                "patch" => HttpMethod::Patch,
                 _ => return None,
             },
             _ => return None,
@@ -658,6 +659,7 @@ impl Parser {
                         while self.can_start_pipe_arg() && !self.is_record_field_start() {
                             if matches!(self.peek_kind(), LexKind::Fn) {
                                 args.push(self.parse_closure()?);
+                                break;
                             } else {
                                 args.push(self.parse_coalesce(false)?);
                             }
@@ -960,6 +962,7 @@ impl Parser {
         while self.can_start_space_arg() {
             if matches!(self.peek_kind(), LexKind::Fn) {
                 args.push(self.parse_closure()?);
+                break;
             } else {
                 args.push(self.parse_postfix()?);
             }

@@ -2534,6 +2534,667 @@ fn main
     srv_thread.join().expect("binary http server shutdown");
 }
 
+#[test]
+fn issue5_math_and_crypto_vm_and_aot() {
+    let src = r#"
+fn approx a b
+  abs (a - b) < 0.000001
+
+fn main
+  # 1. Pure-Rust transcendental math + rand
+  pi = 4.0 * atan2 1 1
+  out (approx pi 3.141592653589793)
+  out (approx (sin 0) 0.0)
+  out (approx (cos 0) 1.0)
+  out (approx (sin (pi / 2)) 1.0)
+  out (approx (cos pi) (-1.0))
+  out (approx (atan2 0 (-1)) pi)
+  out (approx (exp 0) 1.0)
+  out (approx (log (exp 2.5)) 2.5)
+  out (approx (log 1000 10) 3.0)
+  out (approx (log 64 2) 6.0)
+
+  # Domain error on log(<= 0) and bad base is catchable
+  bad_log = try
+    log 0
+  catch e
+    "caught_log"
+  out bad_log
+  bad_base = try
+    log 10 1
+  catch e
+    "caught_base"
+  out bad_base
+
+  # rand() returns floats in [0.0, 1.0) and varies across samples
+  r1 = rand()
+  r2 = rand()
+  r3 = rand()
+  out (r1 >= 0.0 and r1 < 1.0 and r2 >= 0.0 and r2 < 1.0)
+  out (r1 != r2 or r2 != r3)
+
+  # 2. NIST FIPS 180-4 SHA-256 test vectors (str and bytes)
+  out (crypto.sha256 "")
+  out (crypto.sha256 "abc")
+  out (crypto.sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+  out (crypto.sha256 (bytes.from_str "abc"))
+
+  # 3. RFC 4231 HMAC-SHA256 test cases 1, 2, 3, and 6 (long >64-byte key)
+  k1 = bytes.hex_dec "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+  out (crypto.hmac_sha256 k1 "Hi There")
+  out (crypto.hmac_sha256 "Jefe" "what do ya want for nothing?")
+  k3 = bytes.hex_dec "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  d3 = bytes.hex_dec "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  out (crypto.hmac_sha256 k3 d3)
+  # Case 6: 131-byte key (0xaa * 131) -> exercises SHA-256 key hashing branch (>64B)
+  k6_hex = repeat "aa" 131
+  k6 = bytes.hex_dec k6_hex
+  out (crypto.hmac_sha256 k6 "Test Using Larger Than Block-Size Key - Hash Key First")
+
+  # 4. crypto.random_bytes
+  rb1 = crypto.random_bytes 32
+  rb2 = crypto.random_bytes 32
+  out (len rb1 == 32)
+  out (type rb1 == bytes)
+  out (rb1 != rb2)
+  out (len (crypto.random_bytes 0) == 0)
+
+  # 5. crypto.eq (constant-time equality across str & bytes)
+  out (crypto.eq "secret-token" "secret-token")
+  out (crypto.eq "secret-token" "secret-tokeN")
+  out (crypto.eq "short" "longer")
+  out (crypto.eq (bytes.from_str "abc") (bytes.from_str "abc"))
+  out (crypto.eq "abc" (bytes.from_str "abc"))
+  out (crypto.eq (bytes.hex_dec "0102") (bytes.hex_dec "0103"))
+"#;
+
+    let expected = vec![
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "caught_log",
+        "caught_base",
+        "true",
+        "true",
+        // NIST FIPS 180-4 SHA-256 vectors
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        // RFC 4231 HMAC-SHA256 vectors (Cases 1, 2, 3, 6)
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        // random_bytes
+        "true",
+        "true",
+        "true",
+        "true",
+        // crypto.eq
+        "true",
+        "false",
+        "false",
+        "true",
+        "true",
+        "false",
+    ];
+
+    // Compile, verify, and decompiler round-trip
+    let m1 = compile(src).expect("compile issue5");
+    verify_module(&m1).expect("verify issue5");
+    let dsl = decompile(&m1).expect("decompile issue5");
+    let m2 = compile(&dsl).expect("recompile issue5");
+    verify_module(&m2).expect("verify recompiled issue5");
+    assert_eq!(m1.tokens, m2.tokens, "issue5 decompiler roundtrip mismatch");
+
+    // 1. Tier 2 VM
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue5");
+    vm.run_main().expect("vm run issue5");
+    assert_eq!(vm.stdout, expected, "VM issue5 mismatch");
+
+    // 2. Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue5_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue5");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue5");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue5 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue5 mismatch");
+}
+
+#[test]
+fn issue6_large_literals_and_http_polish_vm_and_aot() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Part A: Large (>31 item) list, rec, and dict literals + url.encode / url.decode
+    let mut list_items = Vec::new();
+    for i in 0..64 {
+        list_items.push(i.to_string());
+    }
+    let list_lit = format!("[{}]", list_items.join(" "));
+
+    let mut rec_fields = Vec::new();
+    for i in 0..40 {
+        rec_fields.push(format!("f{i}: {}", i * 2));
+    }
+    let rec_lit = format!("{{{}}}", rec_fields.join(" "));
+
+    let mut dict_entries = Vec::new();
+    for i in 0..40 {
+        dict_entries.push(format!("\"k{i}\": {}", i * 3));
+    }
+    let dict_lit = format!("dict{{{}}}", dict_entries.join(" "));
+
+    let src = format!(
+        r#"
+fn main
+  # 64-element list literal (JPEG table size > MAX_ARITY 31)
+  tbl = {list_lit}
+  out len tbl
+  out tbl[0]
+  out tbl[31]
+  out tbl[63]
+  out (tbl | sum)
+
+  # 40-field record literal (> MAX_ARITY 31)
+  r = {rec_lit}
+  out len (keys r)
+  out r.f0
+  out r.f31
+  out r.f39
+
+  # 40-entry dict literal (> MAX_ARITY 31)
+  d = {dict_lit}
+  out len d
+  out d["k0"]
+  out d["k31"]
+  out d["k39"]
+
+  # url.encode and url.decode (spaces, reserved chars, UTF-8, +, invalid % catchable)
+  enc = url.encode "hello world/a+b&c=d?café"
+  out enc
+  out (url.decode enc)
+  out (url.decode "foo+bar%20baz%21")
+  bad_url = try
+    url.decode "bad%ZZescape"
+  catch e
+    "bad_pct"
+  out bad_url
+"#
+    );
+
+    let expected = vec![
+        "64",
+        "0",
+        "31",
+        "63",
+        "2016",
+        "40",
+        "0",
+        "62",
+        "78",
+        "40",
+        "0",
+        "93",
+        "117",
+        "hello%20world%2Fa%2Bb%26c%3Dd%3Fcaf%C3%A9",
+        "hello world/a+b&c=d?café",
+        "foo bar baz!",
+        "bad_pct",
+    ];
+
+    let m1 = compile(&src).expect("compile issue6 literals/url");
+    verify_module(&m1).expect("verify issue6 literals/url");
+
+    // Decompiler round-trip compiles & executes identically
+    let dsl = decompile(&m1).expect("decompile issue6");
+    let m2 = compile(&dsl).expect("recompile issue6");
+    verify_module(&m2).expect("verify recompiled issue6");
+
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue6");
+    vm.run_main().expect("vm run issue6");
+    assert_eq!(vm.stdout, expected, "VM issue6 literals/url mismatch");
+
+    let mut vm2 = Vm::new(m2).expect("vm init issue6 roundtrip");
+    vm2.run_main().expect("vm run issue6 roundtrip");
+    assert_eq!(vm2.stdout, expected, "VM issue6 roundtrip mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue6_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue6");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue6");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue6 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue6 literals/url mismatch");
+
+    // Part B: HTTP PATCH declarative route + http.use middleware chain (auth + CORS) on both VM and AOT
+    let srv_src = r#"
+http.use fn req next ->
+  res = next req
+  res.headers = dict{"Access-Control-Allow-Origin": "*" "X-Method-Seen": req.method}
+  res
+
+http.use fn req next ->
+  if req.headers["x-api-key"] != "secret"
+    ret (http.err 401 "unauthorized")
+  req.actor = "authed-user"
+  next req
+
+patch "/items/:id:int" {name: str} req
+  http.send 200 {patched_id: req.params.id name: req.json.name actor: req.actor q: req.query}
+"#;
+    let srv_mod = compile(srv_src).expect("compile issue6 http server");
+    verify_module(&srv_mod).expect("verify issue6 http server");
+    // Verify `patch` declarative route re-sugars cleanly on decompile
+    let srv_dsl = decompile(&srv_mod).expect("decompile issue6 http server");
+    assert!(
+        srv_dsl.contains("patch \"/items/:id:int\""),
+        "expected decompiled patch route sugar, got:\n{srv_dsl}"
+    );
+    let srv_mod2 = compile(&srv_dsl).expect("recompile issue6 http server");
+    assert_eq!(srv_mod.tokens, srv_mod2.tokens, "patch route roundtrip token mismatch");
+
+    let send_http = |addr: std::net::SocketAddr, raw_req: &str| -> (String, String, String) {
+        let mut s = TcpStream::connect(addr).expect("connect http test server");
+        s.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head.lines().next().unwrap_or("").to_string();
+        (status, head.to_string(), body.to_string())
+    };
+
+    // Run against VM HTTP server (3 requests: 401, 422, 200)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let vm_mod = srv_mod.clone();
+    let vm_srv = std::thread::spawn(move || {
+        let mut vm = Vm::new(vm_mod).unwrap();
+        vm.max_http_requests = Some(3);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener).unwrap();
+    });
+
+    // 1. Missing API key -> middleware 2 short-circuits 401, middleware 1 still attaches CORS header
+    let (st, head, body) = send_http(
+        addr,
+        "PATCH /items/7 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"name\":\"new\"}",
+    );
+    assert_eq!(st, "HTTP/1.1 401 Unauthorized");
+    assert!(head.contains("Access-Control-Allow-Origin: *"), "missing CORS header: {head}");
+    assert!(head.contains("X-Method-Seen: PATCH"), "missing method header: {head}");
+    assert!(body.contains("unauthorized"));
+
+    // 2. Authed PATCH with invalid body schema -> 422
+    let (st, head, _body) = send_http(
+        addr,
+        "PATCH /items/7 HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"name\":5}",
+    );
+    assert_eq!(st, "HTTP/1.1 422 Unprocessable Entity");
+    assert!(head.contains("Access-Control-Allow-Origin: *"));
+
+    // 3. Valid authed PATCH with query string -> 200
+    let (st, head, body) = send_http(
+        addr,
+        "PATCH /items/42?dry=1 HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"name\":\"alpha\"}",
+    );
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert!(head.contains("Access-Control-Allow-Origin: *"));
+    assert!(body.contains("\"patched_id\":42"));
+    assert!(body.contains("\"name\":\"alpha\""));
+    assert!(body.contains("\"actor\":\"authed-user\""));
+    assert!(body.contains("\"q\":\"dry=1\""));
+
+    vm_srv.join().expect("VM http server join");
+
+    // Also verify AOT HTTP server with PATCH + middleware
+    let tmp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let aot_port = tmp_l.local_addr().unwrap().port();
+    drop(tmp_l);
+    let aot_srv_src = format!(
+        r#"
+{srv_src}
+http.listen {aot_port}
+"#
+    );
+    let aot_srv_mod = compile(&aot_srv_src).expect("compile AOT http patch/mw");
+    let srv_bin = std::env::temp_dir().join(format!("prefix_aot_issue6_srv_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&aot_srv_mod, &srv_bin, None).expect("AOT build http patch/mw");
+    let mut child = std::process::Command::new(&srv_bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn AOT http patch/mw");
+    let aot_addr = std::net::SocketAddr::from(([127, 0, 0, 1], aot_port));
+    let mut ready = false;
+    for _ in 0..60 {
+        if TcpStream::connect(aot_addr).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "AOT patch/middleware server failed to start");
+
+    let (st1, head1, _) = send_http(
+        aot_addr,
+        "PATCH /items/9 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(st1, "HTTP/1.1 401 Unauthorized");
+    assert!(head1.contains("Access-Control-Allow-Origin: *"));
+
+    let (st2, head2, body2) = send_http(
+        aot_addr,
+        "PATCH /items/9?v=2 HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"name\":\"beta\"}",
+    );
+    assert_eq!(st2, "HTTP/1.1 200 OK");
+    assert!(head2.contains("Access-Control-Allow-Origin: *"));
+    assert!(body2.contains("\"patched_id\":9"));
+    assert!(body2.contains("\"name\":\"beta\""));
+    assert!(body2.contains("\"actor\":\"authed-user\""));
+    assert!(body2.contains("\"q\":\"v=2\""));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&srv_bin);
+}
+
+#[test]
+fn issue7_hash_set_type_vm_and_aot() {
+    let src = r#"
+type Tagged {name: str tags: set}
+
+fn main
+  # Constructors: empty, list (dedup), str, dict keys
+  e = set()
+  out len e
+  out (bool e)
+
+  s = set [3 1 2 1 3]
+  out len s
+  out (bool s)
+  out (2 in s)
+  out (9 in s)
+  out (s | sum)
+
+  # set.add / set.del return bool indicating whether set changed; del intrinsic also works
+  out (set.add s 4)
+  out (set.add s 2)
+  out (set.del s 1)
+  out (set.del s 99)
+  del s 3
+  out len s
+
+  # Insertion-order iteration and pipe operations
+  acc = []
+  for x in s
+    acc.push x
+  out (acc | map str it | join ",")
+
+  # Set algebra: union, inter, diff (non-mutating)
+  a = set ["x" "y" "z"]
+  b = set ["y" "z" "w"]
+  u = set.union a b
+  i = set.inter a b
+  d = set.diff a b
+  out (u | sort | join ",")
+  out (i | sort | join ",")
+  out (d | sort | join ",")
+  out len a
+
+  # Order-independent equality & copy isolation
+  s1 = set [10 20 30]
+  s2 = set [30 10 20]
+  out (s1 == s2)
+  c = copy s1
+  set.add c 40
+  out (len s1)
+  out (len c)
+
+  # json.dump, match pattern, type schema, str/dict constructors
+  out (json.dump (set [1 2 3]))
+  out (len (set "abracadabra"))
+  out (len (set dict{"a": 1 "b": 2}))
+
+  tag = match s1
+    set -> "matched_set"
+    _ -> "other"
+  out tag
+
+  rec_ok = match {name: "doc" tags: (set ["rust" "plang"])}
+    Tagged -> "schema_ok"
+    _ -> "schema_fail"
+  out rec_ok
+
+  # Passing sets across threads via task.all (SendVal)
+  res = task.all [
+    fn -> set.union (set [1 2]) (set [2 3]),
+    fn -> set.inter (set [2 3 4]) (set [3 4 5])
+  ]
+  out (res[0] | sort | map str it | join ",")
+  out (res[1] | sort | map str it | join ",")
+"#;
+
+    let expected = vec![
+        "0",
+        "false",
+        "3",
+        "true",
+        "true",
+        "false",
+        "6",
+        "true",
+        "false",
+        "true",
+        "false",
+        "2",
+        "2,4",
+        "w,x,y,z",
+        "y,z",
+        "x",
+        "3",
+        "true",
+        "3",
+        "4",
+        "[1,2,3]",
+        "5",
+        "2",
+        "matched_set",
+        "schema_ok",
+        "1,2,3",
+        "3,4",
+    ];
+
+    let m1 = compile(src).expect("compile issue7");
+    verify_module(&m1).expect("verify issue7");
+    let dsl = decompile(&m1).expect("decompile issue7");
+    let m2 = compile(&dsl).expect("recompile issue7");
+    verify_module(&m2).expect("verify recompiled issue7");
+    assert_eq!(m1.tokens, m2.tokens, "issue7 decompiler roundtrip mismatch");
+
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue7");
+    vm.run_main().expect("vm run issue7");
+    assert_eq!(vm.stdout, expected, "VM issue7 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue7_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue7");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue7");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue7 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue7 mismatch");
+}
+
+#[test]
+fn issue8_shared_concurrency_vm_and_aot() {
+    let src = r#"
+fn main
+  # 1. Channels: unbounded & bounded producer-consumer across threads via task.all
+  ch = chan.new 2
+  out (type ch == chan)
+  ch_match = match ch
+    chan -> "is_chan"
+    _ -> "no"
+  out ch_match
+
+  prod = fn ->
+    for i in 1..21
+      chan.send ch i
+    chan.close ch
+    "prod_done"
+  cons = fn ->
+    total = 0
+    while true
+      v = chan.recv ch
+      if v == none
+        break
+      total += v
+    total
+  res = task.all [prod cons]
+  out res[0]
+  out res[1]
+
+  # Sending to a closed channel returns false; recv with timeout on open empty channel returns none
+  out (chan.send ch 99)
+  ch2 = chan.new()
+  t0 = time.now()
+  got = chan.recv ch2 35
+  dt = time.now() - t0
+  out (got == none)
+  out (dt >= 20)
+
+  # 2. Atoms: 4 concurrent threads x 100 atomic swaps = exact 400 with zero lost updates
+  counter = atom.new 0
+  out (type counter == atom)
+  a_match = match counter
+    atom -> "is_atom"
+    _ -> "no"
+  out a_match
+
+  inc100 = fn ->
+    for i in 0..100
+      atom.swap counter fn n -> n + 1
+    0
+  task.all [inc100 inc100 inc100 inc100]
+  out (atom.get counter)
+  out (atom.set counter 777)
+  out (atom.get counter)
+
+  # 3. task.timeout: succeeds before deadline; throws catchable "task.timeout" & cancels worker promptly
+  fast = task.timeout 500 fn ->
+    time.sleep 10
+    "completed"
+  out fast
+
+  t1 = time.now()
+  slow_err = try
+    task.timeout 40 fn ->
+      time.sleep 2000
+      "unreachable"
+  catch e
+    str e
+  slow_ms = time.now() - t1
+  out slow_err
+  out (slow_ms < 500)
+
+  # task.timeout also cancels a worker blocked in chan.recv promptly
+  ch3 = chan.new()
+  t2 = time.now()
+  recv_err = try
+    task.timeout 40 fn ->
+      chan.recv ch3
+  catch e
+    str e
+  recv_ms = time.now() - t2
+  out recv_err
+  out (recv_ms < 500)
+"#;
+
+    let expected = vec![
+        "true",
+        "is_chan",
+        "prod_done",
+        "210",
+        "false",
+        "true",
+        "true",
+        "true",
+        "is_atom",
+        "400",
+        "777",
+        "777",
+        "completed",
+        "task.timeout",
+        "true",
+        "task.timeout",
+        "true",
+    ];
+
+    let m1 = compile(src).expect("compile issue8");
+    verify_module(&m1).expect("verify issue8");
+    let dsl = decompile(&m1).expect("decompile issue8");
+    let m2 = compile(&dsl).expect("recompile issue8");
+    verify_module(&m2).expect("verify recompiled issue8");
+    assert_eq!(m1.tokens, m2.tokens, "issue8 decompiler roundtrip mismatch");
+
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue8");
+    vm.run_main().expect("vm run issue8");
+    assert_eq!(vm.stdout, expected, "VM issue8 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue8_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue8");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue8");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue8 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue8 mismatch");
+}
+
 
 
 

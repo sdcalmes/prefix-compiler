@@ -707,14 +707,15 @@ impl Compiler {
         Ok(())
     }
 
-    /// Lower declarative HTTP routes (`get "/items/:id:int" req`, `post "/items" {name: str} req`)
-    /// into `<CALL> #49..#52 <ARITY:3> S:path (T:schema | <NONE>) <FN> <ARITY:1> body`.
+    /// Lower declarative HTTP routes (`get "/items/:id:int" req`, `post "/items" {name: str} req`, `patch ...`)
+    /// into `<CALL> #49..#52|#57 <ARITY:3> S:path (T:schema | <NONE>) <FN> <ARITY:1> body`.
     fn compile_route(&mut self, route: &RouteDecl, span: Span) -> Result<(), CompileError> {
         let intrinsic_id = match route.method {
             HttpMethod::Get => 49u16,
             HttpMethod::Post => 50u16,
             HttpMethod::Put => 51u16,
             HttpMethod::Del => 52u16,
+            HttpMethod::Patch => 57u16,
         };
 
         // Collect typed path parameters `:name:type` + optional JSON body schema fields
@@ -815,19 +816,7 @@ impl Compiler {
                         self.compile_expr(&parts[0])?;
                     }
                 } else {
-                    if parts.len() > MAX_ARITY as usize {
-                        return Err(CompileError {
-                            message: format!(
-                                "string interpolation exceeds max parts ({MAX_ARITY})"
-                            ),
-                            span: sp,
-                        });
-                    }
-                    self.emit_op(Opcode::StrCat, sp);
-                    self.emit(Token::Arity(parts.len() as u8), sp);
-                    for p in parts {
-                        self.compile_expr(p)?;
-                    }
+                    self.compile_chunked_strcat(parts, sp)?;
                 }
             }
             ExprKind::Ident(name) => {
@@ -851,46 +840,13 @@ impl Compiler {
                 }
             }
             ExprKind::List(items) => {
-                if items.len() > MAX_ARITY as usize {
-                    return Err(CompileError {
-                        message: format!("list literal exceeds max arity ({MAX_ARITY})"),
-                        span: sp,
-                    });
-                }
-                self.emit_op(Opcode::List, sp);
-                self.emit(Token::Arity(items.len() as u8), sp);
-                for item in items {
-                    self.compile_expr(item)?;
-                }
+                self.compile_chunked_list(items, sp)?;
             }
             ExprKind::Rec(fields) => {
-                if fields.len() > MAX_ARITY as usize {
-                    return Err(CompileError {
-                        message: format!("record literal exceeds max arity ({MAX_ARITY})"),
-                        span: sp,
-                    });
-                }
-                self.emit_op(Opcode::Rec, sp);
-                self.emit(Token::Arity(fields.len() as u8), sp);
-                for (k, v) in fields {
-                    let kid = self.tables.intern_key(k);
-                    self.emit(Token::Key(kid), sp);
-                    self.compile_expr(v)?;
-                }
+                self.compile_chunked_rec(fields, sp)?;
             }
             ExprKind::Dict(entries) => {
-                if entries.len() > MAX_ARITY as usize {
-                    return Err(CompileError {
-                        message: format!("dict literal exceeds max arity ({MAX_ARITY})"),
-                        span: sp,
-                    });
-                }
-                self.emit_op(Opcode::Dict, sp);
-                self.emit(Token::Arity(entries.len() as u8), sp);
-                for (k, v) in entries {
-                    self.compile_expr(k)?;
-                    self.compile_expr(v)?;
-                }
+                self.compile_chunked_dict(entries, sp)?;
             }
             ExprKind::GetField(obj, field) => {
                 // Check for namespaced stdlib intrinsic (e.g., `http.send`, `json.parse`, `fs.read`)
@@ -1113,6 +1069,106 @@ impl Compiler {
                     let inner_mut = self.nested_mutated(body, &empty);
                     self.compile_block(body, &inner_mut)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit `<LIST>` directly for `<= MAX_ARITY` items, or auto-chunk via `#28 concat`.
+    fn compile_chunked_list(&mut self, items: &[Expr], span: Span) -> Result<(), CompileError> {
+        let max = MAX_ARITY as usize;
+        if items.len() <= max {
+            self.emit_op(Opcode::List, span);
+            self.emit(Token::Arity(items.len() as u8), span);
+            for item in items {
+                self.compile_expr(item)?;
+            }
+            return Ok(());
+        }
+        let group_size = items.len().div_ceil(max).max(max);
+        let group_count = items.len().div_ceil(group_size);
+        self.emit_op(Opcode::Call, span);
+        self.emit(Token::Fn(28), span); // #28 concat
+        self.emit(Token::Arity(group_count as u8), span);
+        for chunk in items.chunks(group_size) {
+            self.compile_chunked_list(chunk, span)?;
+        }
+        Ok(())
+    }
+
+    /// Emit `<REC>` directly for `<= MAX_ARITY` fields, or auto-chunk via balanced `#97 merge`.
+    fn compile_chunked_rec(
+        &mut self,
+        fields: &[(String, Expr)],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let max = MAX_ARITY as usize;
+        if fields.len() <= max {
+            self.emit_op(Opcode::Rec, span);
+            self.emit(Token::Arity(fields.len() as u8), span);
+            for (k, v) in fields {
+                let kid = self.tables.intern_key(k);
+                self.emit(Token::Key(kid), span);
+                self.compile_expr(v)?;
+            }
+            return Ok(());
+        }
+        let num_chunks = fields.len().div_ceil(max);
+        let mid = (num_chunks / 2) * max;
+        self.emit_op(Opcode::Call, span);
+        self.emit(Token::Fn(97), span); // #97 merge
+        self.emit(Token::Arity(2), span);
+        self.compile_chunked_rec(&fields[..mid], span)?;
+        self.compile_chunked_rec(&fields[mid..], span)?;
+        Ok(())
+    }
+
+    /// Emit `<DICT>` directly for `<= MAX_ARITY` entries, or auto-chunk via balanced `#97 merge`.
+    fn compile_chunked_dict(
+        &mut self,
+        entries: &[(Expr, Expr)],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let max = MAX_ARITY as usize;
+        if entries.len() <= max {
+            self.emit_op(Opcode::Dict, span);
+            self.emit(Token::Arity(entries.len() as u8), span);
+            for (k, v) in entries {
+                self.compile_expr(k)?;
+                self.compile_expr(v)?;
+            }
+            return Ok(());
+        }
+        let num_chunks = entries.len().div_ceil(max);
+        let mid = (num_chunks / 2) * max;
+        self.emit_op(Opcode::Call, span);
+        self.emit(Token::Fn(97), span); // #97 merge
+        self.emit(Token::Arity(2), span);
+        self.compile_chunked_dict(&entries[..mid], span)?;
+        self.compile_chunked_dict(&entries[mid..], span)?;
+        Ok(())
+    }
+
+    /// Emit `<STR_CAT>` directly for `<= MAX_ARITY` parts, or auto-chunk hierarchically.
+    fn compile_chunked_strcat(&mut self, parts: &[Expr], span: Span) -> Result<(), CompileError> {
+        let max = MAX_ARITY as usize;
+        if parts.len() <= max {
+            self.emit_op(Opcode::StrCat, span);
+            self.emit(Token::Arity(parts.len() as u8), span);
+            for p in parts {
+                self.compile_expr(p)?;
+            }
+            return Ok(());
+        }
+        let group_size = parts.len().div_ceil(max).max(max);
+        let group_count = parts.len().div_ceil(group_size);
+        self.emit_op(Opcode::StrCat, span);
+        self.emit(Token::Arity(group_count as u8), span);
+        for chunk in parts.chunks(group_size) {
+            if chunk.len() == 1 {
+                self.compile_expr(&chunk[0])?;
+            } else {
+                self.compile_chunked_strcat(chunk, span)?;
             }
         }
         Ok(())
