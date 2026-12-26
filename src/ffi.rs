@@ -36,10 +36,11 @@ pub extern "C" fn plang_decoder_new(
 /// Free a `PrefixDecoder` previously allocated with `plang_decoder_new`.
 ///
 /// # Safety
-/// `ptr` must be null or a pointer returned by `plang_decoder_new` not previously freed.
+/// `ptr` must be null or a pointer returned by `plang_decoder_new` not previously freed,
+/// and no other thread may access `ptr` concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plang_decoder_free(ptr: *mut PrefixDecoder) {
-    if !ptr.is_null() {
+    if !ptr.is_null() && ptr.is_aligned() {
         unsafe {
             drop(Box::from_raw(ptr));
         }
@@ -49,13 +50,14 @@ pub unsafe extern "C" fn plang_decoder_free(ptr: *mut PrefixDecoder) {
 /// Write the 65-word (520-byte) `VocabMask` BitSet into `out_words` and return the number of allowed tokens.
 ///
 /// # Safety
-/// `ptr` must be a valid `PrefixDecoder` pointer and `out_words` must point to at least 65 writable `u64`s.
+/// `ptr` must be a valid `PrefixDecoder` pointer, `out_words` must be `u64`-aligned and point to
+/// at least 65 writable `u64`s, and `ptr` must not be mutated concurrently from another thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plang_decoder_allowed_mask(
     ptr: *const PrefixDecoder,
     out_words: *mut u64,
 ) -> u32 {
-    if ptr.is_null() || out_words.is_null() {
+    if ptr.is_null() || out_words.is_null() || !ptr.is_aligned() || !out_words.is_aligned() {
         return 0;
     }
     let dec = unsafe { &*ptr };
@@ -70,10 +72,10 @@ pub unsafe extern "C" fn plang_decoder_allowed_mask(
 /// Feed one `VocabId` (`0..4120`) into the decoder. Returns `0` on success, `-1` on grammar error.
 ///
 /// # Safety
-/// `ptr` must be a valid mutable `PrefixDecoder` pointer.
+/// `ptr` must be a valid mutable `PrefixDecoder` pointer with exclusive (single-threaded) access.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plang_decoder_feed(ptr: *mut PrefixDecoder, vocab_id: u16) -> i32 {
-    if ptr.is_null() {
+    if ptr.is_null() || !ptr.is_aligned() {
         return -1;
     }
     let Some(tok) = VocabId(vocab_id).to_token() else {
@@ -86,10 +88,10 @@ pub unsafe extern "C" fn plang_decoder_feed(ptr: *mut PrefixDecoder, vocab_id: u
 /// Returns `1` if the prefix AST is structurally complete (valid EOS), `0` otherwise.
 ///
 /// # Safety
-/// `ptr` must be a valid `PrefixDecoder` pointer.
+/// `ptr` must be a valid `PrefixDecoder` pointer not mutated concurrently from another thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plang_decoder_is_complete(ptr: *const PrefixDecoder) -> i32 {
-    if ptr.is_null() {
+    if ptr.is_null() || !ptr.is_aligned() {
         return 0;
     }
     let dec = unsafe { &*ptr };

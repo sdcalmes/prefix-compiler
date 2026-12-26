@@ -295,6 +295,9 @@ fn main() {
                 eprintln!("{e}");
                 process::exit(1);
             }
+            if let Some(code) = vm.exit_code {
+                process::exit(code);
+            }
         }
         _ => {
             print_usage();

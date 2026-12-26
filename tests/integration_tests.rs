@@ -1990,6 +1990,550 @@ fn main
     let _ = srv.join();
 }
 
+#[test]
+fn issue1_runtime_hardening_vm_and_aot() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // 1. Recursion depth guard, deeply nested JSON cap, self-referential containers,
+    //    and self-keyed dict RefCell double-borrow safety (`d[d] = 42`).
+    let src = r#"
+fn inf n
+  inf (n + 1)
+
+fn main
+  # Infinite recursion caught cleanly instead of stack overflow
+  rec_err = try
+    inf 0
+  catch e
+    str e
+  out ("recursion depth" in rec_err)
+
+  # Deeply nested JSON (> 128 levels) returns none cleanly
+  lj = "[" | repeat 180
+  rj = "]" | repeat 180
+  deep_json = "$lj$rj"
+  out (json.parse deep_json == none)
+
+  # Self-referential list & dict: eq, str, copy, json.dump all terminate safely
+  a = [1]
+  a.push a
+  out (a == a)
+  out ("..." in str a)
+  out (len (json.dump a) > 0)
+  c = copy a
+  out (len c == 2)
+
+  # Self-keyed dict (`d[d] = 42`) must not RefCell double-borrow panic
+  d = dict{}
+  d[d] = 42
+  out (len d)
+  out (d[d])
+"#;
+
+    let expected = vec!["true", "true", "true", "true", "true", "true", "1", "42"];
+
+    let module = compile(src).expect("compile issue1 test");
+    verify_module(&module).expect("verify issue1 test");
+
+    // Tier 2 VM
+    let mut vm = Vm::new(module.clone()).expect("vm init");
+    vm.run_main().expect("vm run issue1");
+    assert_eq!(vm.stdout, expected, "VM issue1 mismatch");
+
+    // Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue1_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&module, &out_bin, None).expect("AOT build issue1");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue1");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue1 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue1 mismatch");
+
+    // 2. HTTP server header/body caps & invalid Content-Length hardening (431 / 413 / 400 / 200)
+    let srv_src = r#"
+get "/ok" req
+  http.send 200 {ok: true}
+"#;
+    let srv_mod = compile(srv_src).expect("compile http hardening srv");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut vm = Vm::new(srv_mod).unwrap();
+        vm.max_http_requests = Some(1);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener).unwrap();
+    });
+
+    let send_raw = |bytes: &[u8]| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect hardening srv");
+        let _ = s.write_all(bytes);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.lines().next().unwrap_or("").to_string()
+    };
+
+    // Oversized header (> 64 KiB) -> 431
+    let mut big_hdr = b"GET /ok HTTP/1.1\r\nX-Big: ".to_vec();
+    big_hdr.resize(70 * 1024, b'A');
+    big_hdr.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(send_raw(&big_hdr), "HTTP/1.1 431 Request Header Fields Too Large");
+
+    // Oversized Content-Length (> 32 MiB) -> 413
+    assert_eq!(
+        send_raw(b"POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999\r\n\r\n"),
+        "HTTP/1.1 413 Payload Too Large"
+    );
+
+    // Non-numeric / overflowing Content-Length -> 400
+    assert_eq!(
+        send_raw(b"POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: not_a_num\r\n\r\n"),
+        "HTTP/1.1 400 Bad Request"
+    );
+
+    // Server still healthy after malformed requests -> 200
+    assert_eq!(
+        send_raw(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        "HTTP/1.1 200 OK"
+    );
+
+    t.join().expect("hardening server shutdown");
+}
+
+#[test]
+fn issue2_collections_chars_fs_vm_aot_and_roundtrip() {
+    let uid = format!(
+        "prefix_issue2_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_dir = std::env::temp_dir().join(&uid).to_string_lossy().to_string();
+
+    let src = format!(
+        r#"
+fn main
+  # pop (intrinsic + .pop() sugar, including empty -> none)
+  xs = [10 20 30]
+  out xs.pop()
+  out (pop xs)
+  out xs.pop()
+  out xs.pop()
+
+  # del on list (positive & negative index) and dict (key + re-index check)
+  ys = ["a" "b" "c" "d"]
+  del ys 1
+  del ys (-1)
+  out (ys | join ",")
+
+  d = dict{{"k1": 1 "k2": 2 "k3": 3}}
+  del d "k2"
+  del d "missing"
+  out (d | keys | join ",")
+  out d["k3"]
+
+  # chr & ord (ASCII + Unicode) + invalid codepoint catch
+  out (ord "A")
+  out (chr 65)
+  out (chr (ord "🚀"))
+  bad_chr = try
+    chr -1
+  catch e
+    "caught"
+  out bad_chr
+
+  # str.lines (LF, CRLF, trailing newline)
+  out ("one\r\ntwo\nthree\n" | str.lines | join "|")
+
+  # fs.mkdir, fs.stat, fs.remove (with defer cleanup)
+  root = "{tmp_dir}"
+  nested = "$root/sub/deep"
+  fs.mkdir nested
+  defer fs.remove root
+  st_dir = fs.stat nested
+  out st_dir.is_dir
+  out st_dir.is_file
+
+  f = "$nested/hello.txt"
+  fs.write f "hello!"
+  st_f = fs.stat f
+  out st_f.is_file
+  out st_f.size
+  out (st_f.modified_ms > 0)
+
+  fs.remove f
+  out (fs.exists f)
+  missing_stat = try
+    fs.stat f
+  catch e
+    "missing"
+  out missing_stat
+"#
+    );
+
+    let expected = vec![
+        "30",
+        "20",
+        "10",
+        "none",
+        "a,c",
+        "k1,k3",
+        "3",
+        "65",
+        "A",
+        "🚀",
+        "caught",
+        "one|two|three",
+        "true",
+        "false",
+        "true",
+        "6",
+        "true",
+        "false",
+        "missing",
+    ];
+
+    // 1. Compile, verify, and decompiler round-trip exact token equality
+    let m1 = compile(&src).expect("compile issue2");
+    verify_module(&m1).expect("verify issue2");
+    let dsl = decompile(&m1).expect("decompile issue2");
+    let m2 = compile(&dsl).expect("recompile issue2");
+    verify_module(&m2).expect("verify recompiled issue2");
+    assert_eq!(m1.tokens, m2.tokens, "issue2 decompiler roundtrip token mismatch");
+
+    // 2. Tier 2 VM
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue2");
+    vm.run_main().expect("vm run issue2");
+    assert_eq!(vm.stdout, expected, "VM issue2 mismatch");
+    assert!(!std::path::Path::new(&tmp_dir).exists(), "VM defer fs.remove failed");
+
+    // 3. Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue2_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue2");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue2");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue2 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue2 mismatch");
+    assert!(!std::path::Path::new(&tmp_dir).exists(), "AOT defer fs.remove failed");
+}
+
+#[test]
+fn issue3_cli_stdin_proc_and_exit_vm_and_aot() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Part A: io.read_line, io.stdin, and proc.run (env, stdin, cwd, non-zero exit)
+    let src_io_proc = r#"
+fn main
+  l1 = io.read_line()
+  l2 = io.read_line()
+  rest = io.stdin()
+  out l1
+  out l2
+  out (rest | trim)
+
+  r_env = proc.run "printenv" ["PLANG_TEST_VAR"] {env: dict{"PLANG_TEST_VAR": "ok_42"}}
+  out r_env.ok
+  out (r_env.stdout | trim)
+
+  r_in = proc.run "cat" [] {stdin: "lineA\nlineB\n"}
+  out (r_in.stdout | str.lines | join "+")
+
+  r_cwd = proc.run "pwd" [] {cwd: "/tmp"}
+  out (r_cwd.stdout | trim | ends "tmp")
+
+  r_fail = proc.run "sh" ["-c" "echo bad_err >&2; exit 7"]
+  out r_fail.ok
+  out r_fail.status
+  out (r_fail.stderr | trim)
+"#;
+
+    let expected_io = vec![
+        "first line",
+        "second line",
+        "third line",
+        "true",
+        "ok_42",
+        "lineA+lineB",
+        "true",
+        "false",
+        "7",
+        "bad_err",
+    ];
+    let stdin_data = b"first line\r\nsecond line\nthird line\n";
+
+    let mod_io = compile(src_io_proc).expect("compile issue3 io/proc");
+    verify_module(&mod_io).expect("verify issue3 io/proc");
+
+    // VM with stdin_override
+    let mut vm = Vm::new(mod_io.clone()).expect("vm init issue3");
+    vm.stdin_override = Some(std::io::Cursor::new(stdin_data.to_vec()));
+    vm.run_main().expect("vm run issue3 io/proc");
+    assert_eq!(vm.stdout, expected_io, "VM issue3 io/proc mismatch");
+
+    // AOT with piped stdin
+    let bin_io = std::env::temp_dir().join(format!("prefix_aot_issue3_io_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&mod_io, &bin_io, None).expect("AOT build issue3 io");
+    let mut child = Command::new(&bin_io)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn AOT issue3 io");
+    child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+    let out_io = child.wait_with_output().expect("wait AOT issue3 io");
+    let _ = std::fs::remove_file(&bin_io);
+    assert!(
+        out_io.status.success(),
+        "AOT issue3 io failed: {}",
+        String::from_utf8_lossy(&out_io.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&out_io.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected_io, "AOT issue3 io/proc mismatch");
+
+    // Part B: proc.exit(42) unwinds defer AND cannot be swallowed by try...catch
+    let marker = std::env::temp_dir()
+        .join(format!("prefix_exit_marker_{}.txt", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_file(&marker);
+
+    let src_exit = format!(
+        r#"
+fn main
+  defer fs.write "{marker}" "cleaned"
+  try
+    out "before_exit"
+    proc.exit 42
+    out "unreachable"
+  catch e
+    out "must_not_catch"
+"#
+    );
+    let mod_exit = compile(&src_exit).expect("compile issue3 exit");
+    verify_module(&mod_exit).expect("verify issue3 exit");
+
+    // VM exit check
+    let mut vm_exit = Vm::new(mod_exit.clone()).expect("vm init exit");
+    vm_exit.run_main().expect("vm run exit");
+    assert_eq!(vm_exit.exit_code, Some(42));
+    assert_eq!(vm_exit.stdout, vec!["before_exit"]);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cleaned");
+    let _ = std::fs::remove_file(&marker);
+
+    // AOT native binary exit status check
+    let bin_exit =
+        std::env::temp_dir().join(format!("prefix_aot_issue3_exit_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&mod_exit, &bin_exit, None).expect("AOT build issue3 exit");
+    let out_exit = Command::new(&bin_exit).output().expect("run AOT issue3 exit");
+    let _ = std::fs::remove_file(&bin_exit);
+    assert_eq!(out_exit.status.code(), Some(42), "AOT proc.exit status mismatch");
+    assert_eq!(String::from_utf8_lossy(&out_exit.stdout).trim(), "before_exit");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cleaned");
+    let _ = std::fs::remove_file(&marker);
+}
+
+#[test]
+fn issue4_bytes_type_and_binary_io_vm_and_aot() {
+    use std::net::TcpListener;
+
+    let uid = format!(
+        "prefix_issue4_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let bin_file = std::env::temp_dir()
+        .join(format!("{uid}.jpg"))
+        .to_string_lossy()
+        .to_string();
+
+    // Start a .plang binary HTTP echo/XOR server (serves 2 requests: 1 from VM, 1 from AOT)
+    let srv_src = r#"
+post "/xor" req
+  raw = req.bytes
+  out_buf = bytes.new (len raw)
+  for i in 0..len raw
+    out_buf[i] = raw[i] bxor 90
+  http.send 200 out_buf
+"#;
+    let srv_mod = compile(srv_src).expect("compile binary http srv");
+    verify_module(&srv_mod).expect("verify binary http srv");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = std::thread::spawn(move || {
+        let mut vm = Vm::new(srv_mod).unwrap();
+        vm.max_http_requests = Some(2);
+        vm.run_main().unwrap();
+        vm.serve_http_on_listener(listener).unwrap();
+    });
+
+    let src = format!(
+        r#"
+fn main
+  # Constructors, indexing, mutation, slicing, pop, del, concat, rev, membership, iteration
+  z = bytes.new 3
+  z[0] = 255
+  z[1] = 216
+  z[2] = 255
+  z.push 224
+  out len z
+  out z[0]
+  out z[-1]
+  out (216 in z)
+  out (0 in z)
+  out (bytes.hex_enc z[1..3])
+  out z.pop()
+  del z 0
+  out (bytes.hex_enc z)
+
+  # concat, rev, take, drop, index, copy, type, match
+  c = concat (bytes.hex_dec "0102") (bytes.hex_dec "0304")
+  out (bytes.hex_enc (c | rev))
+  out (bytes.hex_enc (c | take 2))
+  out (bytes.hex_enc (c | drop 2))
+  out (c | index 3)
+  c2 = copy c
+  c2[0] = 99
+  out c[0]
+  out (type c == bytes)
+  tag = match c
+    bytes -> "matched_bytes"
+    _ -> "other"
+  out tag
+
+  # Base64 & UTF-8 round-trip + invalid UTF-8 / invalid byte errors
+  b_str = bytes.from_str "Hello, bytes!"
+  b64 = bytes.b64_enc b_str
+  out b64
+  out (bytes.to_str (bytes.b64_dec b64))
+  bad_utf8 = try
+    bytes.to_str (bytes.hex_dec "fffe")
+  catch e
+    "bad_utf8"
+  out bad_utf8
+  bad_byte = try
+    bytes.new [256]
+  catch e
+    "bad_byte"
+  out bad_byte
+
+  # Binary file I/O (raw non-UTF-8 JPEG header/footer bytes)
+  jpeg = bytes.hex_dec "ffd8ffe000104a46494600ffd9"
+  fs.write_bytes "{bin_file}" jpeg
+  defer fs.remove "{bin_file}"
+  loaded = fs.read_bytes "{bin_file}"
+  out (loaded == jpeg)
+  out (bytes.hex_enc loaded)
+
+  # task.all passing bytes across threads
+  t_res = task.all [
+    fn -> bytes.hex_dec "deadbeef",
+    fn -> bytes.hex_dec "cafebabe"
+  ]
+  out (bytes.hex_enc (concat t_res[0] t_res[1]))
+
+  # Binary HTTP round-trip: POST raw bytes -> XOR 0x5A on server -> verify resp.bytes
+  resp = http.fetch "http://127.0.0.1:{port}/xor" {{method: "POST" body: jpeg}}
+  out resp.status
+  out (len resp.bytes == len jpeg)
+  # XORing again with 90 recovers original JPEG bytes exactly
+  recovered = resp.bytes
+  for i in 0..len recovered
+    recovered[i] = recovered[i] bxor 90
+  out (recovered == jpeg)
+"#
+    );
+
+    let expected = vec![
+        "4",
+        "255",
+        "224",
+        "true",
+        "false",
+        "d8ff",
+        "224",
+        "d8ff",
+        "04030201",
+        "0102",
+        "0304",
+        "2",
+        "1",
+        "true",
+        "matched_bytes",
+        "SGVsbG8sIGJ5dGVzIQ==",
+        "Hello, bytes!",
+        "bad_utf8",
+        "bad_byte",
+        "true",
+        "ffd8ffe000104a46494600ffd9",
+        "deadbeefcafebabe",
+        "200",
+        "true",
+        "true",
+    ];
+
+    // Compile, verify, and decompiler round-trip
+    let m1 = compile(&src).expect("compile issue4");
+    verify_module(&m1).expect("verify issue4");
+    let dsl = decompile(&m1).expect("decompile issue4");
+    let m2 = compile(&dsl).expect("recompile issue4");
+    verify_module(&m2).expect("verify recompiled issue4");
+    assert_eq!(m1.tokens, m2.tokens, "issue4 decompiler roundtrip token mismatch");
+
+    // 1. Tier 2 VM
+    let mut vm = Vm::new(m1.clone()).expect("vm init issue4");
+    vm.run_main().expect("vm run issue4");
+    assert_eq!(vm.stdout, expected, "VM issue4 mismatch");
+
+    // 2. Tier 3 AOT Native binary
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue4_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m1, &out_bin, None).expect("AOT build issue4");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue4");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue4 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue4 mismatch");
+
+    srv_thread.join().expect("binary http server shutdown");
+}
+
 
 
 

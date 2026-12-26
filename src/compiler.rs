@@ -978,6 +978,17 @@ impl Compiler {
                     self.compile_expr(&args[0])?;
                     return Ok(());
                 }
+                // Method syntax sugar for `xs.pop()` -> `<CALL> #100 <ARITY:1> xs`
+                if let ExprKind::GetField(obj, field) = &callee.kind
+                    && field == "pop"
+                    && args.is_empty()
+                {
+                    self.emit_op(Opcode::Call, sp);
+                    self.emit(Token::Fn(100), sp);
+                    self.emit(Token::Arity(1), sp);
+                    self.compile_expr(obj)?;
+                    return Ok(());
+                }
                 if args.len() > MAX_ARITY as usize {
                     return Err(CompileError {
                         message: format!("call exceeds max arity ({MAX_ARITY})"),

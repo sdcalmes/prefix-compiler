@@ -3,8 +3,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,6 +22,7 @@ const TYPE_LIST: u16 = 6;
 const TYPE_REC: u16 = 7;
 const TYPE_DICT: u16 = 8;
 const TYPE_FN: u16 = 9;
+const TYPE_BYTES: u16 = 10;
 const FIRST_USER_TYPE_ID: u16 = 16;
 
 // =============================================================================
@@ -82,6 +84,12 @@ impl DictKey {
     }
 }
 
+const MAX_CALL_DEPTH: usize = 256;
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_STRUCT_DEPTH: usize = 64;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Clone, Default)]
 struct OrderedDict {
     entries: Vec<(Val, Val)>,
@@ -128,6 +136,18 @@ impl OrderedDict {
             _ => self.entries.iter().any(|(k, _)| k.structural_eq(key)),
         }
     }
+    fn find_non_primitive_index(&self, key: &Val) -> Option<usize> {
+        self.entries.iter().position(|(k, _)| k.structural_eq(key))
+    }
+    fn set_non_primitive_at(&mut self, existing: Option<usize>, key: Val, val: Val) {
+        if let Some(idx) = existing
+            && idx < self.entries.len()
+        {
+            self.entries[idx].1 = val;
+        } else {
+            self.entries.push((key, val));
+        }
+    }
     fn set(&mut self, key: Val, val: Val) {
         match &key {
             Val::Str(s) => {
@@ -163,6 +183,36 @@ impl OrderedDict {
             }
         }
     }
+    fn find_index(&self, key: &Val) -> Option<usize> {
+        match key {
+            Val::Str(s) => self.str_index.get(s.as_ref()).copied(),
+            Val::Int(n) => self.int_index.get(n).copied(),
+            _ => self.entries.iter().position(|(k, _)| k.structural_eq(key)),
+        }
+    }
+    fn remove_at(&mut self, idx: usize) -> Option<Val> {
+        if idx >= self.entries.len() {
+            return None;
+        }
+        let (_, removed) = self.entries.remove(idx);
+        self.rebuild_indices();
+        Some(removed)
+    }
+    fn rebuild_indices(&mut self) {
+        self.str_index.clear();
+        self.int_index.clear();
+        for (i, (k, _)) in self.entries.iter().enumerate() {
+            match k {
+                Val::Str(s) => {
+                    self.str_index.insert(Rc::clone(s), i);
+                }
+                Val::Int(n) => {
+                    self.int_index.insert(*n, i);
+                }
+                _ => {}
+            }
+        }
+    }
     fn iter(&self) -> impl Iterator<Item = &(Val, Val)> {
         self.entries.iter()
     }
@@ -187,6 +237,7 @@ enum Val {
     Int(i64),
     Float(f64),
     Str(Rc<str>),
+    Bytes(Rc<RefCell<Vec<u8>>>),
     List(Rc<RefCell<Vec<Val>>>),
     Rec(Rc<RefCell<Vec<(u16, Val)>>>),
     Dict(Rc<RefCell<OrderedDict>>),
@@ -203,6 +254,7 @@ enum Sig {
     Break,
     Cont,
     Cancelled,
+    Exit(i32),
 }
 
 type Res = Result<Val, Sig>;
@@ -216,6 +268,7 @@ impl Val {
             Val::Int(i) => *i != 0,
             Val::Float(f) => *f != 0.0 && !f.is_nan(),
             Val::Str(s) => !s.is_empty(),
+            Val::Bytes(b) => !b.borrow().is_empty(),
             Val::List(l) => !l.borrow().is_empty(),
             Val::Rec(r) => !r.borrow().is_empty(),
             Val::Dict(d) => !d.borrow().is_empty(),
@@ -231,6 +284,7 @@ impl Val {
             Val::Str(_) => TYPE_STR,
             Val::Bool(_) => TYPE_BOOL,
             Val::None => TYPE_NONE,
+            Val::Bytes(_) => TYPE_BYTES,
             Val::List(_) | Val::Range(_, _) => TYPE_LIST,
             Val::Rec(_) => TYPE_REC,
             Val::Dict(_) => TYPE_DICT,
@@ -240,25 +294,70 @@ impl Val {
     }
 
     fn deep_copy(&self) -> Val {
+        let mut seen: HashMap<usize, Val> = HashMap::new();
+        self.deep_copy_inner(&mut seen, 0)
+    }
+
+    fn deep_copy_inner(&self, seen: &mut HashMap<usize, Val>, depth: usize) -> Val {
+        if depth >= MAX_STRUCT_DEPTH {
+            return self.clone();
+        }
         match self {
+            Val::Bytes(b) => Val::Bytes(Rc::new(RefCell::new(b.borrow().clone()))),
             Val::List(l) => {
-                let cloned: Vec<Val> = l.borrow().iter().map(Val::deep_copy).collect();
-                Val::List(Rc::new(RefCell::new(cloned)))
+                let ptr = Rc::as_ptr(l) as usize;
+                if let Some(existing) = seen.get(&ptr) {
+                    return existing.clone();
+                }
+                let src = l.borrow();
+                let new_rc = Rc::new(RefCell::new(Vec::with_capacity(src.len())));
+                let new_val = Val::List(Rc::clone(&new_rc));
+                seen.insert(ptr, new_val.clone());
+                let cloned: Vec<Val> = src
+                    .iter()
+                    .map(|v| v.deep_copy_inner(seen, depth + 1))
+                    .collect();
+                *new_rc.borrow_mut() = cloned;
+                new_val
             }
             Val::Rec(r) => {
-                let cloned: Vec<(u16, Val)> = r
-                    .borrow()
+                let ptr = Rc::as_ptr(r) as usize;
+                if let Some(existing) = seen.get(&ptr) {
+                    return existing.clone();
+                }
+                let src = r.borrow();
+                let new_rc = Rc::new(RefCell::new(Vec::with_capacity(src.len())));
+                let new_val = Val::Rec(Rc::clone(&new_rc));
+                seen.insert(ptr, new_val.clone());
+                let cloned: Vec<(u16, Val)> = src
                     .iter()
-                    .map(|(k, v)| (*k, v.deep_copy()))
+                    .map(|(k, v)| (*k, v.deep_copy_inner(seen, depth + 1)))
                     .collect();
-                Val::Rec(Rc::new(RefCell::new(cloned)))
+                *new_rc.borrow_mut() = cloned;
+                new_val
             }
             Val::Dict(d) => {
-                let mut nd = OrderedDict::with_capacity(d.borrow().len());
-                for (k, v) in d.borrow().iter() {
-                    nd.set(k.deep_copy(), v.deep_copy());
+                let ptr = Rc::as_ptr(d) as usize;
+                if let Some(existing) = seen.get(&ptr) {
+                    return existing.clone();
                 }
-                Val::Dict(Rc::new(RefCell::new(nd)))
+                let src = d.borrow();
+                let new_rc = Rc::new(RefCell::new(OrderedDict::with_capacity(src.len())));
+                let new_val = Val::Dict(Rc::clone(&new_rc));
+                seen.insert(ptr, new_val.clone());
+                let mut pairs = Vec::with_capacity(src.len());
+                for (k, v) in src.iter() {
+                    pairs.push((
+                        k.deep_copy_inner(seen, depth + 1),
+                        v.deep_copy_inner(seen, depth + 1),
+                    ));
+                }
+                let mut nd = new_rc.borrow_mut();
+                for (k, v) in pairs {
+                    nd.set(k, v);
+                }
+                drop(nd);
+                new_val
             }
             other => other.clone(),
         }
@@ -266,6 +365,19 @@ impl Val {
 
     #[inline]
     fn structural_eq(&self, other: &Val) -> bool {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        self.structural_eq_inner(other, &mut seen, 0)
+    }
+
+    fn structural_eq_inner(
+        &self,
+        other: &Val,
+        seen: &mut Vec<(usize, usize)>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
         match (self, other) {
             (Val::None, Val::None) => true,
             (Val::Bool(a), Val::Bool(b)) => a == b,
@@ -274,40 +386,91 @@ impl Val {
             (Val::Int(a), Val::Float(b)) => (*a as f64) == *b,
             (Val::Float(a), Val::Int(b)) => *a == (*b as f64),
             (Val::Str(a), Val::Str(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Val::Bytes(a), Val::Bytes(b)) => Rc::ptr_eq(a, b) || *a.borrow() == *b.borrow(),
             (Val::Range(a1, b1), Val::Range(a2, b2)) => a1 == a2 && b1 == b2,
             (Val::FnRef(a), Val::FnRef(b)) => a == b,
             (Val::TypeRef(a), Val::TypeRef(b)) => a == b,
             (Val::List(a), Val::List(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                if seen.contains(&pair) {
+                    return true;
+                }
+                seen.push(pair);
                 let a = a.borrow();
                 let b = b.borrow();
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.structural_eq(y))
+                let eq = a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.structural_eq_inner(y, seen, depth + 1));
+                seen.pop();
+                eq
             }
             (Val::Rec(a), Val::Rec(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                if seen.contains(&pair) {
+                    return true;
+                }
+                seen.push(pair);
                 let a = a.borrow();
                 let b = b.borrow();
-                if a.len() != b.len() {
-                    return false;
-                }
-                a.iter().all(|(k, v)| {
-                    b.iter()
-                        .find(|(k2, _)| k2 == k)
-                        .is_some_and(|(_, v2)| v.structural_eq(v2))
-                })
+                let eq = if a.len() != b.len() {
+                    false
+                } else {
+                    a.iter().all(|(k, v)| {
+                        b.iter()
+                            .find(|(k2, _)| k2 == k)
+                            .is_some_and(|(_, v2)| v.structural_eq_inner(v2, seen, depth + 1))
+                    })
+                };
+                seen.pop();
+                eq
             }
             (Val::Dict(a), Val::Dict(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                if seen.contains(&pair) {
+                    return true;
+                }
+                seen.push(pair);
                 let a = a.borrow();
                 let b = b.borrow();
-                if a.len() != b.len() {
-                    return false;
-                }
-                a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|v2| v.structural_eq(v2)))
+                let eq = if a.len() != b.len() {
+                    false
+                } else {
+                    a.iter().all(|(k, v)| {
+                        let b_val = match k {
+                            Val::Str(s) => b.str_index.get(s.as_ref()).map(|&i| &b.entries[i].1),
+                            Val::Int(n) => b.int_index.get(n).map(|&i| &b.entries[i].1),
+                            _ => b
+                                .entries
+                                .iter()
+                                .find(|(k2, _)| k2.structural_eq_inner(k, seen, depth + 1))
+                                .map(|(_, v2)| v2),
+                        };
+                        b_val.is_some_and(|v2| v.structural_eq_inner(v2, seen, depth + 1))
+                    })
+                };
+                seen.pop();
+                eq
             }
             _ => false,
         }
     }
 
     fn format_rt(&self, rt: &Rt) -> String {
+        let mut seen: Vec<usize> = Vec::new();
+        self.format_rt_inner(rt, &mut seen)
+    }
+
+    fn format_rt_inner(&self, rt: &Rt, seen: &mut Vec<usize>) -> String {
         match self {
             Val::None => "none".to_string(),
             Val::Bool(b) => b.to_string(),
@@ -320,27 +483,59 @@ impl Val {
                 }
             }
             Val::Str(s) => s.to_string(),
+            Val::Bytes(b) => {
+                let parts: Vec<String> = b.borrow().iter().map(|x| x.to_string()).collect();
+                format!("bytes[{}]", parts.join(", "))
+            }
             Val::List(l) => {
-                let parts: Vec<String> = l.borrow().iter().map(|v| format_repr(v, rt)).collect();
+                let ptr = Rc::as_ptr(l) as usize;
+                if seen.contains(&ptr) {
+                    return "[...]".to_string();
+                }
+                seen.push(ptr);
+                let parts: Vec<String> = l
+                    .borrow()
+                    .iter()
+                    .map(|v| format_repr_inner(v, rt, seen))
+                    .collect();
+                seen.pop();
                 format!("[{}]", parts.join(", "))
             }
             Val::Rec(r) => {
+                let ptr = Rc::as_ptr(r) as usize;
+                if seen.contains(&ptr) {
+                    return "{...}".to_string();
+                }
+                seen.push(ptr);
                 let parts: Vec<String> = r
                     .borrow()
                     .iter()
                     .map(|(k, v)| {
                         let kn = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
-                        format!("{kn}: {}", format_repr(v, rt))
+                        format!("{kn}: {}", format_repr_inner(v, rt, seen))
                     })
                     .collect();
+                seen.pop();
                 format!("{{{}}}", parts.join(", "))
             }
             Val::Dict(d) => {
+                let ptr = Rc::as_ptr(d) as usize;
+                if seen.contains(&ptr) {
+                    return "dict{...}".to_string();
+                }
+                seen.push(ptr);
                 let parts: Vec<String> = d
                     .borrow()
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", format_repr(k, rt), format_repr(v, rt)))
+                    .map(|(k, v)| {
+                        format!(
+                            "{}: {}",
+                            format_repr_inner(k, rt, seen),
+                            format_repr_inner(v, rt, seen)
+                        )
+                    })
                     .collect();
+                seen.pop();
                 format!("dict{{{}}}", parts.join(", "))
             }
             Val::Range(a, b) => format!("{a}..{b}"),
@@ -351,10 +546,10 @@ impl Val {
     }
 }
 
-fn format_repr(v: &Val, rt: &Rt) -> String {
+fn format_repr_inner(v: &Val, rt: &Rt, seen: &mut Vec<usize>) -> String {
     match v {
         Val::Str(s) => format!("{s:?}"),
-        other => other.format_rt(rt),
+        other => other.format_rt_inner(rt, seen),
     }
 }
 
@@ -392,6 +587,8 @@ struct Rt {
     defers: Vec<Box<dyn FnOnce(&mut Rt)>>,
     cancel: Option<Arc<AtomicBool>>,
     user_dispatch: fn(&mut Rt, u16, &[Val]) -> Res,
+    call_depth: usize,
+    pending_http_bytes: Option<Vec<u8>>,
 }
 
 impl Rt {
@@ -426,6 +623,8 @@ impl Rt {
             defers: Vec::new(),
             cancel: None,
             user_dispatch,
+            call_depth: 0,
+            pending_http_bytes: None,
         }
     }
 
@@ -463,7 +662,20 @@ impl Rt {
             defers: Vec::new(),
             cancel: Some(cancel),
             user_dispatch: cfg.user_dispatch,
+            call_depth: 0,
+            pending_http_bytes: None,
         }
+    }
+
+    #[inline]
+    fn with_call_depth<F: FnOnce(&mut Rt) -> Res>(&mut self, f: F) -> Res {
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(Sig::Err("maximum recursion depth exceeded".to_string()));
+        }
+        self.call_depth += 1;
+        let res = f(self);
+        self.call_depth -= 1;
+        res
     }
 
     #[inline]
@@ -517,6 +729,7 @@ impl Rt {
             TYPE_REC => "rec",
             TYPE_DICT => "dict",
             TYPE_FN => "fn",
+            TYPE_BYTES => "bytes",
             u if u >= FIRST_USER_TYPE_ID => self
                 .types
                 .get((u - FIRST_USER_TYPE_ID) as usize)
@@ -637,10 +850,16 @@ impl Rt {
             let k_params = self.intern_key("params");
             let k_json = self.intern_key("json");
             let k_path = self.intern_key("path");
+            let k_body = self.intern_key("body");
+            let k_bytes = self.intern_key("bytes");
+            let raw_bytes_val = self.pending_http_bytes.take().unwrap_or_default();
+            let raw_body_str = String::from_utf8_lossy(&raw_bytes_val).into_owned();
             let req = Val::Rec(Rc::new(RefCell::new(vec![
                 (k_params, Val::Rec(Rc::new(RefCell::new(params_fields)))),
                 (k_json, json_body.unwrap_or(Val::None)),
                 (k_path, Val::Str(Rc::from(req_path))),
+                (k_body, Val::Str(Rc::from(raw_body_str))),
+                (k_bytes, Val::Bytes(Rc::new(RefCell::new(raw_bytes_val)))),
             ])));
             return match self.call_val(&route.handler, &[req]) {
                 Ok(v) | Err(Sig::Ret(v)) => v,
@@ -652,10 +871,11 @@ impl Rt {
                 Err(_) => self.make_http_err(500, "unexpected control signal"),
             };
         }
+        self.pending_http_bytes = None;
         self.make_http_err(404, "not found")
     }
 
-    fn format_http_response(&self, val: &Val) -> (i64, String) {
+    fn format_http_response(&self, val: &Val) -> HttpReply {
         if let Val::Rec(r) = val {
             let fields = r.borrow();
             let mut status: Option<i64> = None;
@@ -678,14 +898,17 @@ impl Rt {
             if let Some(code) = status {
                 if let Some(err) = error {
                     let payload = format!("{{\"error\":{}}}", dump_json(&err, self));
-                    return (code, payload);
+                    return (code, "application/json", payload.into_bytes());
                 }
                 if let Some(b) = body {
-                    return (code, dump_json(&b, self));
+                    if let Val::Bytes(raw) = b {
+                        return (code, "application/octet-stream", raw.borrow().clone());
+                    }
+                    return (code, "application/json", dump_json(&b, self).into_bytes());
                 }
             }
         }
-        (200, dump_json(val, self))
+        (200, "application/json", dump_json(val, self).into_bytes())
     }
 
     fn serve_http(&mut self, host: &str, port: u16) -> Result<(), String> {
@@ -708,7 +931,7 @@ impl Rt {
             let tx = job_tx.clone();
             workers.push(thread::spawn(move || {
                 let mut read_buf = Vec::<u8>::with_capacity(4096);
-                let (reply_tx, reply_rx) = mpsc::sync_channel::<(i64, String)>(1);
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<HttpReply>(1);
                 loop {
                     let stream = {
                         let guard = lst.lock().unwrap();
@@ -737,17 +960,28 @@ impl Rt {
 
         for job in job_rx {
             let mut parse_err: Option<String> = None;
-            let json_body = match job.raw_body {
-                Some(ref s) if !s.trim().is_empty() => match parse_json(s, self) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        parse_err = Some(format!("invalid JSON body: {e}"));
-                        None
-                    }
+            let is_binary_ct = job
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
+            let json_body = match job.raw_bytes {
+                Some(ref raw) if !raw.is_empty() && !is_binary_ct => match std::str::from_utf8(raw)
+                {
+                    Ok(s) if !s.trim().is_empty() => match parse_json(s, self) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            parse_err = Some(format!("invalid JSON body: {e}"));
+                            None
+                        }
+                    },
+                    Ok(_) => None,
+                    Err(_) => None,
                 },
                 _ => None,
             };
+            self.pending_http_bytes = job.raw_bytes;
             let response_val = if let Some(err_msg) = parse_err {
+                self.pending_http_bytes = None;
                 self.make_http_err(400, &err_msg)
             } else {
                 self.dispatch_http(&job.method, &job.path, json_body)
@@ -765,18 +999,21 @@ impl Rt {
     }
 }
 
+type HttpReply = (i64, &'static str, Vec<u8>);
+
 struct HttpJob {
     method: String,
     path: String,
-    raw_body: Option<String>,
-    reply: mpsc::SyncSender<(i64, String)>,
+    content_type: Option<String>,
+    raw_bytes: Option<Vec<u8>>,
+    reply: mpsc::SyncSender<HttpReply>,
 }
 
 fn serve_io_connection(
     mut stream: TcpStream,
     job_tx: &mpsc::Sender<HttpJob>,
-    reply_tx: &mpsc::SyncSender<(i64, String)>,
-    reply_rx: &mpsc::Receiver<(i64, String)>,
+    reply_tx: &mpsc::SyncSender<HttpReply>,
+    reply_rx: &mpsc::Receiver<HttpReply>,
     read_buf: &mut Vec<u8>,
     shutdown: &AtomicBool,
 ) {
@@ -797,6 +1034,12 @@ fn serve_io_connection(
                 Ok(0) => return,
                 Ok(n) => {
                     read_buf.extend_from_slice(&tmp[..n]);
+                    if read_buf.len() > MAX_HTTP_HEADER_BYTES {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
                     idle_ticks = 0;
                 }
                 Err(e)
@@ -831,13 +1074,20 @@ fn serve_io_connection(
             .to_string();
 
         let mut content_length: usize = 0;
+        let mut invalid_content_length = false;
+        let mut content_type: Option<String> = None;
         let mut keep_alive = version.ends_with("1.1");
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let kl = k.trim();
                 let vl = v.trim();
                 if kl.eq_ignore_ascii_case("content-length") {
-                    content_length = vl.parse().unwrap_or(0);
+                    match vl.parse::<usize>() {
+                        Ok(n) => content_length = n,
+                        Err(_) => invalid_content_length = true,
+                    }
+                } else if kl.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(vl.to_string());
                 } else if kl.eq_ignore_ascii_case("connection") {
                     if vl.eq_ignore_ascii_case("close") {
                         keep_alive = false;
@@ -849,8 +1099,26 @@ fn serve_io_connection(
         }
         drop(head_str);
 
+        if invalid_content_length {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        if content_length > MAX_HTTP_BODY_BYTES {
+            let _ = stream.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+
         let body_start = header_end + 4;
-        let total_req_len = body_start + content_length;
+        let Some(total_req_len) = body_start.checked_add(content_length) else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        };
         while read_buf.len() < total_req_len {
             match stream.read(&mut tmp) {
                 Ok(0) => return,
@@ -869,8 +1137,8 @@ fn serve_io_connection(
             }
         }
 
-        let raw_body = if content_length > 0 {
-            Some(String::from_utf8_lossy(&read_buf[body_start..total_req_len]).into_owned())
+        let raw_bytes = if content_length > 0 {
+            Some(read_buf[body_start..total_req_len].to_vec())
         } else {
             None
         };
@@ -880,28 +1148,36 @@ fn serve_io_connection(
             .send(HttpJob {
                 method,
                 path,
-                raw_body,
+                content_type,
+                raw_bytes,
                 reply: reply_tx.clone(),
             })
             .is_err()
         {
             break;
         }
-        let Ok((status_code, json_payload)) = reply_rx.recv() else {
+        let Ok((status_code, resp_ct, payload_bytes)) = reply_rx.recv() else {
             break;
         };
         let reason = http_status_reason(status_code);
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-        let wire = format!(
+        let ct_hdr = if resp_ct == "application/json" {
+            "application/json; charset=utf-8"
+        } else {
+            resp_ct
+        };
+        let header = format!(
             "HTTP/1.1 {status_code} {reason}\r\n\
-             Content-Type: application/json; charset=utf-8\r\n\
+             Content-Type: {ct_hdr}\r\n\
              Content-Length: {}\r\n\
              Connection: {conn_hdr}\r\n\
-             \r\n\
-             {json_payload}",
-            json_payload.len()
+             \r\n",
+            payload_bytes.len()
         );
-        if stream.write_all(wire.as_bytes()).is_err() {
+        let mut wire = Vec::with_capacity(header.len() + payload_bytes.len());
+        wire.extend_from_slice(header.as_bytes());
+        wire.extend_from_slice(&payload_bytes);
+        if stream.write_all(&wire).is_err() {
             break;
         }
         if !keep_alive {
@@ -1272,6 +1548,12 @@ fn rt_get_i(rt: &mut Rt, col: &Val, idx: &Val) -> Val {
                 .map(|ui| items[ui].clone())
                 .unwrap_or(Val::None)
         }
+        (Val::Bytes(b), Val::Int(i)) => {
+            let items = b.borrow();
+            resolve_index(*i, items.len())
+                .map(|ui| Val::Int(items[ui] as i64))
+                .unwrap_or(Val::None)
+        }
         (Val::Str(s), Val::Int(i)) => {
             let chars: Vec<char> = s.chars().collect();
             resolve_index(*i, chars.len())
@@ -1318,8 +1600,22 @@ fn rt_set_i(rt: &mut Rt, col: &Val, idx: Val, val: Val) -> Res {
             items[ui] = val.clone();
             Ok(val)
         }
+        (Val::Bytes(b), Val::Int(i)) => {
+            let byte = as_byte(&val)?;
+            let mut items = b.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("bytes index {i} out of bounds")));
+            };
+            items[ui] = byte;
+            Ok(Val::Int(byte as i64))
+        }
         (Val::Dict(d), key) => {
-            d.borrow_mut().set(key, val.clone());
+            if matches!(&key, Val::Str(_) | Val::Int(_)) {
+                d.borrow_mut().set(key, val.clone());
+            } else {
+                let existing = d.borrow().find_non_primitive_index(&key);
+                d.borrow_mut().set_non_primitive_at(existing, key, val.clone());
+            }
             Ok(val)
         }
         (Val::Rec(r), Val::Str(key)) => {
@@ -1333,7 +1629,7 @@ fn rt_set_i(rt: &mut Rt, col: &Val, idx: Val, val: Val) -> Res {
             Ok(val)
         }
         _ => Err(Sig::Err(
-            "<SET_I> target must be list[int], dict[key], or rec[str]".to_string(),
+            "<SET_I> target must be list[int], bytes[int], dict[key], or rec[str]".to_string(),
         )),
     }
 }
@@ -1342,6 +1638,7 @@ fn rt_set_i(rt: &mut Rt, col: &Val, idx: Val, val: Val) -> Res {
 fn rt_len(col: &Val) -> Res {
     let n = match col {
         Val::List(l) => l.borrow().len() as i64,
+        Val::Bytes(b) => b.borrow().len() as i64,
         Val::Str(s) => s.chars().count() as i64,
         Val::Rec(r) => r.borrow().len() as i64,
         Val::Dict(d) => d.borrow().len() as i64,
@@ -1355,6 +1652,15 @@ fn rt_len(col: &Val) -> Res {
 fn rt_has_bool(rt: &mut Rt, item: &Val, col: &Val) -> bool {
     match col {
         Val::List(l) => l.borrow().iter().any(|x| x.structural_eq(item)),
+        Val::Bytes(b) => match item {
+            Val::Int(v) if (0..=255).contains(v) => b.borrow().contains(&(*v as u8)),
+            Val::Bytes(sub) => {
+                let hay = b.borrow();
+                let needle = sub.borrow();
+                needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice())
+            }
+            _ => false,
+        },
         Val::Dict(d) => d.borrow().contains_key(item),
         Val::Rec(r) => match item {
             Val::Str(key) => rt
@@ -1386,7 +1692,12 @@ fn rt_push(list: &Val, val: Val) -> Res {
             l.borrow_mut().push(val);
             Ok(Val::None)
         }
-        _ => Err(Sig::Err("<PUSH> requires list operand".to_string())),
+        Val::Bytes(b) => {
+            let byte = as_byte(&val)?;
+            b.borrow_mut().push(byte);
+            Ok(Val::None)
+        }
+        _ => Err(Sig::Err("<PUSH> requires list or bytes operand".to_string())),
     }
 }
 
@@ -1400,7 +1711,12 @@ fn rt_push_k(obj: &Val, kid: u16, val: Val) -> Res {
                     l.borrow_mut().push(val);
                     Ok(Val::None)
                 }
-                _ => Err(Sig::Err("<PUSH> requires list operand".to_string())),
+                Some((_, Val::Bytes(b))) => {
+                    let byte = as_byte(&val)?;
+                    b.borrow_mut().push(byte);
+                    Ok(Val::None)
+                }
+                _ => Err(Sig::Err("<PUSH> requires list or bytes operand".to_string())),
             }
         }
         _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
@@ -1419,6 +1735,13 @@ fn rt_slice(col: &Val, start_v: &Val, end_v: &Val) -> Res {
             let e = clamp_slice_idx(end, len).max(s);
             Ok(Val::List(Rc::new(RefCell::new(items[s..e].to_vec()))))
         }
+        Val::Bytes(b) => {
+            let items = b.borrow();
+            let len = items.len() as i64;
+            let s = clamp_slice_idx(start, len);
+            let e = clamp_slice_idx(end, len).max(s);
+            Ok(Val::Bytes(Rc::new(RefCell::new(items[s..e].to_vec()))))
+        }
         Val::Str(st) => {
             let chars: Vec<char> = st.chars().collect();
             let len = chars.len() as i64;
@@ -1427,7 +1750,7 @@ fn rt_slice(col: &Val, start_v: &Val, end_v: &Val) -> Res {
             let sliced: String = chars[s..e].iter().collect();
             Ok(Val::Str(Rc::from(sliced)))
         }
-        _ => Err(Sig::Err("<SLICE> requires list or string".to_string())),
+        _ => Err(Sig::Err("<SLICE> requires list, bytes, or string".to_string())),
     }
 }
 
@@ -1467,6 +1790,7 @@ fn rt_make_dict(pairs: &[(Val, Val)]) -> Val {
 enum IterIter {
     Range(i64, i64),
     List { list: Rc<RefCell<Vec<Val>>>, idx: usize },
+    Bytes { bytes: Rc<RefCell<Vec<u8>>>, idx: usize },
     Vec(std::vec::IntoIter<Val>),
 }
 
@@ -1494,6 +1818,16 @@ impl Iterator for IterIter {
                     None
                 }
             }
+            IterIter::Bytes { bytes, idx } => {
+                let b = bytes.borrow();
+                if *idx < b.len() {
+                    let v = Val::Int(b[*idx] as i64);
+                    *idx += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
             IterIter::Vec(it) => it.next(),
         }
     }
@@ -1505,6 +1839,10 @@ fn rt_iter(rt: &Rt, val: &Val) -> Result<IterIter, Sig> {
         Val::Range(a, b) => Ok(IterIter::Range(*a, *b)),
         Val::List(l) => Ok(IterIter::List {
             list: Rc::clone(l),
+            idx: 0,
+        }),
+        Val::Bytes(b) => Ok(IterIter::Bytes {
+            bytes: Rc::clone(b),
             idx: 0,
         }),
         Val::Str(s) => Ok(IterIter::Vec(
@@ -1547,6 +1885,7 @@ fn rt_match_type(rt: &Rt, val: &Val, tid: u16) -> bool {
         TYPE_REC => matches!(val, Val::Rec(_)),
         TYPE_DICT => matches!(val, Val::Dict(_)),
         TYPE_FN => matches!(val, Val::FnRef(_) | Val::Closure(_)),
+        TYPE_BYTES => matches!(val, Val::Bytes(_)),
         u if u >= FIRST_USER_TYPE_ID => {
             let Some(schema) = rt.types.get((u - FIRST_USER_TYPE_ID) as usize) else {
                 return false;
@@ -1572,12 +1911,13 @@ fn collect_iterable(v: Val) -> Result<Vec<Val>, Sig> {
             Ok(cell) => Ok(cell.into_inner()),
             Err(l) => Ok(l.borrow().clone()),
         },
+        Val::Bytes(b) => Ok(b.borrow().iter().map(|&x| Val::Int(x as i64)).collect()),
         Val::Range(a, b) => Ok((a..b).map(Val::Int).collect()),
         Val::Str(s) => Ok(s
             .chars()
             .map(|c| Val::Str(Rc::from(c.to_string())))
             .collect()),
-        _ => Err(Sig::Err("expected list or range".to_string())),
+        _ => Err(Sig::Err("expected list, bytes, or range".to_string())),
     }
 }
 
@@ -1950,13 +2290,18 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                     let k = n.min(items.len());
                     Ok(Val::List(Rc::new(RefCell::new(items[..k].to_vec()))))
                 }
+                Some(Val::Bytes(b)) => {
+                    let items = b.borrow();
+                    let k = n.min(items.len());
+                    Ok(Val::Bytes(Rc::new(RefCell::new(items[..k].to_vec()))))
+                }
                 Some(other) => {
                     let items = collect_iterable(other.clone())?;
                     Ok(Val::List(Rc::new(RefCell::new(
                         items.into_iter().take(n).collect(),
                     ))))
                 }
-                None => Err(Sig::Err("expected list or range".to_string())),
+                None => Err(Sig::Err("expected list, bytes, or range".to_string())),
             }
         }
         // #27 drop
@@ -1968,22 +2313,49 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                     let s = n.min(items.len());
                     Ok(Val::List(Rc::new(RefCell::new(items[s..].to_vec()))))
                 }
+                Some(Val::Bytes(b)) => {
+                    let items = b.borrow();
+                    let s = n.min(items.len());
+                    Ok(Val::Bytes(Rc::new(RefCell::new(items[s..].to_vec()))))
+                }
                 Some(other) => {
                     let items = collect_iterable(other.clone())?;
                     Ok(Val::List(Rc::new(RefCell::new(
                         items.into_iter().skip(n).collect(),
                     ))))
                 }
-                None => Err(Sig::Err("expected list or range".to_string())),
+                None => Err(Sig::Err("expected list, bytes, or range".to_string())),
             }
         }
         // #28 concat
         28 => {
+            if args.len() >= 2 && args.iter().all(|a| matches!(a, Val::Bytes(_))) {
+                let mut bout = Vec::new();
+                for arg in args {
+                    if let Val::Bytes(b) = arg {
+                        bout.extend_from_slice(&b.borrow());
+                    }
+                }
+                return Ok(Val::Bytes(Rc::new(RefCell::new(bout))));
+            }
             let mut out = Vec::new();
             if args.len() == 1 {
-                for item in collect_iterable(args[0].clone())? {
+                let outer = collect_iterable(args[0].clone())?;
+                if !outer.is_empty() && outer.iter().all(|item| matches!(item, Val::Bytes(_))) {
+                    let mut bout = Vec::new();
+                    for item in outer {
+                        if let Val::Bytes(b) = item {
+                            bout.extend_from_slice(&b.borrow());
+                        }
+                    }
+                    return Ok(Val::Bytes(Rc::new(RefCell::new(bout))));
+                }
+                for item in outer {
                     match item {
                         Val::List(l) => out.extend(l.borrow().iter().cloned()),
+                        Val::Bytes(b) => {
+                            out.extend(b.borrow().iter().map(|&x| Val::Int(x as i64)))
+                        }
                         Val::Range(a, b) => out.extend((a..b).map(Val::Int)),
                         other => out.push(other),
                     }
@@ -2000,6 +2372,11 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             Val::Str(s) => {
                 let r: String = s.chars().rev().collect();
                 Ok(Val::Str(Rc::from(r)))
+            }
+            Val::Bytes(b) => {
+                let mut out = b.borrow().clone();
+                out.reverse();
+                Ok(Val::Bytes(Rc::new(RefCell::new(out))))
             }
             other => {
                 let mut items = collect_iterable(other)?;
@@ -2085,6 +2462,25 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                 .position(|x| x.structural_eq(target))
                 .map(|i| Val::Int(i as i64))
                 .unwrap_or(Val::None)),
+            (Some(Val::Bytes(b)), Some(Val::Int(v))) if (0..=255).contains(v) => Ok(b
+                .borrow()
+                .iter()
+                .position(|&x| x == *v as u8)
+                .map(|i| Val::Int(i as i64))
+                .unwrap_or(Val::None)),
+            (Some(Val::Bytes(b)), Some(Val::Bytes(sub))) => {
+                let hay = b.borrow();
+                let needle = sub.borrow();
+                if needle.is_empty() {
+                    Ok(Val::Int(0))
+                } else {
+                    Ok(hay
+                        .windows(needle.len())
+                        .position(|w| w == needle.as_slice())
+                        .map(|i| Val::Int(i as i64))
+                        .unwrap_or(Val::None))
+                }
+            }
             _ => Ok(Val::None),
         },
         // #41 repeat
@@ -2092,6 +2488,29 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             let s = as_str(args.first())?;
             let n = as_i64(args.get(1).unwrap_or(&Val::Int(0)))?.max(0) as usize;
             Ok(Val::Str(Rc::from(s.repeat(n))))
+        }
+        // #42 chr
+        42 => {
+            let code = as_i64(args.first().unwrap_or(&Val::None))?;
+            u32::try_from(code)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| Val::Str(Rc::from(c.to_string())))
+                .ok_or_else(|| Sig::Err(format!("chr: invalid Unicode scalar value {code}")))
+        }
+        // #43 ord
+        43 => {
+            let s = as_str(args.first())?;
+            Ok(match s.chars().next() {
+                Some(c) => Val::Int(c as i64),
+                None => Val::None,
+            })
+        }
+        // #44 str.lines
+        44 => {
+            let s = as_str(args.first())?;
+            let items: Vec<Val> = s.lines().map(|l| Val::Str(Rc::from(l))).collect();
+            Ok(Val::List(Rc::new(RefCell::new(items))))
         }
         // #48 http.app
         48 => {
@@ -2249,6 +2668,63 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
             "{}ms",
             as_i64(args.first().unwrap_or(&Val::Int(0)))?
         )))),
+        // #75 fs.read_bytes
+        75 => std::fs::read(as_str(args.first())?)
+            .map(|raw| Val::Bytes(Rc::new(RefCell::new(raw))))
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+        // #76 fs.write_bytes
+        76 => {
+            let path = as_str(args.first())?;
+            match args.get(1) {
+                Some(Val::Bytes(b)) => std::fs::write(path, &*b.borrow())
+                    .map(|()| Val::None)
+                    .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+                Some(Val::Str(s)) => std::fs::write(path, s.as_bytes())
+                    .map(|()| Val::None)
+                    .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+                _ => Err(Sig::Err(
+                    "fs.write_bytes expects (path: str, data: bytes|str)".to_string(),
+                )),
+            }
+        }
+        // #77 fs.remove
+        77 => {
+            let path = as_str(args.first())?;
+            let p = std::path::Path::new(path);
+            let res = if p.is_dir() {
+                std::fs::remove_dir_all(p)
+            } else {
+                std::fs::remove_file(p)
+            };
+            res.map(|()| Val::None)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))
+        }
+        // #78 fs.mkdir
+        78 => std::fs::create_dir_all(as_str(args.first())?)
+            .map(|()| Val::None)
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+        // #79 fs.stat
+        79 => {
+            let path = as_str(args.first())?;
+            let meta = std::fs::metadata(path)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))?;
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let k_size = rt.intern_key("size");
+            let k_is_dir = rt.intern_key("is_dir");
+            let k_is_file = rt.intern_key("is_file");
+            let k_mod = rt.intern_key("modified_ms");
+            Ok(Val::Rec(Rc::new(RefCell::new(vec![
+                (k_size, Val::Int(meta.len() as i64)),
+                (k_is_dir, Val::Bool(meta.is_dir())),
+                (k_is_file, Val::Bool(meta.is_file())),
+                (k_mod, Val::Int(modified_ms)),
+            ]))))
+        }
         // #80 task.all (structured parallel execution via thread::scope)
         80 => {
             let tasks = collect_iterable(args.first().cloned().unwrap_or(Val::None))?;
@@ -2435,6 +2911,217 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
                 .collect();
             Ok(Val::List(Rc::new(RefCell::new(out))))
         }
+        // #100 pop
+        100 => match args.first() {
+            Some(Val::List(l)) => Ok(l.borrow_mut().pop().unwrap_or(Val::None)),
+            Some(Val::Bytes(b)) => Ok(b
+                .borrow_mut()
+                .pop()
+                .map(|x| Val::Int(x as i64))
+                .unwrap_or(Val::None)),
+            _ => Err(Sig::Err("pop expects a list or bytes".to_string())),
+        },
+        // #101 del
+        101 => match (args.first(), args.get(1)) {
+            (Some(Val::Dict(d)), Some(key)) => {
+                let idx = d.borrow().find_index(key);
+                Ok(idx
+                    .and_then(|i| d.borrow_mut().remove_at(i))
+                    .unwrap_or(Val::None))
+            }
+            (Some(Val::List(l)), Some(Val::Int(i))) => {
+                let mut items = l.borrow_mut();
+                if let Some(ui) = resolve_index(*i, items.len()) {
+                    Ok(items.remove(ui))
+                } else {
+                    Ok(Val::None)
+                }
+            }
+            (Some(Val::Bytes(b)), Some(Val::Int(i))) => {
+                let mut items = b.borrow_mut();
+                if let Some(ui) = resolve_index(*i, items.len()) {
+                    Ok(Val::Int(items.remove(ui) as i64))
+                } else {
+                    Ok(Val::None)
+                }
+            }
+            _ => Err(Sig::Err(
+                "del expects (dict, key), (list, int), or (bytes, int)".to_string(),
+            )),
+        },
+        // #102 io.stdin
+        102 => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map(|_| Val::Str(Rc::from(s)))
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))
+        }
+        // #103 io.read_line
+        103 => {
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) => Ok(Val::None),
+                Ok(_) => {
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
+                    Ok(Val::Str(Rc::from(line)))
+                }
+                Err(e) => Err(Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+            }
+        }
+        // #104 proc.run
+        104 => {
+            let cmd_name = as_str(args.first())?.to_string();
+            let cmd_args = match args.get(1) {
+                None | Some(Val::None) => Vec::new(),
+                Some(Val::List(l)) => l.borrow().iter().map(|v| v.format_rt(rt)).collect(),
+                _ => return Err(Sig::Err("proc.run args must be a list".to_string())),
+            };
+            let mut command = Command::new(&cmd_name);
+            command.args(&cmd_args);
+            let mut stdin_bytes: Option<Vec<u8>> = None;
+            if let Some(opts) = args.get(2) {
+                let get_opt = |rt_ref: &Rt, name: &str| -> Option<Val> {
+                    match opts {
+                        Val::Rec(r) => {
+                            let kid = rt_ref.key_index.get(name).copied()?;
+                            r.borrow()
+                                .iter()
+                                .find(|(k, _)| *k == kid)
+                                .map(|(_, v)| v.clone())
+                        }
+                        Val::Dict(d) => d.borrow().get(&Val::Str(Rc::from(name))).cloned(),
+                        _ => None,
+                    }
+                };
+                if let Some(Val::Str(cwd)) = get_opt(rt, "cwd") {
+                    command.current_dir(cwd.as_ref());
+                }
+                if let Some(env_v) = get_opt(rt, "env") {
+                    match env_v {
+                        Val::Rec(r) => {
+                            for (kid, v) in r.borrow().iter() {
+                                if let Some(k) = rt.keys.get(*kid as usize) {
+                                    command.env(k, v.format_rt(rt));
+                                }
+                            }
+                        }
+                        Val::Dict(d) => {
+                            for (k, v) in d.borrow().iter() {
+                                command.env(k.format_rt(rt), v.format_rt(rt));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(sin) = get_opt(rt, "stdin") {
+                    match sin {
+                        Val::Str(s) => stdin_bytes = Some(s.as_bytes().to_vec()),
+                        Val::Bytes(b) => stdin_bytes = Some(b.borrow().clone()),
+                        _ => {}
+                    }
+                }
+            }
+            let output = if let Some(input) = stdin_bytes {
+                command
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut child| {
+                        if let Some(mut child_stdin) = child.stdin.take() {
+                            let _ = child_stdin.write_all(&input);
+                        }
+                        child.wait_with_output()
+                    })
+            } else {
+                command.output()
+            }
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string()))))?;
+            let code = output.status.code().unwrap_or(-1) as i64;
+            let ok = output.status.success();
+            let stdout_s = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr_s = String::from_utf8_lossy(&output.stderr).into_owned();
+            let k_status = rt.intern_key("status");
+            let k_ok = rt.intern_key("ok");
+            let k_stdout = rt.intern_key("stdout");
+            let k_stderr = rt.intern_key("stderr");
+            Ok(Val::Rec(Rc::new(RefCell::new(vec![
+                (k_status, Val::Int(code)),
+                (k_ok, Val::Bool(ok)),
+                (k_stdout, Val::Str(Rc::from(stdout_s))),
+                (k_stderr, Val::Str(Rc::from(stderr_s))),
+            ]))))
+        }
+        // #105 proc.exit
+        105 => {
+            let code = match args.first() {
+                Some(v) => as_i64(v)? as i32,
+                None => 0,
+            };
+            Err(Sig::Exit(code))
+        }
+        // #106 bytes.new
+        106 => match args.first() {
+            None => Ok(Val::Bytes(Rc::new(RefCell::new(Vec::new())))),
+            Some(Val::Int(n)) => {
+                if *n < 0 {
+                    Err(Sig::Err("bytes.new length must be non-negative".to_string()))
+                } else {
+                    Ok(Val::Bytes(Rc::new(RefCell::new(vec![0u8; *n as usize]))))
+                }
+            }
+            Some(Val::List(l)) => {
+                let items = l.borrow();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(as_byte(item)?);
+                }
+                Ok(Val::Bytes(Rc::new(RefCell::new(out))))
+            }
+            Some(Val::Bytes(b)) => Ok(Val::Bytes(Rc::new(RefCell::new(b.borrow().clone())))),
+            Some(Val::Str(s)) => Ok(Val::Bytes(Rc::new(RefCell::new(s.as_bytes().to_vec())))),
+            _ => Err(Sig::Err(
+                "bytes.new expects an int length, list of bytes, str, or bytes".to_string(),
+            )),
+        },
+        // #107 bytes.from_str
+        107 => Ok(Val::Bytes(Rc::new(RefCell::new(
+            as_str(args.first())?.as_bytes().to_vec(),
+        )))),
+        // #108 bytes.to_str
+        108 => match args.first() {
+            Some(Val::Bytes(b)) => String::from_utf8(b.borrow().clone())
+                .map(|s| Val::Str(Rc::from(s)))
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e.to_string())))),
+            Some(Val::Str(s)) => Ok(Val::Str(Rc::clone(s))),
+            _ => Err(Sig::Err("bytes.to_str expects bytes".to_string())),
+        },
+        // #109 bytes.b64_enc
+        109 => match args.first() {
+            Some(Val::Bytes(b)) => Ok(Val::Str(Rc::from(b64_encode(&b.borrow())))),
+            Some(Val::Str(s)) => Ok(Val::Str(Rc::from(b64_encode(s.as_bytes())))),
+            _ => Err(Sig::Err("bytes.b64_enc expects bytes or str".to_string())),
+        },
+        // #110 bytes.b64_dec
+        110 => b64_decode(as_str(args.first())?)
+            .map(|raw| Val::Bytes(Rc::new(RefCell::new(raw))))
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e)))),
+        // #111 bytes.hex_enc
+        111 => match args.first() {
+            Some(Val::Bytes(b)) => Ok(Val::Str(Rc::from(hex_encode(&b.borrow())))),
+            Some(Val::Str(s)) => Ok(Val::Str(Rc::from(hex_encode(s.as_bytes())))),
+            _ => Err(Sig::Err("bytes.hex_enc expects bytes or str".to_string())),
+        },
+        // #112 bytes.hex_dec
+        112 => hex_decode(as_str(args.first())?)
+            .map(|raw| Val::Bytes(Rc::new(RefCell::new(raw))))
+            .map_err(|e| Sig::Throw(Val::Str(Rc::from(e)))),
         _ => Err(Sig::Err(format!("unimplemented intrinsic #{id}"))),
     }
 }
@@ -2482,6 +3169,11 @@ fn http_status_reason(code: i64) -> &'static str {
 }
 
 fn dump_json(val: &Val, rt: &Rt) -> String {
+    let mut seen: Vec<usize> = Vec::new();
+    dump_json_inner(val, rt, &mut seen)
+}
+
+fn dump_json_inner(val: &Val, rt: &Rt, seen: &mut Vec<usize>) -> String {
     match val {
         Val::None => "null".to_string(),
         Val::Bool(b) => b.to_string(),
@@ -2494,22 +3186,47 @@ fn dump_json(val: &Val, rt: &Rt) -> String {
             }
         }
         Val::Str(s) => escape_json_str(s),
+        Val::Bytes(b) => {
+            let parts: Vec<String> = b.borrow().iter().map(|x| x.to_string()).collect();
+            format!("[{}]", parts.join(","))
+        }
         Val::List(l) => {
-            let parts: Vec<String> = l.borrow().iter().map(|v| dump_json(v, rt)).collect();
+            let ptr = Rc::as_ptr(l) as usize;
+            if seen.contains(&ptr) {
+                return "null".to_string();
+            }
+            seen.push(ptr);
+            let parts: Vec<String> = l
+                .borrow()
+                .iter()
+                .map(|v| dump_json_inner(v, rt, seen))
+                .collect();
+            seen.pop();
             format!("[{}]", parts.join(","))
         }
         Val::Rec(r) => {
+            let ptr = Rc::as_ptr(r) as usize;
+            if seen.contains(&ptr) {
+                return "null".to_string();
+            }
+            seen.push(ptr);
             let parts: Vec<String> = r
                 .borrow()
                 .iter()
                 .map(|(k, v)| {
                     let kn = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
-                    format!("{}:{}", escape_json_str(kn), dump_json(v, rt))
+                    format!("{}:{}", escape_json_str(kn), dump_json_inner(v, rt, seen))
                 })
                 .collect();
+            seen.pop();
             format!("{{{}}}", parts.join(","))
         }
         Val::Dict(d) => {
+            let ptr = Rc::as_ptr(d) as usize;
+            if seen.contains(&ptr) {
+                return "null".to_string();
+            }
+            seen.push(ptr);
             let parts: Vec<String> = d
                 .borrow()
                 .iter()
@@ -2517,10 +3234,11 @@ fn dump_json(val: &Val, rt: &Rt) -> String {
                     format!(
                         "{}:{}",
                         escape_json_str(&k.format_rt(rt)),
-                        dump_json(v, rt)
+                        dump_json_inner(v, rt, seen)
                     )
                 })
                 .collect();
+            seen.pop();
             format!("{{{}}}", parts.join(","))
         }
         other => escape_json_str(&other.format_rt(rt)),
@@ -2549,6 +3267,7 @@ fn parse_json(src: &str, rt: &mut Rt) -> Result<Val, String> {
     let mut p = JsonParser {
         bytes: src.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_val(rt)?;
     p.skip_ws();
@@ -2561,6 +3280,7 @@ fn parse_json(src: &str, rt: &mut Rt) -> Result<Val, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -2591,11 +3311,16 @@ impl<'a> JsonParser<'a> {
             }
             b'"' => self.parse_str().map(|s| Val::Str(Rc::from(s))),
             b'[' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting depth exceeded".to_string());
+                }
+                self.depth += 1;
                 self.pos += 1;
                 let mut items = Vec::new();
                 self.skip_ws();
                 if self.bytes.get(self.pos) == Some(&b']') {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Val::List(Rc::new(RefCell::new(items))));
                 }
                 loop {
@@ -2610,14 +3335,20 @@ impl<'a> JsonParser<'a> {
                         _ => return Err("expected ',' or ']' in JSON array".to_string()),
                     }
                 }
+                self.depth -= 1;
                 Ok(Val::List(Rc::new(RefCell::new(items))))
             }
             b'{' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting depth exceeded".to_string());
+                }
+                self.depth += 1;
                 self.pos += 1;
                 let mut fields = Vec::new();
                 self.skip_ws();
                 if self.bytes.get(self.pos) == Some(&b'}') {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Val::Rec(Rc::new(RefCell::new(fields))));
                 }
                 loop {
@@ -2641,6 +3372,7 @@ impl<'a> JsonParser<'a> {
                         _ => return Err("expected ',' or '}' in JSON object".to_string()),
                     }
                 }
+                self.depth -= 1;
                 Ok(Val::Rec(Rc::new(RefCell::new(fields))))
             }
             b'-' | b'0'..=b'9' => {
@@ -2743,6 +3475,7 @@ enum SendVal {
     Int(i64),
     Float(f64),
     Str(String),
+    Bytes(Vec<u8>),
     List(Vec<SendVal>),
     Rec(Vec<(String, SendVal)>),
     Dict(Vec<(SendVal, SendVal)>),
@@ -2755,27 +3488,52 @@ enum SendSig {
     Throw(SendVal),
     Err(String),
     Cancelled,
+    Exit(i32),
 }
 
 fn to_send_val(rt: &Rt, v: &Val) -> Option<SendVal> {
+    let mut seen: Vec<usize> = Vec::new();
+    to_send_val_inner(rt, v, &mut seen)
+}
+
+fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal> {
+    if seen.len() >= MAX_STRUCT_DEPTH {
+        return None;
+    }
     Some(match v {
         Val::None => SendVal::None,
         Val::Bool(b) => SendVal::Bool(*b),
         Val::Int(i) => SendVal::Int(*i),
         Val::Float(f) => SendVal::Float(*f),
         Val::Str(s) => SendVal::Str(s.to_string()),
+        Val::Bytes(b) => SendVal::Bytes(b.borrow().clone()),
         Val::Range(a, b) => SendVal::Range(*a, *b),
         Val::FnRef(id) => SendVal::FnRef(*id),
         Val::TypeRef(tid) => SendVal::TypeRef(*tid),
         Val::List(l) => {
+            let ptr = Rc::as_ptr(l) as usize;
+            if seen.contains(&ptr) {
+                return None;
+            }
+            seen.push(ptr);
             let items = l.borrow();
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
-                out.push(to_send_val(rt, item)?);
+                let Some(sv) = to_send_val_inner(rt, item, seen) else {
+                    seen.pop();
+                    return None;
+                };
+                out.push(sv);
             }
+            seen.pop();
             SendVal::List(out)
         }
         Val::Rec(r) => {
+            let ptr = Rc::as_ptr(r) as usize;
+            if seen.contains(&ptr) {
+                return None;
+            }
+            seen.push(ptr);
             let fields = r.borrow();
             let mut out = Vec::with_capacity(fields.len());
             for (kid, val) in fields.iter() {
@@ -2784,16 +3542,34 @@ fn to_send_val(rt: &Rt, v: &Val) -> Option<SendVal> {
                     .get(*kid as usize)
                     .cloned()
                     .unwrap_or_else(|| format!("k{kid}"));
-                out.push((kname, to_send_val(rt, val)?));
+                let Some(sv) = to_send_val_inner(rt, val, seen) else {
+                    seen.pop();
+                    return None;
+                };
+                out.push((kname, sv));
             }
+            seen.pop();
             SendVal::Rec(out)
         }
         Val::Dict(d) => {
+            let ptr = Rc::as_ptr(d) as usize;
+            if seen.contains(&ptr) {
+                return None;
+            }
+            seen.push(ptr);
             let borrow = d.borrow();
             let mut out = Vec::with_capacity(borrow.len());
             for (k, val) in borrow.iter() {
-                out.push((to_send_val(rt, k)?, to_send_val(rt, val)?));
+                let (Some(sk), Some(sv)) = (
+                    to_send_val_inner(rt, k, seen),
+                    to_send_val_inner(rt, val, seen),
+                ) else {
+                    seen.pop();
+                    return None;
+                };
+                out.push((sk, sv));
             }
+            seen.pop();
             SendVal::Dict(out)
         }
         Val::Closure(_) => return None,
@@ -2807,6 +3583,7 @@ fn from_send_val(rt: &mut Rt, sv: SendVal) -> Val {
         SendVal::Int(i) => Val::Int(i),
         SendVal::Float(f) => Val::Float(f),
         SendVal::Str(s) => Val::Str(Rc::from(s)),
+        SendVal::Bytes(b) => Val::Bytes(Rc::new(RefCell::new(b))),
         SendVal::Range(a, b) => Val::Range(a, b),
         SendVal::FnRef(id) => Val::FnRef(id),
         SendVal::TypeRef(tid) => Val::TypeRef(tid),
@@ -2843,6 +3620,7 @@ fn to_send_sig(rt: &Rt, sig: Sig) -> SendSig {
         ),
         Sig::Err(e) => SendSig::Err(e),
         Sig::Cancelled => SendSig::Cancelled,
+        Sig::Exit(c) => SendSig::Exit(c),
         Sig::Ret(v) => SendSig::Throw(
             to_send_val(rt, &v).unwrap_or_else(|| SendVal::Str(v.format_rt(rt))),
         ),
@@ -2855,6 +3633,7 @@ fn from_send_sig(rt: &mut Rt, sig: SendSig) -> Sig {
         SendSig::Throw(sv) => Sig::Throw(from_send_val(rt, sv)),
         SendSig::Err(e) => Sig::Err(e),
         SendSig::Cancelled => Sig::Cancelled,
+        SendSig::Exit(c) => Sig::Exit(c),
     }
 }
 
@@ -2885,6 +3664,7 @@ struct HttpFetchResp {
     status: i64,
     headers: Vec<(String, String)>,
     body: String,
+    body_bytes: Vec<u8>,
 }
 
 enum HttpFetchErr {
@@ -2898,6 +3678,7 @@ impl Rt {
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut body: Option<Vec<u8>> = None;
         let mut auto_json_ct = false;
+        let mut auto_bin_ct = false;
         let mut timeout_ms: u64 = 10_000;
 
         if let Some(opt_val) = opts {
@@ -2947,6 +3728,10 @@ impl Rt {
                 match bval {
                     Val::None => {}
                     Val::Str(s) => body = Some(s.as_bytes().to_vec()),
+                    Val::Bytes(b) => {
+                        body = Some(b.borrow().clone());
+                        auto_bin_ct = true;
+                    }
                     other => {
                         body = Some(dump_json(&other, self).into_bytes());
                         auto_json_ct = true;
@@ -2955,12 +3740,18 @@ impl Rt {
             }
         }
 
-        if auto_json_ct
-            && !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         {
-            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            if auto_json_ct {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            } else if auto_bin_ct {
+                headers.push((
+                    "Content-Type".to_string(),
+                    "application/octet-stream".to_string(),
+                ));
+            }
         }
 
         let req = HttpFetchReq {
@@ -2992,6 +3783,7 @@ impl Rt {
         let k_ok = self.intern_key("ok");
         let k_headers = self.intern_key("headers");
         let k_body = self.intern_key("body");
+        let k_bytes = self.intern_key("bytes");
         let k_json = self.intern_key("json");
 
         Ok(Val::Rec(Rc::new(RefCell::new(vec![
@@ -2999,6 +3791,7 @@ impl Rt {
             (k_ok, Val::Bool((200..300).contains(&resp.status))),
             (k_headers, Val::Dict(Rc::new(RefCell::new(hdr_dict)))),
             (k_body, Val::Str(Rc::from(resp.body))),
+            (k_bytes, Val::Bytes(Rc::new(RefCell::new(resp.body_bytes)))),
             (k_json, parsed_json),
         ]))))
     }
@@ -3183,7 +3976,14 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
                     "http.fetch unexpected EOF before headers".to_string(),
                 ));
             }
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > MAX_HTTP_HEADER_BYTES {
+                    return Err(HttpFetchErr::Failed(
+                        "http.fetch response headers exceed limit".to_string(),
+                    ));
+                }
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -3230,7 +4030,14 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
     let body_bytes = if no_body {
         Vec::new()
     } else if let Some(cl) = content_length {
-        let total = body_start + cl;
+        if cl > MAX_HTTP_BODY_BYTES {
+            return Err(HttpFetchErr::Failed(
+                "http.fetch response body exceeds limit".to_string(),
+            ));
+        }
+        let total = body_start.checked_add(cl).ok_or_else(|| {
+            HttpFetchErr::Failed("http.fetch Content-Length overflow".to_string())
+        })?;
         while buf.len() < total {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(HttpFetchErr::Cancelled);
@@ -3247,7 +4054,14 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
             let _ = stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
             match stream.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len().saturating_sub(body_start) > MAX_HTTP_BODY_BYTES {
+                        return Err(HttpFetchErr::Failed(
+                            "http.fetch response body exceeds limit".to_string(),
+                        ));
+                    }
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -3283,7 +4097,14 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
             let _ = stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
             match stream.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len().saturating_sub(body_start) > MAX_HTTP_BODY_BYTES {
+                        return Err(HttpFetchErr::Failed(
+                            "http.fetch response body exceeds limit".to_string(),
+                        ));
+                    }
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -3304,10 +4125,144 @@ fn http_fetch_raw(req: &HttpFetchReq, cancel: Option<&AtomicBool>) -> Result<Htt
         }
     };
 
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok(HttpFetchResp {
         status,
         headers,
-        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        body,
+        body_bytes,
     })
+}
+
+// =============================================================================
+// Zero-Dependency Bytes, Base64 (RFC 4648), and Hex Helpers
+// =============================================================================
+
+#[inline]
+fn as_byte(v: &Val) -> Result<u8, Sig> {
+    match v {
+        Val::Int(i) if (0..=255).contains(i) => Ok(*i as u8),
+        Val::Int(i) => Err(Sig::Err(format!("byte value {i} out of range 0..=255"))),
+        _ => Err(Sig::Err("expected integer byte 0..=255".to_string())),
+    }
+}
+
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHA[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_ALPHA[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHA[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHA[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (ci, chunk) in clean.chunks(4).enumerate() {
+        let is_last = (ci + 1) * 4 == clean.len();
+        let v0 = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v1 = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("invalid base64 padding".to_string());
+        }
+        if pad2 && !pad3 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let v2 = if pad2 {
+            0
+        } else {
+            b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        let v3 = if pad3 {
+            0
+        } else {
+            b64_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        let triple = ((v0 as u32) << 18) | ((v1 as u32) << 12) | ((v2 as u32) << 6) | (v3 as u32);
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input {
+        out.push(HEX_CHARS[(b >> 4) as usize] as char);
+        out.push(HEX_CHARS[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 2 != 0 {
+        return Err("invalid hex string length (must be even)".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.chunks(2) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
