@@ -1367,6 +1367,14 @@ impl<'a> Emitter<'a> {
             }
 
             Node::Call { target, args } => {
+                // Re-sugar `pop(xs)` -> `xs.pop()` (lossless with compiler.rs #100 sugar)
+                if matches!(target.as_ref(), Node::FnRef(100))
+                    && args.len() == 1
+                    && is_simple_inline_expr(&args[0])
+                {
+                    let os = self.format_expr(&args[0], PREC_POSTFIX);
+                    return (PREC_POSTFIX, format!("{os}.pop()"));
+                }
                 // Re-sugar idiomatic pipes `xs | find it.id == id` for collection/string intrinsics
                 if let Some(piped) = self.try_format_pipe(target, args) {
                     return (PREC_PIPE, piped);

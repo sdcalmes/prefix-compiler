@@ -3522,7 +3522,7 @@ fn gen_collections_chars(rng: &mut Rng) -> Sample {
                 "Write `fn {fname} {p_text}` that splits `{p_text}` with `str.lines`, trims each line, keeps lines with `len it >= {min_len}` that do not start with `\"{pfx}\"`, and returns the count."
             );
             let dsl = format!(
-                "fn {fname} {p_text}\n  lines = {p_text} | str.lines | map trim it | keep len it >= {min_len} and not (it | starts \"{pfx}\")\n  len lines\n"
+                "fn {fname} {p_text}\n  lines = {p_text} | str.lines | map (trim it) | keep len it >= {min_len} and not (it | starts \"{pfx}\")\n  len lines\n"
             );
             let driver = format!(
                 "raw = \"{pfx} header\\n{l1}\\n\\n  {l2}  \\n{pfx} note\\n{l3}\"\nout {fname} raw\n"
@@ -4692,7 +4692,7 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
             let dsl = format!(
                 "fn {fname} text\n\
                  \x20\x20rx = re.compile \"\\\\d+\"\n\
-                 \x20\x20re.find_all rx text | map int it.text\n"
+                 \x20\x20re.find_all rx text | map (int it.text)\n"
             );
             let driver = format!("out ({fname} \"{tag}={a}, next={b}, last={c}\")\n");
             Sample {

@@ -4,9 +4,12 @@
 //! `VocabMask` of legal next tokens given the current operand expectation and live
 //! `(param_arity, local_depth, loop_depth, in_fn)` bounds.
 
+use std::collections::HashMap;
 use std::fmt;
 
-use crate::intrinsics::{BUILTIN_TYPES, FIRST_USER_FN_ID, FIRST_USER_TYPE_ID, STD_INTRINSICS};
+use crate::intrinsics::{
+    BUILTIN_TYPES, FIRST_USER_FN_ID, FIRST_USER_TYPE_ID, STD_INTRINSICS, std_intrinsic_arity,
+};
 use crate::ir::{CompiledModule, NumFlag, SidecarTables, Token};
 use crate::opcode::Opcode;
 use crate::vocab::{
@@ -79,17 +82,24 @@ impl std::error::Error for DecodeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArityKind {
-    DefParams,
+    DefParams { fn_id: Option<u16> },
     FnParams,
     TypeFields,
     SeqItems,
-    CallArgs,
+    CallArgs { target_fn: Option<u16> },
     MatchArms,
     ListItems,
     RecPairs,
     DictPairs,
     StrCatParts,
     NumChunks { is_float: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtTarget {
+    None,
+    DefFn,
+    CallTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,11 +117,13 @@ enum StackItem {
     // Token expectations
     TopLevelDecl,
     Expr,
+    CallTarget,
     LocalRef,
     KeyId,
     TypeId,
     UserTypeId,
     UserFnId,
+    DefFnId,
     ExportSym,
     Arity(ArityKind),
     Pattern,
@@ -119,9 +131,23 @@ enum StackItem {
     SmallIntDigit,
     ExpFlag,
     // <EXT> multi-token overflow escape states (`<EXT> <class> <hi> <lo>`)
-    ExtClass(u8),
-    ExtHi { min_id: u16, max_id: u16 },
-    ExtLo { min_lo: u16, max_lo: u16 },
+    ExtClass {
+        classes: u8,
+        target: ExtTarget,
+    },
+    ExtHi {
+        class: u16,
+        min_id: u16,
+        max_id: u16,
+        target: ExtTarget,
+    },
+    ExtLo {
+        class: u16,
+        hi: u16,
+        min_lo: u16,
+        max_lo: u16,
+        target: ExtTarget,
+    },
     // State-transition actions executed automatically when exposed on top of stack
     PushDepth(u8),
     PopDepth(u8),
@@ -130,7 +156,7 @@ enum StackItem {
     RestoreFrame(FrameState),
 }
 
-/// Streaming grammar-constrained prefix AST decoder.
+/// Streaming grammar-constrained and arity-aware prefix AST decoder.
 #[derive(Debug, Clone)]
 pub struct PrefixDecoder {
     bounds: TableBounds,
@@ -141,6 +167,8 @@ pub struct PrefixDecoder {
     pub in_fn: bool,
     pub token_index: usize,
     module_mode: bool,
+    /// Known legal `(min_arity, max_arity)` for declared or pre-registered user functions (`#128+`).
+    fn_arities: HashMap<u16, (u8, u8)>,
 }
 
 impl PrefixDecoder {
@@ -155,6 +183,7 @@ impl PrefixDecoder {
             in_fn: false,
             token_index: 0,
             module_mode: true,
+            fn_arities: HashMap::new(),
         }
     }
 
@@ -169,6 +198,25 @@ impl PrefixDecoder {
             in_fn: false,
             token_index: 0,
             module_mode: false,
+            fn_arities: HashMap::new(),
+        }
+    }
+
+    /// Register a known legal `(min_arity, max_arity)` range for user/sidecar function `#128+`
+    /// (for example forward-declared helpers, `extern fn`, or extended stdlib functions).
+    pub fn register_fn_arity(&mut self, fn_id: u16, min_arity: u8, max_arity: u8) {
+        let lo = min_arity.min(MAX_ARITY);
+        let hi = max_arity.min(MAX_ARITY).max(lo);
+        self.fn_arities.insert(fn_id, (lo, hi));
+    }
+
+    /// Return the known legal `(min_arity, max_arity)` for stdlib intrinsic `#0..#127`
+    /// or a declared/registered user function `#128+`.
+    pub fn known_fn_arity(&self, fn_id: u16) -> Option<(u8, u8)> {
+        if fn_id < FIRST_USER_FN_ID {
+            std_intrinsic_arity(fn_id)
+        } else {
+            self.fn_arities.get(&fn_id).copied()
         }
     }
 
@@ -248,7 +296,7 @@ impl PrefixDecoder {
                 mask.allow_token(Token::Op(Opcode::Type));
                 mask.allow_token(Token::Op(Opcode::Def));
             }
-            StackItem::Expr => {
+            StackItem::Expr | StackItem::CallTarget => {
                 self.allow_expr_tokens(&mut mask);
             }
             StackItem::LocalRef => {
@@ -281,7 +329,7 @@ impl PrefixDecoder {
                     mask.allow(VocabId(META_EXT));
                 }
             }
-            StackItem::UserFnId => {
+            StackItem::UserFnId | StackItem::DefFnId => {
                 mask.allow_range(BASE_USER_FN, self.bounds.num_user_fns.min(MAX_USER_FNS));
                 if self.ext_mask_for(EXT_MASK_FN) != 0 {
                     mask.allow(VocabId(META_EXT));
@@ -306,6 +354,15 @@ impl PrefixDecoder {
                     ArityKind::FnParams => {
                         let room = MAX_LOCALS.saturating_sub(self.local_depth);
                         (0u8, room.min(MAX_ARITY))
+                    }
+                    ArityKind::CallArgs { target_fn } => {
+                        if let Some(id) = target_fn
+                            && let Some((lo, hi)) = self.known_fn_arity(id)
+                        {
+                            (lo, hi.min(MAX_ARITY))
+                        } else {
+                            (0u8, MAX_ARITY)
+                        }
                     }
                     _ => (0u8, MAX_ARITY),
                 };
@@ -345,7 +402,7 @@ impl PrefixDecoder {
                 mask.allow(VocabId(META_EXP_POS));
                 mask.allow(VocabId(META_EXP_NEG));
             }
-            StackItem::ExtClass(classes) => {
+            StackItem::ExtClass { classes, .. } => {
                 if (classes & EXT_MASK_FN) != 0 {
                     mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_FN));
                 }
@@ -359,14 +416,14 @@ impl PrefixDecoder {
                     mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_TYPE));
                 }
             }
-            StackItem::ExtHi { min_id, max_id } => {
+            StackItem::ExtHi { min_id, max_id, .. } => {
                 let min_hi = min_id / 1000;
                 let max_hi = max_id / 1000;
                 if min_hi <= max_hi {
                     mask.allow_range(BASE_SMALL_INT + min_hi, max_hi - min_hi + 1);
                 }
             }
-            StackItem::ExtLo { min_lo, max_lo } => {
+            StackItem::ExtLo { min_lo, max_lo, .. } => {
                 if min_lo <= max_lo {
                     mask.allow_range(BASE_SMALL_INT + min_lo, max_lo - min_lo + 1);
                 }
@@ -426,6 +483,26 @@ impl PrefixDecoder {
         }
     }
 
+    fn stamp_ext_fn_target(&mut self, target: ExtTarget, fn_id: u16) {
+        match target {
+            ExtTarget::DefFn => {
+                if let Some(StackItem::Arity(ArityKind::DefParams { fn_id: slot })) =
+                    self.stack.last_mut()
+                {
+                    *slot = Some(fn_id);
+                }
+            }
+            ExtTarget::CallTarget => {
+                if let Some(StackItem::Arity(ArityKind::CallArgs { target_fn })) =
+                    self.stack.last_mut()
+                {
+                    *target_fn = Some(fn_id);
+                }
+            }
+            ExtTarget::None => {}
+        }
+    }
+
     /// Feed a single token into the decoder, checking it against `allowed_mask()` and advancing state.
     pub fn feed(&mut self, tok: Token) -> Result<(), DecodeError> {
         let mask = self.allowed_mask();
@@ -471,42 +548,91 @@ impl PrefixDecoder {
                     self.stack.push(StackItem::UserTypeId);
                 }
                 Token::Op(Opcode::Def) => {
-                    self.stack.push(StackItem::Arity(ArityKind::DefParams));
-                    self.stack.push(StackItem::UserFnId);
+                    self.stack
+                        .push(StackItem::Arity(ArityKind::DefParams { fn_id: None }));
+                    self.stack.push(StackItem::DefFnId);
                 }
                 _ => unreachable!("mask guarantees top-level opcode"),
             },
             StackItem::Expr => {
                 if matches!(tok, Token::Ext(_)) {
                     let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE);
-                    self.stack.push(StackItem::ExtClass(classes));
+                    self.stack.push(StackItem::ExtClass {
+                        classes,
+                        target: ExtTarget::None,
+                    });
+                } else {
+                    self.advance_expr(tok);
+                }
+            }
+            StackItem::CallTarget => {
+                if let Token::Fn(fn_id) = tok {
+                    self.stamp_ext_fn_target(ExtTarget::CallTarget, fn_id);
+                } else if matches!(tok, Token::Ext(_)) {
+                    let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE);
+                    self.stack.push(StackItem::ExtClass {
+                        classes,
+                        target: ExtTarget::CallTarget,
+                    });
                 } else {
                     self.advance_expr(tok);
                 }
             }
             StackItem::KeyId => {
                 if matches!(tok, Token::Ext(_)) {
-                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_KEY)));
+                    self.stack.push(StackItem::ExtClass {
+                        classes: self.ext_mask_for(EXT_MASK_KEY),
+                        target: ExtTarget::None,
+                    });
                 }
             }
             StackItem::TypeId | StackItem::UserTypeId => {
                 if matches!(tok, Token::Ext(_)) {
-                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_TYPE)));
+                    self.stack.push(StackItem::ExtClass {
+                        classes: self.ext_mask_for(EXT_MASK_TYPE),
+                        target: ExtTarget::None,
+                    });
                 }
             }
             StackItem::UserFnId => {
                 if matches!(tok, Token::Ext(_)) {
-                    self.stack.push(StackItem::ExtClass(self.ext_mask_for(EXT_MASK_FN)));
+                    self.stack.push(StackItem::ExtClass {
+                        classes: self.ext_mask_for(EXT_MASK_FN),
+                        target: ExtTarget::None,
+                    });
+                }
+            }
+            StackItem::DefFnId => {
+                if let Token::Fn(fn_id) = tok {
+                    self.stamp_ext_fn_target(ExtTarget::DefFn, fn_id);
+                } else if matches!(tok, Token::Ext(_)) {
+                    self.stack.push(StackItem::ExtClass {
+                        classes: self.ext_mask_for(EXT_MASK_FN),
+                        target: ExtTarget::DefFn,
+                    });
                 }
             }
             StackItem::ExportSym => {
                 if matches!(tok, Token::Ext(_)) {
                     let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_TYPE);
-                    self.stack.push(StackItem::ExtClass(classes));
+                    self.stack.push(StackItem::ExtClass {
+                        classes,
+                        target: ExtTarget::None,
+                    });
                 }
             }
-            StackItem::LocalRef | StackItem::SmallIntDigit | StackItem::ExtLo { .. } => {}
-            StackItem::ExtClass(_) => {
+            StackItem::LocalRef | StackItem::SmallIntDigit => {}
+            StackItem::ExtLo {
+                class, hi, target, ..
+            } => {
+                if class == EXT_CLASS_FN
+                    && let Token::SmallInt(lo) = tok
+                {
+                    let full_id = hi.saturating_mul(1000).saturating_add(lo);
+                    self.stamp_ext_fn_target(target, full_id);
+                }
+            }
+            StackItem::ExtClass { target, .. } => {
                 let Token::SmallInt(class) = tok else {
                     unreachable!("mask guarantees SmallInt class after <EXT>");
                 };
@@ -524,9 +650,19 @@ impl PrefixDecoder {
                     ),
                     _ => unreachable!("mask guarantees valid EXT class"),
                 };
-                self.stack.push(StackItem::ExtHi { min_id, max_id });
+                self.stack.push(StackItem::ExtHi {
+                    class,
+                    min_id,
+                    max_id,
+                    target,
+                });
             }
-            StackItem::ExtHi { min_id, max_id } => {
+            StackItem::ExtHi {
+                class,
+                min_id,
+                max_id,
+                target,
+            } => {
                 let Token::SmallInt(hi) = tok else {
                     unreachable!("mask guarantees SmallInt hi in <EXT>");
                 };
@@ -540,7 +676,13 @@ impl PrefixDecoder {
                 } else {
                     999
                 };
-                self.stack.push(StackItem::ExtLo { min_lo, max_lo });
+                self.stack.push(StackItem::ExtLo {
+                    class,
+                    hi,
+                    min_lo,
+                    max_lo,
+                    target,
+                });
             }
             StackItem::ExpFlag => {
                 self.stack.push(StackItem::SmallIntDigit);
@@ -558,7 +700,10 @@ impl PrefixDecoder {
                     self.stack.push(StackItem::NumFlag);
                 } else if matches!(tok, Token::Ext(_)) {
                     let classes = self.ext_mask_for(EXT_MASK_STR | EXT_MASK_TYPE);
-                    self.stack.push(StackItem::ExtClass(classes));
+                    self.stack.push(StackItem::ExtClass {
+                        classes,
+                        target: ExtTarget::None,
+                    });
                 }
             }
             StackItem::Arity(kind) => {
@@ -566,7 +711,10 @@ impl PrefixDecoder {
                     unreachable!("mask guarantees Arity token");
                 };
                 match kind {
-                    ArityKind::DefParams => {
+                    ArityKind::DefParams { fn_id } => {
+                        if let Some(id) = fn_id {
+                            self.fn_arities.insert(id, (n, n));
+                        }
                         let saved = FrameState::Saved {
                             param_arity: self.param_arity,
                             local_depth: self.local_depth,
@@ -601,7 +749,7 @@ impl PrefixDecoder {
                         }
                     }
                     ArityKind::SeqItems
-                    | ArityKind::CallArgs
+                    | ArityKind::CallArgs { .. }
                     | ArityKind::ListItems
                     | ArityKind::StrCatParts => {
                         for _ in 0..n {
@@ -701,8 +849,9 @@ impl PrefixDecoder {
             }
             // <CALL> target <ARITY:n> args..
             Opcode::Call => {
-                self.stack.push(StackItem::Arity(ArityKind::CallArgs));
-                self.stack.push(StackItem::Expr);
+                self.stack
+                    .push(StackItem::Arity(ArityKind::CallArgs { target_fn: None }));
+                self.stack.push(StackItem::CallTarget);
             }
             // <MATCH> val <ARITY:n> (pat body)*n
             Opcode::Match => {

@@ -1496,7 +1496,7 @@ fn main
   out index "prefix-compiler" "comp"
   out clamp 150 0 100
   out sqrt 16
-  out [1 2 3] | rev | map str it | join ","
+  out [1 2 3] | rev | map (str it) | join ","
   m = merge {a: 1 b: 2} {b: 20 c: 30}
   out m.b
   out m.c
@@ -2956,7 +2956,7 @@ fn main
   acc = []
   for x in s
     acc.push x
-  out (acc | map str it | join ",")
+  out (acc | map (str it) | join ",")
 
   # Set algebra: union, inter, diff (non-mutating)
   a = set ["x" "y" "z"]
@@ -2998,8 +2998,8 @@ fn main
     fn -> set.union (set [1 2]) (set [2 3]),
     fn -> set.inter (set [2 3 4]) (set [3 4 5])
   ]
-  out (res[0] | sort | map str it | join ",")
-  out (res[1] | sort | map str it | join ",")
+  out (res[0] | sort | map (str it) | join ",")
+  out (res[1] | sort | map (str it) | join ",")
 "#;
 
     let expected = vec![
