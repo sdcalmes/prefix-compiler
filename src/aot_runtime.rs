@@ -909,6 +909,7 @@ struct WorkerRtCfg {
     keys: Vec<String>,
     raw_types: &'static [(&'static str, &'static [(u16, u16)])],
     user_dispatch: fn(&mut Rt, u16, &[Val]) -> Res,
+    const_cache: Vec<Option<SendVal>>,
 }
 
 struct Rt {
@@ -929,6 +930,8 @@ struct Rt {
     pending_http_bytes: Option<Vec<u8>>,
     pending_http_headers: Option<Vec<(String, String)>>,
     pending_http_query: Option<String>,
+    const_cache: Vec<Option<Val>>,
+    const_initializing: Vec<bool>,
 }
 
 impl Rt {
@@ -968,15 +971,28 @@ impl Rt {
             pending_http_bytes: None,
             pending_http_headers: None,
             pending_http_query: None,
+            const_cache: Vec::new(),
+            const_initializing: Vec::new(),
         }
     }
 
+    fn init_const_slots(&mut self, count: usize) {
+        self.const_cache.resize(count, None);
+        self.const_initializing.resize(count, false);
+    }
+
     fn worker_cfg(&self) -> WorkerRtCfg {
+        let const_cache = self
+            .const_cache
+            .iter()
+            .map(|opt| opt.as_ref().and_then(|v| to_send_val(self, v)))
+            .collect();
         WorkerRtCfg {
             raw_strs: self.raw_strs,
             keys: self.keys.clone(),
             raw_types: self.raw_types,
             user_dispatch: self.user_dispatch,
+            const_cache,
         }
     }
 
@@ -985,7 +1001,8 @@ impl Rt {
         for (i, k) in cfg.keys.iter().enumerate() {
             key_index.insert(k.clone(), i as u16);
         }
-        Self {
+        let num_consts = cfg.const_cache.len();
+        let mut rt = Self {
             raw_strs: cfg.raw_strs,
             raw_types: cfg.raw_types,
             strs: cfg.raw_strs.iter().map(|&s| Rc::from(s)).collect(),
@@ -1010,7 +1027,16 @@ impl Rt {
             pending_http_bytes: None,
             pending_http_headers: None,
             pending_http_query: None,
+            const_cache: vec![None; num_consts],
+            const_initializing: vec![false; num_consts],
+        };
+        for (i, opt) in cfg.const_cache.into_iter().enumerate() {
+            if let Some(sv) = opt {
+                let v = from_send_val(&mut rt, sv);
+                rt.const_cache[i] = Some(v);
+            }
         }
+        rt
     }
 
     #[inline]
@@ -1283,6 +1309,31 @@ impl Rt {
         Ok(self.make_http_err(404, "not found"))
     }
 
+    fn matched_route_expects_json_body(&self, method: &str, req_path: &str) -> bool {
+        for route in &self.routes {
+            if !route.method.eq_ignore_ascii_case(method) {
+                continue;
+            }
+            let Some(raw_params) = match_route_path(&route.path, req_path) else {
+                continue;
+            };
+            if let Some(tid) = route.schema_type
+                && tid >= FIRST_USER_TYPE_ID
+                && let Some(schema) = self.types.get((tid - FIRST_USER_TYPE_ID) as usize)
+            {
+                let path_param_names: HashSet<&str> =
+                    raw_params.iter().map(|(k, _, _)| k.as_str()).collect();
+                return schema.fields.iter().any(|(k, _)| {
+                    self.keys
+                        .get(*k as usize)
+                        .is_none_or(|name| !path_param_names.contains(name.as_str()))
+                });
+            }
+            return false;
+        }
+        false
+    }
+
     fn format_http_response(&self, val: &Val) -> HttpReply {
         let mut extra_headers: Vec<(String, String)> = Vec::new();
         if let Val::Rec(r) = val {
@@ -1410,12 +1461,10 @@ impl Rt {
 
         for job in job_rx {
             let mut parse_err: Option<String> = None;
-            let is_binary_ct = job
-                .content_type
-                .as_deref()
-                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
+            let should_parse_json = is_json_content_type(job.content_type.as_deref())
+                || self.matched_route_expects_json_body(&job.method, &job.path);
             let json_body = match job.raw_bytes {
-                Some(ref raw) if !raw.is_empty() && !is_binary_ct => match std::str::from_utf8(raw)
+                Some(ref raw) if !raw.is_empty() && should_parse_json => match std::str::from_utf8(raw)
                 {
                     Ok(s) if !s.trim().is_empty() => match parse_json(s, self) {
                         Ok(v) => Some(v),
@@ -1425,7 +1474,10 @@ impl Rt {
                         }
                     },
                     Ok(_) => None,
-                    Err(_) => None,
+                    Err(_) => {
+                        parse_err = Some("invalid JSON body: invalid UTF-8".to_string());
+                        None
+                    }
                 },
                 _ => None,
             };
@@ -4264,6 +4316,19 @@ fn rt_intrinsic(rt: &mut Rt, id: u16, args: &[Val]) -> Res {
 // Route Matching & Fast O(N) Zero-Dependency JSON Parser / Serializer
 // =============================================================================
 
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    let Some(ct) = ct else {
+        return false;
+    };
+    let media = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json")
+}
+
 fn match_route_path(
     template: &str,
     actual: &str,
@@ -6001,6 +6066,289 @@ fn rt_ext_intrinsic(rt: &mut Rt, name: &str, args: &[Val]) -> Res {
                 detail = format!("{}: {detail}", m.format_rt(rt));
             }
             return Err(Sig::Throw(Val::Str(Rc::from(detail))));
+        }
+        "bytes.extend" => {
+            let (Some(Val::Bytes(dst)), Some(src)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.extend expects (dst: bytes, src: bytes | str | list<int>)",
+                ))));
+            };
+            match src {
+                Val::Bytes(s) => {
+                    if Rc::ptr_eq(dst, s) {
+                        let mut d = dst.borrow_mut();
+                        let n = d.len();
+                        d.extend_from_within(0..n);
+                    } else {
+                        dst.borrow_mut().extend_from_slice(&s.borrow());
+                    }
+                    return Ok(Val::None);
+                }
+                Val::Str(s) => {
+                    dst.borrow_mut().extend_from_slice(s.as_bytes());
+                    return Ok(Val::None);
+                }
+                Val::List(l) => {
+                    let items = l.borrow();
+                    let mut tmp = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        tmp.push(as_byte(item)?);
+                    }
+                    dst.borrow_mut().extend_from_slice(&tmp);
+                    return Ok(Val::None);
+                }
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "bytes.extend expects src to be bytes, str, or list<int>",
+                    ))));
+                }
+            }
+        }
+        "bytes.index_from" => {
+            let (Some(Val::Bytes(hay)), Some(needle), Some(off_val)) =
+                (args.first(), args.get(1), args.get(2))
+            else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.index_from expects (hay: bytes, needle: bytes | str | int, offset: int)",
+                ))));
+            };
+            let off = as_i64(off_val)?;
+            let start = if off < 0 { 0usize } else { off as usize };
+            match needle {
+                Val::Bytes(sub) => {
+                    if Rc::ptr_eq(hay, sub) {
+                        let h = hay.borrow();
+                        if start > h.len() {
+                            return Ok(Val::None);
+                        }
+                        return Ok(if start == 0 || h.is_empty() {
+                            Val::Int(start as i64)
+                        } else {
+                            Val::None
+                        });
+                    }
+                    let h = hay.borrow();
+                    if start > h.len() {
+                        return Ok(Val::None);
+                    }
+                    let n = sub.borrow();
+                    if n.is_empty() {
+                        return Ok(Val::Int(start as i64));
+                    }
+                    return Ok(h[start..]
+                        .windows(n.len())
+                        .position(|w| w == n.as_slice())
+                        .map(|rel| Val::Int((start + rel) as i64))
+                        .unwrap_or(Val::None));
+                }
+                Val::Str(s) => {
+                    let h = hay.borrow();
+                    if start > h.len() {
+                        return Ok(Val::None);
+                    }
+                    let n = s.as_bytes();
+                    if n.is_empty() {
+                        return Ok(Val::Int(start as i64));
+                    }
+                    return Ok(h[start..]
+                        .windows(n.len())
+                        .position(|w| w == n)
+                        .map(|rel| Val::Int((start + rel) as i64))
+                        .unwrap_or(Val::None));
+                }
+                Val::Int(v) => {
+                    if !(0..=255).contains(v) {
+                        return Ok(Val::None);
+                    }
+                    let h = hay.borrow();
+                    if start >= h.len() {
+                        return Ok(Val::None);
+                    }
+                    return Ok(h[start..]
+                        .iter()
+                        .position(|&b| b == *v as u8)
+                        .map(|rel| Val::Int((start + rel) as i64))
+                        .unwrap_or(Val::None));
+                }
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "bytes.index_from expects needle to be bytes, str, or int",
+                    ))));
+                }
+            }
+        }
+        "bytes.fill" => {
+            let (Some(Val::Bytes(buf)), Some(val)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.fill expects (buf: bytes, val: int)",
+                ))));
+            };
+            let b = as_byte(val)?;
+            buf.borrow_mut().fill(b);
+            return Ok(Val::None);
+        }
+        "bytes.copy_into" => {
+            let (
+                Some(Val::Bytes(dst)),
+                Some(dst_off_v),
+                Some(Val::Bytes(src)),
+                Some(src_off_v),
+                Some(len_v),
+            ) = (
+                args.first(),
+                args.get(1),
+                args.get(2),
+                args.get(3),
+                args.get(4),
+            )
+            else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.copy_into expects (dst: bytes, dst_off: int, src: bytes, src_off: int, len: int)",
+                ))));
+            };
+            let dst_off = as_i64(dst_off_v)?;
+            let src_off = as_i64(src_off_v)?;
+            let count = as_i64(len_v)?;
+            if dst_off < 0 || src_off < 0 || count < 0 {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.copy_into offsets and length must be non-negative",
+                ))));
+            }
+            let doff = dst_off as usize;
+            let soff = src_off as usize;
+            let cnt = count as usize;
+            let Some(dend) = doff.checked_add(cnt) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.copy_into destination range overflow",
+                ))));
+            };
+            let Some(send) = soff.checked_add(cnt) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "bytes.copy_into source range overflow",
+                ))));
+            };
+            if Rc::ptr_eq(dst, src) {
+                let mut d = dst.borrow_mut();
+                if dend > d.len() || send > d.len() {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "bytes.copy_into range out of bounds",
+                    ))));
+                }
+                d.copy_within(soff..send, doff);
+            } else {
+                let mut d = dst.borrow_mut();
+                let s = src.borrow();
+                if dend > d.len() || send > s.len() {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "bytes.copy_into range out of bounds",
+                    ))));
+                }
+                d[doff..dend].copy_from_slice(&s[soff..send]);
+            }
+            return Ok(Val::None);
+        }
+        "bytes.u16_be" | "bytes.u16_le" => {
+            let (Some(Val::Bytes(buf)), Some(off_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name} expects (buf: bytes, off: int)"
+                )))));
+            };
+            let off = as_i64(off_v)?;
+            let b = buf.borrow();
+            if off < 0 || (off as usize).checked_add(2).is_none_or(|e| e > b.len()) {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name}: offset {off} out of bounds for length {}",
+                    b.len()
+                )))));
+            }
+            let i = off as usize;
+            let raw = [b[i], b[i + 1]];
+            let val = if name == "bytes.u16_be" {
+                u16::from_be_bytes(raw)
+            } else {
+                u16::from_le_bytes(raw)
+            };
+            return Ok(Val::Int(val as i64));
+        }
+        "bytes.u32_be" | "bytes.u32_le" => {
+            let (Some(Val::Bytes(buf)), Some(off_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name} expects (buf: bytes, off: int)"
+                )))));
+            };
+            let off = as_i64(off_v)?;
+            let b = buf.borrow();
+            if off < 0 || (off as usize).checked_add(4).is_none_or(|e| e > b.len()) {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name}: offset {off} out of bounds for length {}",
+                    b.len()
+                )))));
+            }
+            let i = off as usize;
+            let raw = [b[i], b[i + 1], b[i + 2], b[i + 3]];
+            let val = if name == "bytes.u32_be" {
+                u32::from_be_bytes(raw)
+            } else {
+                u32::from_le_bytes(raw)
+            };
+            return Ok(Val::Int(val as i64));
+        }
+        "bytes.push_u16_be" | "bytes.push_u16_le" => {
+            let (Some(Val::Bytes(dst)), Some(val_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name} expects (dst: bytes, val: int)"
+                )))));
+            };
+            let v = as_i64(val_v)? as u16;
+            let enc = if name == "bytes.push_u16_be" {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            dst.borrow_mut().extend_from_slice(&enc);
+            return Ok(Val::None);
+        }
+        "bytes.push_u32_be" | "bytes.push_u32_le" => {
+            let (Some(Val::Bytes(dst)), Some(val_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                    "{name} expects (dst: bytes, val: int)"
+                )))));
+            };
+            let v = as_i64(val_v)? as u32;
+            let enc = if name == "bytes.push_u32_be" {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            dst.borrow_mut().extend_from_slice(&enc);
+            return Ok(Val::None);
+        }
+        "list.fill" => {
+            let (Some(n_v), Some(val)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "list.fill expects (n: int, val: any)",
+                ))));
+            };
+            let n = as_i64(n_v)?;
+            if n < 0 {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "list.fill length must be non-negative",
+                ))));
+            }
+            return Ok(Val::List(Rc::new(RefCell::new(vec![
+                val.clone();
+                n as usize
+            ]))));
+        }
+        "ushr" => {
+            let (Some(x_v), Some(s_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "ushr expects (x: int, shift: int)",
+                ))));
+            };
+            let x = as_i64(x_v)?;
+            let shift = as_i64(s_v)?;
+            return Ok(Val::Int(((x as u64).wrapping_shr(shift as u32)) as i64));
         }
         _ => {}
     }

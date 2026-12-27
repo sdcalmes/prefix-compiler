@@ -1,11 +1,13 @@
 //! Verified synthetic dataset generator for fine-tuning Qwen3.5-9B (Path 1: English DSL via mlx-lm,
 //! Path 2: Native 4,120-token Prefix IR with VocabMask).
 //!
-//! Covers 37 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
+//! Covers 41 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
 //! (from-scratch function, multi-function micro-app, multi-file architecture/consumption/refactoring,
 //! bug-fix/code-repair, and refactoring), spanning all 64 core opcodes, #0–#125 standard library
-//! intrinsics, built-in types T:0–T:13 (`bytes`, `set`, `chan`, `atom`), and multi-module linking
-//! (`use` / `pub fn` / `pub type`).
+//! intrinsics, extended stdlib (`bytes.extend`, `bytes.index_from`, `bytes.fill`, `bytes.copy_into`,
+//! endian u16/u32 helpers, `list.fill`, `ushr`), built-in types T:0–T:15, hex/binary/separator
+//! literals, `_` discard binders, module-level `const` / `pub const`, and multi-module linking
+//! (`use` / `pub fn` / `pub type` / `pub const`).
 //!
 //! Every generated example is compiled (via `compile` or `compile_file`), verified with
 //! `verify_module` (520-byte `VocabMask`), deduplicated globally across all splits (zero
@@ -13,7 +15,7 @@
 //! its test driver before being written to disk.
 //!
 //! Usage:
-//!   cargo run --release --example gen_dataset -- --out training/data --count 7400 --seed 42
+//!   cargo run --release --example gen_dataset -- --out training/data --count 8200 --seed 42
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -31,15 +33,15 @@ use prefix_compiler::{Vm, VocabId, compile, compile_file, verify_module};
 pub const SYSTEM_PROMPT: &str = concat!(
     "You are an expert programmer in the v0.1 Prefix DSL (indentation-based English DSL). ",
     "Output ONLY valid v0.1 DSL code with no markdown fences or explanation.\n",
-    "Core rules: indentation blocks (2 spaces); `use mod` / `pub fn` / `pub type` for modules; `fn name p0 p1` for functions; `fn x -> expr` or `fn -> expr` for closures; ",
+    "Core rules: indentation blocks (2 spaces); `use mod` / `const K = expr` / `pub const K = expr` / `pub fn` / `pub type` for modules (module `const` bindings are immutable and evaluated once at startup); `fn name p0 p1` for functions; `fn x -> expr` or `fn -> expr` for closures; ",
     "`x = val` binds/reassigns; `+=` `-=` `*=` mutate; `ret expr` returns early; `if`/`elif`/`else`, `match x` (`pat -> expr`), ",
-    "`for x in iter`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; ",
-    "arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`; string interpolation `\"$a\"` / `\"${a + b}\"`; ",
-    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`), records `{a: 1 b}`, dicts `dict{\"k\": v}`, sets `set()` / `set xs` (`set` type: `set.add`, `set.del`, `set.union`, `set.inter`, `set.diff`), ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
+    "`for x in iter` / `for _ in 0..n`, `while cond`, `break`, `continue`, `try`/`catch e`/`fail`, `defer` (LIFO cleanup); `say raw text` and `out expr`; ",
+    "numbers support hex `0xFF`, binary `0b1010_0101`, and `_` separators `1_000_000`; arithmetic `+ - * / // % ** -` is strictly numeric; bitwise `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`, `ushr x n` (unsigned logical right shift); string interpolation `\"$a\"` / `\"${a + b}\"`; ",
+    "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`, `list.fill n val`), records `{a: 1 b}` (and `{buf: bytes.new 0}`), dicts `dict{\"k\": v}`, sets `set()` / `set xs` (`set` type: `set.add`, `set.del`, `set.union`, `set.inter`, `set.diff`), ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
     "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
     "records/dicts `keys`, `vals`, `copy`, `merge`; ",
     "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`, `url.encode`, `url.decode`; ",
-    "bytes (`bytes` type): `bytes.new`, `bytes.from_str`, `bytes.to_str`, `bytes.b64_enc`, `bytes.b64_dec`, `bytes.hex_enc`, `bytes.hex_dec`; ",
+    "bytes (`bytes` type): `bytes.new`, `bytes.from_str`, `bytes.to_str`, `bytes.b64_enc`, `bytes.b64_dec`, `bytes.hex_enc`, `bytes.hex_dec`, `bytes.extend`, `bytes.index_from`, `bytes.fill`, `bytes.copy_into`, `bytes.u16_be`, `bytes.u32_be`, `bytes.u16_le`, `bytes.u32_le`, `bytes.push_u16_be`, `bytes.push_u32_be`, `bytes.push_u16_le`, `bytes.push_u32_le`; ",
     "crypto: `crypto.sha256`, `crypto.hmac_sha256`, `crypto.random_bytes`, `crypto.eq`; ",
     "fs/cli/proc: `fs.read`, `fs.write`, `fs.read_bytes`, `fs.write_bytes`, `fs.exists`, `fs.list`, `fs.remove`, `fs.mkdir`, `fs.stat`, `io.stdin`, `io.read_line`, `proc.run`, `proc.exit`; ",
     "http routes `get \"/path/:id:int\" req`, `post`/`put`/`patch`/`del`, `http.use fn req next -> ...`, `http.send 200 body [headers]`, `http.err 400 \"msg\"` (`req.method`, `req.headers`, `req.query`, `req.bytes`); ",
@@ -49,7 +51,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "concurrency: `task.all`, `task.race`, `task.timeout ms fn -> ...`, `chan.new`/`chan.send`/`chan.recv`/`chan.close` (`chan` type), `atom.new`/`atom.get`/`atom.set`/`atom.swap` (`atom` type); ",
     "json `json.parse`, `json.dump`; env/time `env.get`, `env.args`, `time.now`, `time.sleep`, `time.fmt`; ",
     "math/conversions `int`, `float`, `str`, `bool`, `type`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `sqrt`, `clamp`, `sin`, `cos`, `atan2`, `log`, `exp`, `rand`.\n",
-    "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type`, keep internal helpers private (`fn`), and import via `use <mod>` + `<mod>.<fn>`."
+    "Multi-file projects: use `# === file: <name>.plang ===` headers to separate files, export cross-module APIs with `pub fn` / `pub type` / `pub const`, keep internal helpers/tables private (`fn` / `const`), and import via `use <mod>` + `<mod>.<sym>`."
 );
 
 struct Sample {
@@ -101,7 +103,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 39;
+const NUM_FAMILIES: usize = 41;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
@@ -143,7 +145,9 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
         35 => gen_hash_set(rng).into(),
         36 => gen_shared_concurrency(rng).into(),
         37 => gen_net_tcp(rng).into(),
-        _ => gen_regex_nfa(rng).into(),
+        38 => gen_regex_nfa(rng).into(),
+        39 => gen_bytes_buffers_endian(rng).into(),
+        _ => gen_module_consts(rng),
     }
 }
 
@@ -2126,7 +2130,7 @@ fn gen_concurrency(rng: &mut Rng) -> Sample {
                 "Write `fn {fname}` that uses `task.race` to race a slow branch (which calls `time.sleep {delay}` and returns `\"{slow_val}\"`) against a fast branch returning `\"{fast_val}\"`."
             );
             let dsl = format!(
-                "fn {fname}\n  task.race [\n    fn ->\n      time.sleep {delay}\n      \"{slow_val}\",\n    fn -> \"{fast_val}\"\n  ]\n"
+                "fn {fname}\n  slow = fn ->\n    time.sleep {delay}\n    \"{slow_val}\"\n  task.race [slow, fn -> \"{fast_val}\"]\n"
             );
             let driver = format!("out {fname}()\n");
             Sample {
@@ -4774,6 +4778,322 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
     }
 }
 
+fn gen_bytes_buffers_endian(rng: &mut Rng) -> Sample {
+    match rng.range(0, 3) {
+        0 => {
+            let fname = *rng.pick(&[
+                "roundtrip_frame",
+                "pack_unpack_hdr",
+                "encode_decode_pkt",
+                "binary_frame",
+                "codec_header",
+            ]);
+            let magic = rng.range(0xA000, 0xFFEF) as u16;
+            let seq = rng.range(100_000, 9_999_999) as u32;
+            let tag_le = rng.range(0x1000, 0xFFFE) as u16;
+            let crc_le = rng.range(0x0101_0000, 0x7FFF_FFFF) as u32;
+            let pad_n = rng.range(1, 5);
+            let pad_b = *rng.pick(&[0x00u8, 0x55, 0xAA, 0xFF]);
+            let payload = format!(
+                "{}_{}",
+                *rng.pick(&["img", "pkt", "msg", "blk", "chunk", "hdr"]),
+                rng.range(10, 999)
+            );
+            let prompt = format!(
+                "Write `fn {fname} payload` that builds a binary frame in a `bytes` buffer using hex literals and endian helpers: push big-endian u16 `0x{magic:04X}`, big-endian u32 `{seq}`, little-endian u16 `0x{tag_le:04X}`, little-endian u32 `0x{crc_le:08X}`, extend in-place with `payload` (`bytes.extend`), append `{pad_n}` padding bytes `0x{pad_b:02X}` using `for _ in 0..{pad_n}`, then read back the 4 header fields via `bytes.u16_be`, `bytes.u32_be`, `bytes.u16_le`, `bytes.u32_le` and return `\"${{m}}:${{s}}:${{t}}:${{c}}:${{len buf}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} payload\n\
+                 \x20\x20st = {{buf: bytes.new 0}}\n\
+                 \x20\x20buf = st.buf\n\
+                 \x20\x20bytes.push_u16_be buf 0x{magic:04X}\n\
+                 \x20\x20bytes.push_u32_be buf {seq}\n\
+                 \x20\x20bytes.push_u16_le buf 0x{tag_le:04X}\n\
+                 \x20\x20bytes.push_u32_le buf 0x{crc_le:08X}\n\
+                 \x20\x20bytes.extend buf payload\n\
+                 \x20\x20for _ in 0..{pad_n}\n\
+                 \x20\x20\x20\x20buf.push 0x{pad_b:02X}\n\
+                 \x20\x20m = bytes.u16_be buf 0\n\
+                 \x20\x20s = bytes.u32_be buf 2\n\
+                 \x20\x20t = bytes.u16_le buf 6\n\
+                 \x20\x20c = bytes.u32_le buf 8\n\
+                 \x20\x20\"$m:$s:$t:$c:${{len buf}}\"\n"
+            );
+            let total_len = 12 + payload.len() + pad_n;
+            let driver = format!("out ({fname} (bytes.from_str \"{payload}\"))\n");
+            Sample {
+                category: "bytes_buffers_endian",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{magic}:{seq}:{tag_le}:{crc_le}:{total_len}")],
+            }
+        }
+        1 => {
+            let fname = *rng.pick(&[
+                "scan_delim_offsets",
+                "find_all_bounds",
+                "collect_markers",
+                "index_segments",
+                "locate_parts",
+            ]);
+            let delim = *rng.pick(&["--", "::", "||", "##", "==", ";;", "@@", "~~"]);
+            let w1 = format!(
+                "{}{}",
+                *rng.pick(&["alpha", "beta", "gamma", "delta", "omega"]),
+                rng.range(1, 99)
+            );
+            let w2 = format!(
+                "{}{}",
+                *rng.pick(&["red", "blue", "gold", "jade", "ruby"]),
+                rng.range(1, 99)
+            );
+            let w3 = format!(
+                "{}{}",
+                *rng.pick(&["north", "south", "east", "west"]),
+                rng.range(1, 99)
+            );
+            let fill_ch = *rng.pick(&[0x2Au8, 0x2Du8, 0x3Du8, 0x5Fu8]);
+            let joined = format!("{w1}{delim}{w2}{delim}{w3}");
+            let p1 = w1.len();
+            let p2 = w1.len() + delim.len() + w2.len();
+            let prompt = format!(
+                "Write `fn {fname} raw delim` that scans `raw` (`bytes`) without slicing using `bytes.index_from` in a `while` loop to collect all byte offsets of `delim` into a list, also copies the bytes between the first two delimiters into a `bytes.fill` buffer initialized with `0x{fill_ch:02X}` using `bytes.copy_into`, and returns `\"${{offsets}}:${{bytes.to_str mid}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} raw delim\n\
+                 \x20\x20offsets = []\n\
+                 \x20\x20pos = 0\n\
+                 \x20\x20dlen = len delim\n\
+                 \x20\x20while true\n\
+                 \x20\x20\x20\x20found = bytes.index_from raw delim pos\n\
+                 \x20\x20\x20\x20if found == none\n\
+                 \x20\x20\x20\x20\x20\x20break\n\
+                 \x20\x20\x20\x20offsets.push found\n\
+                 \x20\x20\x20\x20pos = found + dlen\n\
+                 \x20\x20span = offsets[1] - (offsets[0] + dlen)\n\
+                 \x20\x20mid = bytes.new span\n\
+                 \x20\x20bytes.fill mid 0x{fill_ch:02X}\n\
+                 \x20\x20bytes.copy_into mid 0 raw (offsets[0] + dlen) span\n\
+                 \x20\x20\"$offsets:${{bytes.to_str mid}}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} (bytes.from_str \"{joined}\") (bytes.from_str \"{delim}\"))\n"
+            );
+            Sample {
+                category: "bytes_buffers_endian",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("[{p1}, {p2}]:{w2}")],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "unpack_u64_lanes",
+                "extract_bytes_ushr",
+                "split_nibbles_ushr",
+                "decode_bit_lanes",
+                "shift_lanes",
+            ]);
+            let count = rng.range(4, 9);
+            let init_v = rng.range(1, 50) as i64;
+            let hi_byte = rng.range(0x80, 0xFF) as u64;
+            let lo_bits = (rng.next_u64() & 0x00FF_FFFF_FFFF_FFFF) | 0x0001_0203_0405_0607;
+            let raw_u64 = (hi_byte << 56) | lo_bits;
+            let mask_bits = *rng.pick(&[0b1111_1111u64, 0b0111_1111u64, 0b0011_1111u64]);
+            let mask_str = format!("0b{:04b}_{:04b}", (mask_bits >> 4) & 0xF, mask_bits & 0xF);
+            let mut expected_lanes = vec![init_v; count];
+            for (i, slot) in expected_lanes.iter_mut().enumerate().take(count) {
+                let shifted = raw_u64.wrapping_shr((i as u32) * 8);
+                *slot = (shifted & mask_bits) as i64;
+            }
+            let expected_sum: i64 = expected_lanes.iter().sum();
+            let hex_val = format!(
+                "0x{:04X}_{:04X}_{:04X}_{:04X}",
+                (raw_u64 >> 48) & 0xFFFF,
+                (raw_u64 >> 32) & 0xFFFF,
+                (raw_u64 >> 16) & 0xFFFF,
+                raw_u64 & 0xFFFF
+            );
+            let prompt = format!(
+                "Write `fn {fname} x` that initializes a `{count}`-element list via `list.fill {count} {init_v}`, fills each index `i` in `0..{count}` with `ushr x (i * 8) band {mask_str}`, and returns the sum of the list."
+            );
+            let dsl = format!(
+                "fn {fname} x\n\
+                 \x20\x20lanes = list.fill {count} {init_v}\n\
+                 \x20\x20for i in 0..{count}\n\
+                 \x20\x20\x20\x20lanes[i] = ushr x (i * 8) band {mask_str}\n\
+                 \x20\x20lanes | sum\n"
+            );
+            let driver = format!("out ({fname} {hex_val})\n");
+            Sample {
+                category: "bytes_buffers_endian",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected_sum.to_string()],
+            }
+        }
+    }
+}
+
+fn gen_module_consts(rng: &mut Rng) -> FullSample {
+    match rng.range(0, 3) {
+        0 => {
+            let mod_name = *rng.pick(&["codec_tbl", "lut_mod", "wire_cfg", "proto_lut", "bin_tbl"]);
+            let fname = *rng.pick(&["lookup_xor", "map_byte", "table_val", "decode_idx"]);
+            let magic = rng.range(0x10, 0xFE) as u8;
+            let b0 = rng.range(0x01, 0xEF) as u8;
+            let b1 = rng.range(0x01, 0xEF) as u8;
+            let b2 = rng.range(0x01, 0xEF) as u8;
+            let b3 = rng.range(0x01, 0xEF) as u8;
+            let hex_tbl = format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+            let idx = rng.range(0, 4);
+            let tbl = [b0, b1, b2, b3];
+            let expected = (tbl[idx] ^ magic) as i64;
+            let bonus = rng.range(1, 50) as i64;
+            let prompt = format!(
+                "Create a 2-file `.plang` project using `# === file: <name>.plang ===` headers:\n\
+                 1. `{mod_name}.plang`: declare `pub const MAGIC = 0x{magic:02X}`, a private once-initialized table `const LUT = bytes.hex_dec \"{hex_tbl}\"`, and `pub fn {fname} i` returning `LUT[i] bxor MAGIC`.\n\
+                 2. `main.plang`: import `use {mod_name}`, declare `const OFFSET = {mod_name}.MAGIC + {bonus}`, and write `fn run i` returning `({mod_name}.{fname} i) + OFFSET`."
+            );
+            let dsl = format!(
+                "# === file: {mod_name}.plang ===\n\
+                 pub const MAGIC = 0x{magic:02X}\n\
+                 const LUT = bytes.hex_dec \"{hex_tbl}\"\n\n\
+                 pub fn {fname} i\n\
+                 \x20\x20LUT[i] bxor MAGIC\n\n\
+                 # === file: main.plang ===\n\
+                 use {mod_name}\n\n\
+                 const OFFSET = {mod_name}.MAGIC + {bonus}\n\n\
+                 fn run i\n\
+                 \x20\x20({mod_name}.{fname} i) + OFFSET\n"
+            );
+            let driver = format!("out (run {idx})\n");
+            let total = expected + magic as i64 + bonus;
+            FullSample {
+                base: Sample {
+                    category: "module_consts",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![total.to_string()],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+        1 => {
+            let mod_name = *rng.pick(&["fmt_const", "hdr_spec", "tag_cfg", "sig_mod"]);
+            let fname = *rng.pick(&["wrap_frame", "build_msg", "prefix_body", "encode_msg"]);
+            let h0 = rng.range(0xA0, 0xFF) as u8;
+            let h1 = rng.range(0x10, 0xEF) as u8;
+            let hex_hdr = format!("{h0:02x}{h1:02x}");
+            let tag = format!(
+                "{}_{}",
+                *rng.pick(&["ok", "evt", "log", "pkt", "sig"]),
+                *rng.pick(&["alpha", "beta", "gamma", "delta", "omega"])
+            );
+            let num = rng.range(100, 999);
+            let prompt = format!(
+                "Create a 2-file `.plang` project:\n\
+                 1. `{mod_name}.plang`: declare `pub const HEADER = bytes.hex_dec \"{hex_hdr}\"`, private `const NUM_RX = re.compile \"\\\\d+\"`, and `pub fn {fname} text` that finds the first number via `re.find NUM_RX text`, creates a `bytes.new 0` buffer, extends it with `HEADER` and the matched text, and returns the buffer.\n\
+                 2. `main.plang`: import `use {mod_name}` and write `fn inspect text` that calls `{mod_name}.{fname} text` and returns `\"${{len {mod_name}.HEADER}}:${{bytes.hex_enc res}}\"`."
+            );
+            let dsl = format!(
+                "# === file: {mod_name}.plang ===\n\
+                 pub const HEADER = bytes.hex_dec \"{hex_hdr}\"\n\
+                 const NUM_RX = re.compile \"\\\\d+\"\n\n\
+                 pub fn {fname} text\n\
+                 \x20\x20m = re.find NUM_RX text\n\
+                 \x20\x20buf = bytes.new 0\n\
+                 \x20\x20bytes.extend buf HEADER\n\
+                 \x20\x20if m != none\n\
+                 \x20\x20\x20\x20bytes.extend buf m.text\n\
+                 \x20\x20buf\n\n\
+                 # === file: main.plang ===\n\
+                 use {mod_name}\n\n\
+                 fn inspect text\n\
+                 \x20\x20res = {mod_name}.{fname} text\n\
+                 \x20\x20\"${{len {mod_name}.HEADER}}:${{bytes.hex_enc res}}\"\n"
+            );
+            let num_hex: String = num
+                .to_string()
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let driver = format!("out (inspect \"{tag}={num}\")\n");
+            FullSample {
+                base: Sample {
+                    category: "module_consts",
+                    difficulty: "hard",
+                    task_type: "multi_file",
+                    prompt,
+                    dsl,
+                    test_driver: driver,
+                    expected_stdout: vec![format!("2:{hex_hdr}{num_hex}")],
+                },
+                context_files: Vec::new(),
+                entry_file: "main.plang",
+                min_files: 2,
+            }
+        }
+        _ => {
+            let build_fn = *rng.pick(&["make_weights", "build_scales", "init_lut", "create_table"]);
+            let query_fn = *rng.pick(&["weighted_sum", "score_items", "apply_lut", "eval_table"]);
+            let n = rng.range(4, 9);
+            let base = rng.range(2, 15) as i64;
+            let step = rng.range(1, 7) as i64;
+            let mult = rng.range(2, 6) as i64;
+            let prompt = format!(
+                "Write a `.plang` file with a helper `fn {build_fn}` returning a `{n}`-element list initialized with `list.fill {n} 0` where `t[i] = {base} + i * {step}`, a once-initialized module constant `const WEIGHTS = {build_fn}()`, `const SCALE = {mult}`, and `fn {query_fn} xs` returning the sum of `xs[i] * WEIGHTS[i] * SCALE` for `i` in `0..len xs`."
+            );
+            let dsl = format!(
+                "fn {build_fn}\n\
+                 \x20\x20t = list.fill {n} 0\n\
+                 \x20\x20for i in 0..{n}\n\
+                 \x20\x20\x20\x20t[i] = {base} + i * {step}\n\
+                 \x20\x20t\n\n\
+                 const WEIGHTS = {build_fn}()\n\
+                 const SCALE = {mult}\n\n\
+                 fn {query_fn} xs\n\
+                 \x20\x20acc = 0\n\
+                 \x20\x20for i in 0..len xs\n\
+                 \x20\x20\x20\x20acc += xs[i] * WEIGHTS[i] * SCALE\n\
+                 \x20\x20acc\n"
+            );
+            let xs: Vec<i64> = (0..n).map(|_| rng.irange(1, 10)).collect();
+            let xs_lit: Vec<String> = xs.iter().map(|v| v.to_string()).collect();
+            let expected: i64 = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| x * (base + (i as i64) * step) * mult)
+                .sum();
+            let driver = format!("out ({query_fn} [{}])\n", xs_lit.join(" "));
+            Sample {
+                category: "module_consts",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![expected.to_string()],
+            }
+            .into()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSONL Serialization & Main Driver
 // ---------------------------------------------------------------------------
@@ -4846,7 +5166,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 7400;
+    let mut count: usize = 8200;
     let mut seed: u64 = 42;
 
     let mut i = 1;

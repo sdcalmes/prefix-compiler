@@ -49,6 +49,7 @@ pub enum Inst {
     CallIntrinsic(u16, u8),
     CallUserFn(u32, u8),
     CallExtFn(u16, u8),
+    LoadConst(u16),
     Ret,
 
     // Control Flow Jumps
@@ -148,6 +149,10 @@ impl Chunk {
 pub struct BytecodeProgram {
     pub chunks: Vec<Chunk>,
     pub fn_chunks: HashMap<u16, u32>,
+    /// Ordered list of chunk IDs for module-level `const` initializers (indexed by const slot).
+    pub const_chunks: Vec<u32>,
+    /// Map from synthetic `__const$` fn_id to const cache slot index.
+    pub const_slots: HashMap<u16, u16>,
     pub bare_chunk: Option<u32>,
     pub exports: HashSet<u16>,
     pub imports: Vec<String>,
@@ -160,6 +165,8 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
         source_map: module.source_map.as_ref(),
         chunks: Vec::new(),
         fn_chunks: HashMap::new(),
+        const_chunks: Vec::new(),
+        const_slots: HashMap::new(),
         exports: HashSet::new(),
         imports: Vec::new(),
     };
@@ -221,6 +228,11 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
                 let chunk_id = lowerer.chunks.len() as u32;
                 lowerer.chunks.push(Chunk::new(fn_name.clone(), arity));
                 lowerer.fn_chunks.insert(fn_id, chunk_id);
+                if arity == 0 && fn_name.starts_with(crate::compiler::CONST_FN_PREFIX) {
+                    let slot = lowerer.const_chunks.len() as u16;
+                    lowerer.const_chunks.push(chunk_id);
+                    lowerer.const_slots.insert(fn_id, slot);
+                }
                 def_positions.push((fn_id, fn_name, arity, body_offset, chunk_id));
                 crate::vm::skip_node(&module.tokens, &mut pos)?;
             }
@@ -256,6 +268,8 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
     Ok(BytecodeProgram {
         chunks: lowerer.chunks,
         fn_chunks: lowerer.fn_chunks,
+        const_chunks: lowerer.const_chunks,
+        const_slots: lowerer.const_slots,
         bare_chunk,
         exports: lowerer.exports,
         imports: lowerer.imports,
@@ -329,6 +343,8 @@ struct Lowerer<'a> {
     source_map: Option<&'a SourceMap>,
     chunks: Vec<Chunk>,
     fn_chunks: HashMap<u16, u32>,
+    const_chunks: Vec<u32>,
+    const_slots: HashMap<u16, u16>,
     exports: HashSet<u16>,
     imports: Vec<String>,
 }
@@ -499,6 +515,10 @@ impl<'a> Lowerer<'a> {
                     }
                     if fid < 128 {
                         f.emit(Inst::CallIntrinsic(fid, n));
+                    } else if n == 0
+                        && let Some(&slot) = self.const_slots.get(&fid)
+                    {
+                        f.emit(Inst::LoadConst(slot));
                     } else if let Some(&chunk_id) = self.fn_chunks.get(&fid) {
                         f.emit(Inst::CallUserFn(chunk_id, n));
                     } else {

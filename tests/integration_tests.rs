@@ -831,7 +831,7 @@ fn live_minidocdb_persistence_query_agg_tx_and_ttl() {
         send_req(
             addr,
             &format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -840,7 +840,7 @@ fn live_minidocdb_persistence_query_agg_tx_and_ttl() {
         send_req(
             addr,
             &format!(
-                "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -3922,6 +3922,530 @@ fn main
 
     let _ = srv_handle.join();
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+fn send_raw_http_req(port: u16, method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect http test server");
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp).to_string();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let resp_body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, resp_body)
+}
+
+#[test]
+fn issue26_http_non_json_utf8_bodies_vm_and_aot() {
+    let srv_src = r#"
+post "/raw" req
+  has_json = req.json != none
+  http.send 200 {body: req.body byte_len: len req.bytes has_json}
+
+post "/typed" {name: str count: int} req
+  http.send 200 {name: req.json.name count: req.json.count}
+"#;
+
+    let run_suite = |port: u16, label: &str| {
+        // 1. text/plain -> 200, req.json == none, body/bytes intact
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("text/plain; charset=utf-8"), b"hello plain text");
+        assert_eq!(st, 200, "{label} text/plain status: {b}");
+        assert!(b.contains("\"body\":\"hello plain text\"") && b.contains("\"has_json\":false") && b.contains("\"byte_len\":16"), "{label} text/plain body: {b}");
+
+        // 2. image/svg+xml -> 200, req.json == none
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("image/svg+xml"), b"<svg/>");
+        assert_eq!(st, 200, "{label} svg status: {b}");
+        assert!(b.contains("\"body\":\"<svg/>\"") && b.contains("\"has_json\":false"), "{label} svg body: {b}");
+
+        // 3. application/x-www-form-urlencoded -> 200, req.json == none
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("application/x-www-form-urlencoded"), b"a=1&b=2");
+        assert_eq!(st, 200, "{label} form status: {b}");
+        assert!(b.contains("\"body\":\"a=1&b=2\"") && b.contains("\"has_json\":false"), "{label} form body: {b}");
+
+        // 4. UTF-8 multipart/form-data -> 200, req.json == none
+        let mp = b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--B--\r\n";
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("multipart/form-data; boundary=B"), mp);
+        assert_eq!(st, 200, "{label} multipart status: {b}");
+        assert!(b.contains("\"has_json\":false") && b.contains(&format!("\"byte_len\":{}", mp.len())), "{label} multipart body: {b}");
+
+        // 5. application/json with invalid JSON -> 400
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("application/json"), b"{bad");
+        assert_eq!(st, 400, "{label} invalid json status: {b}");
+
+        // 6. +json suffix with valid JSON -> 200, req.json parsed
+        let (st, b) = send_raw_http_req(port, "POST", "/raw", Some("application/vnd.api+json; charset=utf-8"), b"{\"ok\":true}");
+        assert_eq!(st, 200, "{label} +json status: {b}");
+        assert!(b.contains("\"has_json\":true"), "{label} +json body: {b}");
+
+        // 7. Route with explicit {name: str count: int} schema validates JSON even without application/json header
+        let (st, b) = send_raw_http_req(port, "POST", "/typed", Some("text/plain"), b"{\"name\":\"ok\",\"count\":7}");
+        assert_eq!(st, 200, "{label} typed valid status: {b}");
+        assert!(b.contains("\"name\":\"ok\"") && b.contains("\"count\":7"), "{label} typed valid body: {b}");
+
+        // 8. Route with schema rejects missing field with 422
+        let (st, b) = send_raw_http_req(port, "POST", "/typed", Some("application/json"), b"{\"name\":\"ok\"}");
+        assert_eq!(st, 422, "{label} typed missing field status: {b}");
+
+        // 9. Route with schema rejects invalid JSON with 400
+        let (st, b) = send_raw_http_req(port, "POST", "/typed", Some("text/plain"), b"not-json");
+        assert_eq!(st, 400, "{label} typed invalid json status: {b}");
+    };
+
+    // Tier 2 VM live HTTP test
+    let vm_mod = compile(srv_src).expect("compile issue26 vm");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind vm listener");
+    let vm_port = listener.local_addr().unwrap().port();
+    let vm_thread = std::thread::spawn(move || {
+        let mut vm = Vm::new(vm_mod).expect("vm init issue26");
+        vm.run_main().expect("register routes");
+        vm.max_http_requests = Some(9);
+        vm.serve_http_on_listener(listener).expect("vm serve issue26");
+    });
+    run_suite(vm_port, "VM");
+    vm_thread.join().expect("join vm http thread");
+
+    // Tier 3 AOT live HTTP test
+    let aot_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let aot_src = format!("{srv_src}\nhttp.listen \"127.0.0.1\" {aot_port}\n");
+    let aot_mod = compile(&aot_src).expect("compile issue26 aot");
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue26_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&aot_mod, &out_bin, None).expect("AOT build issue26");
+    let mut child = std::process::Command::new(&out_bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn AOT issue26");
+
+    let mut ready = false;
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", aot_port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ready, "AOT HTTP server failed to bind on port {aot_port}");
+    run_suite(aot_port, "AOT");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&out_bin);
+}
+
+#[test]
+fn issue27_lexer_literals_discard_and_record_calls_vm_and_aot() {
+    assert_eq!(VOCAB_SIZE, 4120);
+    assert_eq!(VocabMask::BYTE_SIZE, 520);
+
+    // 1. Hex/binary/separator literals lower identically to decimal literals
+    let lit_hex = "out (0xFF + 0b1010_0101 + 1_000_000 + 0x0101_0000)\n";
+    let lit_dec = "out (255 + 165 + 1000000 + 16842752)\n";
+    let m_hex = compile(lit_hex).expect("compile hex/bin/sep");
+    let m_dec = compile(lit_dec).expect("compile dec");
+    assert_eq!(m_hex.tokens, m_dec.tokens, "hex/bin/sep must lower to identical IR tokens");
+
+    // Invalid hex/binary literals must produce lex errors
+    assert!(compile("x = 0b102\n").is_err(), "0b102 must fail lexing");
+    assert!(compile("x = 0x1G\n").is_err(), "0x1G must fail lexing");
+    assert!(compile("x = 0x\n").is_err(), "0x must fail lexing");
+    assert!(compile("x = 0b_\n").is_err(), "0b_ must fail lexing");
+
+    // 2. Full feature test: hex/bin/sep, for _ in ..., _ = expr, discard closure param, record space-calls & shorthand
+    let src = r#"
+fn main
+  out (0xFF == 255)
+  out (0b1010_0101 == 165)
+  out (1_000_000 == 1000000)
+  out (0x0101_0000 == 16_842_752)
+  out (1_234.5_0 == 1234.5)
+  out (-0x10 == -16)
+
+  ticks = 0
+  for _ in 0..10
+    ticks += 1
+  out ticks
+
+  _ = ticks + 1
+  cnt = [10 20 30] | fold 0 fn acc _ -> acc + 1
+  out cnt
+
+  id = 7
+  name = "comp"
+  rec1 = {id name plane: bytes.new 0 tag: bytes.from_str "ok"}
+  out "${rec1.id}:${rec1.name}:${len rec1.plane}:${bytes.to_str rec1.tag}"
+"#;
+
+    // Linter must report zero errors and zero L007/L005 warnings on `for _ in 0..10`
+    let diags = prefix_compiler::lint_source(src, None, prefix_compiler::LintOptions::default())
+        .expect("lint issue27");
+    assert!(
+        diags.is_empty(),
+        "expected zero diagnostics for issue27, got: {diags:?}"
+    );
+
+    // Formatter preserves `for _ in 0..10` cleanly and is idempotent
+    let fmt1 = prefix_compiler::format_source(src).expect("fmt issue27");
+    assert!(fmt1.contains("for _ in 0..10"), "fmt must preserve `for _ in 0..10`:\n{fmt1}");
+    let fmt2 = prefix_compiler::format_source(&fmt1).expect("fmt issue27 idempotent");
+    assert_eq!(fmt1, fmt2, "fmt must be idempotent");
+
+    let expected = vec![
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "true",
+        "10",
+        "3",
+        "7:comp:0:ok",
+    ];
+
+    let m = compile(src).expect("compile issue27");
+    verify_module(&m).expect("verify issue27");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue27");
+    vm.run_main().expect("vm run issue27");
+    assert_eq!(vm.stdout, expected, "VM issue27 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue27_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue27");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue27");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue27 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue27 mismatch");
+}
+
+#[test]
+fn issue28_bulk_bytes_endian_list_fill_ushr_vm_and_aot() {
+    assert_eq!(VOCAB_SIZE, 4120);
+    assert_eq!(VocabMask::BYTE_SIZE, 520);
+    prefix_compiler::verify_doc_completeness().expect("all issue28 intrinsics documented");
+    for name in [
+        "bytes.extend",
+        "bytes.index_from",
+        "bytes.fill",
+        "bytes.copy_into",
+        "bytes.u16_be",
+        "bytes.u32_be",
+        "bytes.u16_le",
+        "bytes.u32_le",
+        "bytes.push_u16_be",
+        "bytes.push_u32_be",
+        "bytes.push_u16_le",
+        "bytes.push_u32_le",
+        "list.fill",
+        "ushr",
+    ] {
+        assert!(
+            prefix_compiler::lookup_intrinsic_doc(name).is_some(),
+            "missing doc for `{name}`"
+        );
+    }
+
+    let src = r##"
+fn main
+  # 1. bytes.extend with bytes, str, list<int>, and self-aliasing
+  dst = bytes.new 0
+  bytes.extend dst (bytes.from_str "ab")
+  bytes.extend dst "cd"
+  bytes.extend dst [0x65 0x66]
+  bytes.extend dst dst
+  out (bytes.to_str dst)
+
+  # 2. bytes.index_from (zero-copy scan over repeated delimiters + byte int)
+  hay = bytes.from_str "one--two--three--four"
+  delim = bytes.from_str "--"
+  p0 = bytes.index_from hay delim 0
+  p1 = bytes.index_from hay delim (p0 + 2)
+  p2 = bytes.index_from hay delim (p1 + 2)
+  p3 = bytes.index_from hay delim (p2 + 2)
+  pb = bytes.index_from hay 0x2D 5
+  out "$p0,$p1,$p2,$p3,$pb"
+
+  # 3. bytes.fill + bytes.copy_into (separate + overlapping same-buffer)
+  buf = bytes.new 8
+  bytes.fill buf 0x41
+  src_b = bytes.from_str "01234567"
+  bytes.copy_into buf 2 src_b 4 4
+  out (bytes.to_str buf)
+  bytes.copy_into buf 0 buf 2 4
+  out (bytes.to_str buf)
+
+  # 4. Endian push/read round-trip (BE and LE, u16 and u32)
+  hdr = bytes.new 0
+  bytes.push_u16_be hdr 0xFFD8
+  bytes.push_u32_be hdr 0x0102_0304
+  bytes.push_u16_le hdr 0x1234
+  bytes.push_u32_le hdr 0xDEAD_BEEF
+  out "${bytes.u16_be hdr 0}:${bytes.u32_be hdr 2}:${bytes.u16_le hdr 6}:${bytes.u32_le hdr 8}:${len hdr}"
+  out (bytes.hex_enc hdr)
+
+  # 5. list.fill creates mutable n-element list
+  zs = list.fill 5 (-1)
+  zs[2] = 42
+  out zs
+
+  # 6. ushr logical unsigned right shift (zero-fills sign bit unlike arithmetic shr)
+  neg_msb = 0x8000_0000_0000_0000
+  out (ushr neg_msb 63)
+  out (ushr (-1) 56)
+  out (neg_msb shr 63)
+
+  # 7. Bounds errors raise catchable faults
+  oob = try
+    bytes.u32_be hdr 10
+    "ok"
+  catch e
+    "oob"
+  out oob
+
+  # 8. Performance sanity check: 64 KB extend + zero-copy index_from scan
+  chunk = bytes.new 1024
+  bytes.fill chunk 0x78
+  big = bytes.new 0
+  for _ in 0..64
+    bytes.extend big chunk
+    bytes.extend big "@@"
+  pos = 0
+  hits = 0
+  while true
+    f = bytes.index_from big "@@" pos
+    if f == none
+      break
+    hits += 1
+    pos = f + 2
+  out "${len big}:$hits"
+"##;
+
+    let expected = vec![
+        "abcdefabcdef",
+        "3,8,15,none,8",
+        "AA4567AA",
+        "456767AA",
+        "65496:16909060:4660:3735928559:12",
+        "ffd8010203043412efbeadde",
+        "[-1, -1, 42, -1, -1]",
+        "1",
+        "255",
+        "-1",
+        "oob",
+        "65664:64",
+    ];
+
+    let m = compile(src).expect("compile issue28");
+    verify_module(&m).expect("verify issue28");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue28");
+    vm.run_main().expect("vm run issue28");
+    assert_eq!(vm.stdout, expected, "VM issue28 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue28_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue28");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue28");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue28 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue28 mismatch");
+}
+
+#[test]
+fn issue29_module_consts_once_init_and_tooling_vm_and_aot() {
+    assert_eq!(VOCAB_SIZE, 4120);
+    assert_eq!(VocabMask::BYTE_SIZE, 520);
+
+    let dir = std::env::temp_dir().join(format!("prefix_issue29_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Multi-file project with `pub const`, private `const`, once-init counter, and `test "..."`
+    let dep_src = r#"pub const MAGIC = 0xFFD8
+pub const HEADER = bytes.hex_dec "ffd8ffe0"
+const INIT_COUNTER = atom.new 0
+const ZIGZAG = build_zigzag()
+
+fn build_zigzag
+  atom.swap INIT_COUNTER fn n -> n + 1
+  bytes.hex_dec "000108100902"
+
+pub fn zigzag_at i
+  ZIGZAG[i]
+
+pub fn init_count
+  atom.get INIT_COUNTER
+"#;
+
+    let main_src = r#"use dep
+
+const LOCAL_OFFSET = dep.MAGIC + 2
+
+fn compute
+  a = dep.zigzag_at 2
+  b = dep.zigzag_at 3
+  c = dep.zigzag_at 4
+  d = dep.zigzag_at 5
+  a + b + c + d
+
+fn main
+  # Call multiple times + across parallel task.all to prove once-only init
+  r1 = compute()
+  r2 = compute()
+  par = task.all [fn -> dep.zigzag_at 1, fn -> dep.HEADER[0]]
+  out "$r1:$r2:${dep.init_count()}:${LOCAL_OFFSET}:${len dep.HEADER}:${par[0]}:${par[1]}"
+
+test "module consts work in test runner"
+  assert_eq dep.MAGIC 0xFFD8
+  assert_eq LOCAL_OFFSET (0xFFD8 + 2)
+  assert_eq (dep.zigzag_at 2) 8
+  assert_eq (dep.init_count()) 1
+"#;
+
+    let dep_path = dir.join("dep.plang");
+    let main_path = dir.join("main.plang");
+    std::fs::write(&dep_path, dep_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    // 1. Multi-file compile, grammar-verify, VM & AOT parity
+    let m = prefix_compiler::compile_file(&main_path).expect("compile_file issue29");
+    verify_module(&m).expect("verify issue29");
+
+    let expected = vec!["35:35:1:65498:4:1:255"];
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue29");
+    vm.run_main().expect("vm run issue29");
+    assert_eq!(vm.stdout, expected, "VM issue29 mismatch");
+
+    let out_bin = dir.join("issue29_aot");
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue29");
+    let output = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run AOT issue29");
+    assert!(
+        output.status.success(),
+        "AOT issue29 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue29 mismatch");
+
+    // 2. Built-in test runner supports module constants in both VM and AOT
+    let rep_vm = prefix_compiler::run_tests(
+        &main_path,
+        &prefix_compiler::TestOptions {
+            filter: None,
+            timeout_ms: Some(5000),
+            aot: false,
+        },
+    )
+    .expect("run_tests VM issue29");
+    assert_eq!(rep_vm.passed, 1, "VM test runner issue29: {rep_vm:?}");
+    assert_eq!(rep_vm.failed, 0);
+
+    let rep_aot = prefix_compiler::run_tests(
+        &main_path,
+        &prefix_compiler::TestOptions {
+            filter: None,
+            timeout_ms: Some(15000),
+            aot: true,
+        },
+    )
+    .expect("run_tests AOT issue29");
+    assert_eq!(rep_aot.passed, 1, "AOT test runner issue29: {rep_aot:?}");
+    assert_eq!(rep_aot.failed, 0);
+
+    // 3. Tooling: outline, fmt, check (linter), decompiler round-trip
+    let outline_pub = prefix_compiler::outline_path(&dep_path, false).expect("outline pub");
+    let outline_text = prefix_compiler::format_outline_text(&outline_pub);
+    assert!(outline_text.contains("pub const MAGIC"), "outline text missing pub const:\n{outline_text}");
+    assert!(!outline_text.contains("const ZIGZAG"), "outline pub should hide private const:\n{outline_text}");
+    let outline_all = prefix_compiler::outline_path(&dep_path, true).expect("outline all");
+    let outline_json = prefix_compiler::format_outline_json(&outline_all);
+    assert!(outline_json.contains("\"consts\"") && outline_json.contains("\"ZIGZAG\""), "outline json:\n{outline_json}");
+
+    let fmt1 = prefix_compiler::format_source(dep_src).expect("fmt dep");
+    assert!(fmt1.contains("pub const MAGIC = ") && fmt1.contains("const ZIGZAG = build_zigzag()"));
+    assert_eq!(fmt1, prefix_compiler::format_source(&fmt1).expect("fmt dep idempotent"));
+
+    let diags = prefix_compiler::lint_file(&main_path, prefix_compiler::LintOptions::default())
+        .expect("lint main.plang");
+    assert!(diags.is_empty(), "expected zero lint diagnostics on main.plang, got: {diags:?}");
+
+    let single_const = "pub const K = 42\nconst LUT = bytes.hex_dec \"0102\"\n\nfn main\n  out (K + LUT[1])\n";
+    let m1 = compile(single_const).expect("compile single_const");
+    let dec = decompile(&m1).expect("decompile single_const");
+    assert!(dec.contains("pub const K = 42") && dec.contains("const LUT = "), "decompiled:\n{dec}");
+    let m2 = compile(&dec).expect("recompile single_const");
+    assert_eq!(m1.tokens, m2.tokens, "const decompiler roundtrip mismatch");
+
+    // 4. Negative checks: private const access, reassignment, and circular init
+    let bad_priv = dir.join("bad_priv.plang");
+    std::fs::write(&bad_priv, "use dep\nout dep.ZIGZAG\n").unwrap();
+    assert!(
+        prefix_compiler::compile_file(&bad_priv).is_err(),
+        "accessing private const across module boundary must fail"
+    );
+
+    assert!(
+        compile("const X = 10\nfn main\n  X = 20\n").is_err(),
+        "reassigning immutable const must fail"
+    );
+    assert!(
+        compile("const X = 10\nfn main\n  X += 1\n").is_err(),
+        "compound-assigning immutable const must fail"
+    );
+
+    let cyc_mod = compile("const A = B\nconst B = A\nfn main\n  out A\n").expect("compile cyclic");
+    let mut cyc_vm = Vm::new(cyc_mod).expect("vm init cyclic");
+    let cyc_err = cyc_vm.run_main().expect_err("circular const must error at runtime");
+    assert!(
+        cyc_err.to_string().contains("circular constant"),
+        "expected circular constant error, got: {cyc_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

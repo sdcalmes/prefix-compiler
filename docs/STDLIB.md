@@ -247,3 +247,29 @@ Enabled via `--features sqlite` (or `--features full`) in the VM and `--sqlite` 
 | `db.exec` | `db.exec conn sql [params]` | Execute DDL/DML/transaction statement(s) (`BEGIN`, `COMMIT`, `ROLLBACK`, `INSERT`, `UPDATE`, `DELETE`) with optional positional `[...]` or named `{...}` / `dict{...}` params; returns affected row count (`int`) |
 | `db.query` | `db.query conn sql [params]` | Execute parameterized `SELECT` query; returns `list` of `rec` rows (`[{col: val, ...}]`) preserving SQLite types (`int`, `flt`, `str`, `bytes` BLOB, `none` NULL) |
 | `db.close` | `db.close conn` | Explicitly close SQLite connection (idempotent; safe in `defer`) |
+
+---
+
+## Extended Buffer, Endian, List & Bit Helpers (`EXT_STD_INTRINSICS`, 0 new opcodes)
+
+Resolved via the sidecar `fn` table (`#128+`) with full Tier 2 VM and Tier 3 AOT parity while preserving `VOCAB_SIZE = 4,120` and `VocabMask::BYTE_SIZE = 520`:
+
+| Name | Signature | Behavior |
+|---|---|---|
+| `bytes.extend` | `bytes.extend dst src` | Append all bytes of `src` (`bytes`, `str`, or `list<int>`) into `dst` in-place (aliasing-safe) |
+| `bytes.index_from` | `bytes.index_from hay needle offset` | Zero-copy search for `needle` (`bytes`, `str`, or byte `int`) in `hay` starting at `offset`; returns absolute index or `none` |
+| `bytes.fill` | `bytes.fill buf val` | Fill every byte of `buf` in-place with `val` (`0..=255`) |
+| `bytes.copy_into` | `bytes.copy_into dst dst_off src src_off len` | Copy `len` bytes from `src[src_off..]` into `dst[dst_off..]` in-place (supports overlapping same-buffer copy) |
+| `bytes.u16_be` | `bytes.u16_be buf off` | Read unsigned 16-bit big-endian integer at byte offset `off` |
+| `bytes.u32_be` | `bytes.u32_be buf off` | Read unsigned 32-bit big-endian integer at byte offset `off` |
+| `bytes.u16_le` | `bytes.u16_le buf off` | Read unsigned 16-bit little-endian integer at byte offset `off` |
+| `bytes.u32_le` | `bytes.u32_le buf off` | Read unsigned 32-bit little-endian integer at byte offset `off` |
+| `bytes.push_u16_be` | `bytes.push_u16_be dst val` | Append low 16 bits of `val` as big-endian bytes to `dst` in-place |
+| `bytes.push_u32_be` | `bytes.push_u32_be dst val` | Append low 32 bits of `val` as big-endian bytes to `dst` in-place |
+| `bytes.push_u16_le` | `bytes.push_u16_le dst val` | Append low 16 bits of `val` as little-endian bytes to `dst` in-place |
+| `bytes.push_u32_le` | `bytes.push_u32_le dst val` | Append low 32 bits of `val` as little-endian bytes to `dst` in-place |
+| `list.fill` | `list.fill n val` | Construct an `n`-element mutable `list` initialized to `val` |
+| `ushr` | `ushr x shift` | Logical unsigned 64-bit right shift (zero-filling high bits) |
+| `assert` | `assert cond [msg]` | Assert `cond` is truthy; raises catchable assertion fault otherwise |
+| `assert_eq` | `assert_eq actual expected [msg]` | Assert structural equality with structured diff on mismatch |
+| `assert_neq` | `assert_neq actual unexpected [msg]` | Assert structural inequality |

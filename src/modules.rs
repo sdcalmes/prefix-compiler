@@ -230,7 +230,7 @@ impl ModuleLoader {
                 TopItem::Stmt(s) => {
                     return Err(CompileError {
                         message: format!(
-                            "imported module `{module_name}` may only contain `use`, `type`, `fn`, and `extern` declarations"
+                            "imported module `{module_name}` may only contain `use`, `type`, `const`, `fn`, and `extern` declarations"
                         ),
                         span: s.span,
                     });
@@ -241,6 +241,7 @@ impl ModuleLoader {
 
         // First pass over this module's items: assign mangled internal names & record `pub` exports
         let mut local_fns: HashMap<String, String> = HashMap::new();
+        let mut local_consts: HashSet<String> = HashSet::new();
         let mut local_types: HashMap<String, String> = HashMap::new();
         let mut pub_fns: HashMap<String, String> = HashMap::new();
         let mut pub_types: HashMap<String, String> = HashMap::new();
@@ -254,6 +255,18 @@ impl ModuleLoader {
                         format!("{alias}::{name}")
                     };
                     local_fns.insert(name.clone(), mangled.clone());
+                    if *public {
+                        pub_fns.insert(name.clone(), mangled);
+                    }
+                }
+                TopItem::ConstDecl { public, name, .. } => {
+                    let mangled = if *public {
+                        format!("{alias}.{name}")
+                    } else {
+                        format!("{alias}::{name}")
+                    };
+                    local_fns.insert(name.clone(), mangled.clone());
+                    local_consts.insert(name.clone());
                     if *public {
                         pub_fns.insert(name.clone(), mangled);
                     }
@@ -291,6 +304,10 @@ impl ModuleLoader {
         }
 
         for mut item in raw_items {
+            if let TopItem::FnDecl { params, body, .. } = &item {
+                let mut shadowed: HashSet<String> = params.iter().cloned().collect();
+                check_no_const_assign_stmts(body, &mut shadowed, &local_consts)?;
+            }
             rewrite_top_item(
                 &mut item,
                 &local_fns,
@@ -301,7 +318,7 @@ impl ModuleLoader {
             )?;
             // Strip `pub` on linked dependency items so `<EXPORT>` isn't emitted for internal deps
             match &mut item {
-                TopItem::FnDecl { public, name, .. } => {
+                TopItem::FnDecl { public, name, .. } | TopItem::ConstDecl { public, name, .. } => {
                     if let Some(m) = local_fns.get(name) {
                         *name = m.clone();
                     }
@@ -358,6 +375,18 @@ fn rewrite_top_item(
                     *ty = mapped.clone();
                 }
             }
+        }
+        TopItem::ConstDecl { value, .. } => {
+            let shadowed = HashSet::new();
+            rewrite_expr(
+                value,
+                &shadowed,
+                local_fns,
+                visible_fns,
+                visible_types,
+                imported_aliases,
+                all_pub_fns,
+            )?;
         }
         TopItem::FnDecl { params, body, .. } => {
             let mut shadowed: HashSet<String> = params.iter().cloned().collect();
@@ -435,15 +464,28 @@ fn rewrite_stmt(
                 AssignTarget::Var(name) => {
                     shadowed.insert(name.clone());
                 }
-                AssignTarget::Field(o, _) => rewrite_expr(
-                    o,
-                    shadowed,
-                    local_fns,
-                    visible_fns,
-                    visible_types,
-                    imported_aliases,
-                    all_pub_fns,
-                )?,
+                AssignTarget::Field(o, field) => {
+                    if let ExprKind::Ident(ns) = &o.kind
+                        && !shadowed.contains(ns.as_str())
+                        && imported_aliases.iter().any(|a| a == ns)
+                    {
+                        return Err(CompileError {
+                            message: format!(
+                                "cannot assign to immutable module symbol `{ns}.{field}`"
+                            ),
+                            span: stmt.span,
+                        });
+                    }
+                    rewrite_expr(
+                        o,
+                        shadowed,
+                        local_fns,
+                        visible_fns,
+                        visible_types,
+                        imported_aliases,
+                        all_pub_fns,
+                    )?;
+                }
                 AssignTarget::Index(c, i) => {
                     rewrite_expr(
                         c,
@@ -478,15 +520,28 @@ fn rewrite_stmt(
             )?;
             match target {
                 AssignTarget::Var(_) => {}
-                AssignTarget::Field(o, _) => rewrite_expr(
-                    o,
-                    shadowed,
-                    local_fns,
-                    visible_fns,
-                    visible_types,
-                    imported_aliases,
-                    all_pub_fns,
-                )?,
+                AssignTarget::Field(o, field) => {
+                    if let ExprKind::Ident(ns) = &o.kind
+                        && !shadowed.contains(ns.as_str())
+                        && imported_aliases.iter().any(|a| a == ns)
+                    {
+                        return Err(CompileError {
+                            message: format!(
+                                "cannot assign to immutable module symbol `{ns}.{field}`"
+                            ),
+                            span: stmt.span,
+                        });
+                    }
+                    rewrite_expr(
+                        o,
+                        shadowed,
+                        local_fns,
+                        visible_fns,
+                        visible_types,
+                        imported_aliases,
+                        all_pub_fns,
+                    )?;
+                }
                 AssignTarget::Index(c, i) => {
                     rewrite_expr(
                         c,
@@ -1023,6 +1078,93 @@ fn rewrite_expr(
         | ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_) => {}
+    }
+    Ok(())
+}
+
+fn check_no_const_assign_stmts(
+    stmts: &[Stmt],
+    shadowed: &mut HashSet<String>,
+    local_consts: &HashSet<String>,
+) -> Result<(), CompileError> {
+    if local_consts.is_empty() {
+        return Ok(());
+    }
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target: AssignTarget::Var(name),
+                ..
+            } => {
+                if !shadowed.contains(name.as_str()) && local_consts.contains(name.as_str()) {
+                    return Err(CompileError {
+                        message: format!("cannot reassign immutable constant `{name}`"),
+                        span: stmt.span,
+                    });
+                }
+                shadowed.insert(name.clone());
+            }
+            StmtKind::CompoundAssign { target, .. } => {
+                if let AssignTarget::Var(name) = target
+                    && !shadowed.contains(name.as_str())
+                    && local_consts.contains(name.as_str())
+                {
+                    return Err(CompileError {
+                        message: format!("cannot reassign immutable constant `{name}`"),
+                        span: stmt.span,
+                    });
+                }
+            }
+            StmtKind::If {
+                then_body,
+                elifs,
+                else_body,
+                ..
+            } => {
+                let mut s1 = shadowed.clone();
+                check_no_const_assign_stmts(then_body, &mut s1, local_consts)?;
+                for (_, b) in elifs {
+                    let mut s2 = shadowed.clone();
+                    check_no_const_assign_stmts(b, &mut s2, local_consts)?;
+                }
+                if let Some(eb) = else_body {
+                    let mut s3 = shadowed.clone();
+                    check_no_const_assign_stmts(eb, &mut s3, local_consts)?;
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                for (_, b) in arms {
+                    let mut s1 = shadowed.clone();
+                    check_no_const_assign_stmts(b, &mut s1, local_consts)?;
+                }
+            }
+            StmtKind::For { var, body, .. } => {
+                let mut s1 = shadowed.clone();
+                s1.insert(var.clone());
+                check_no_const_assign_stmts(body, &mut s1, local_consts)?;
+            }
+            StmtKind::While { body, .. } | StmtKind::Defer(body) => {
+                let mut s1 = shadowed.clone();
+                check_no_const_assign_stmts(body, &mut s1, local_consts)?;
+            }
+            StmtKind::Try {
+                body,
+                catch_var,
+                handler,
+            } => {
+                let mut s1 = shadowed.clone();
+                check_no_const_assign_stmts(body, &mut s1, local_consts)?;
+                let mut s2 = shadowed.clone();
+                s2.insert(catch_var.clone());
+                check_no_const_assign_stmts(handler, &mut s2, local_consts)?;
+            }
+            StmtKind::Route(r) => {
+                let mut s1 = shadowed.clone();
+                s1.insert(r.req_param.clone());
+                check_no_const_assign_stmts(&r.body, &mut s1, local_consts)?;
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

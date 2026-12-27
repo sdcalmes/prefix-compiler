@@ -19,6 +19,12 @@ pub enum TopItem {
         fields: Vec<(String, String)>,
         span: Span,
     },
+    ConstDecl {
+        public: bool,
+        name: String,
+        value: Expr,
+        span: Span,
+    },
     FnDecl {
         public: bool,
         name: String,
