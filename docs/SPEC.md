@@ -173,14 +173,19 @@ The English DSL uses **2-space indentation** for blocks (no braces or semicolons
     ```
 - **Declarative HTTP routes:**
   - `get "/items/:id:int" req`, `post "/items" {name: str} req`, `put`, `patch`, `del` lower into `#49`–`#52` / `#57` calls carrying a hoisted `T:id` validator schema that automatically returns `400` (invalid path param) or `422` (missing/mismatched JSON field) before entering the handler closure.
-- **Shorthand records & compound assignments:**
-  - `{id name done: false}` expands to `{id: id name: name done: false}`.
+  - Request bodies are auto-parsed into `req.json` only when `Content-Type` is `application/json` (or `*+json`) or when the matched route declares a typed JSON body schema; all other content types (`text/plain`, `image/*`, `multipart/form-data`, etc.) leave `req.json == none` with raw `req.body` and `req.bytes` intact.
+- **Literals, discard binders, shorthand records & compound assignments:**
+  - Numeric literals support hex (`0xFF`), binary (`0b1010_0101`), and `_` digit separators (`1_000_000`, `1_000.25`) — lowering to the exact same `SmallInt` / `<NUM>` IR tokens.
+  - Bare `_` is accepted as a discard binder in `for _ in 0..n`, `_ = expr`, `catch _`, and function/closure parameters without triggering unused-variable warnings.
+  - `{id name done: false}` expands to `{id: id name: name done: false}`, and non-field-name space-call arguments work inside record values (`{plane: bytes.new 0}`).
   - `x += 1`, `obj.k += 1`, `col[i] -= 1` desugar to `<SET>`, `<SET_K>`, `<SET_I>`.
 - **String interpolation & `say`:**
   - `"$name has ${n + 1}"` lowers to `<STR_CAT> <ARITY:3> name S:" has " <ADD> n 1`.
   - `say Hello, $name!` enters raw text mode until EOL and supports `$var` / `${expr}` interpolation.
+- **Module-level immutable constants (`const` / `pub const`):**
+  - `const NAME = expr` and `pub const NAME = expr` declare immutable module-level bindings evaluated once at program startup and read in O(1) across functions and imported modules (0 new IR opcodes; lowers to cached `__const$` zero-arg `<DEF>`s).
 - **Multi-file modules (`use` / `pub`):**
-  - `use math_ext` loads sibling `math_ext.plang` (relative to the importing file), detects circular imports, and enforces visibility: only `pub fn` and `pub type` declarations are callable/accessible via `math_ext.<sym>`. Private `fn` helpers remain module-local.
+  - `use math_ext` loads sibling `math_ext.plang` (relative to the importing file), detects circular imports, and enforces visibility: only `pub fn`, `pub type`, and `pub const` declarations are callable/accessible via `math_ext.<sym>`. Private `fn` and `const` declarations remain module-local.
 - **Tier 3 AOT native Rust crates (`extern crate` / `extern fn`, 0 new opcodes):**
   - Declare external Cargo dependencies and typed Rust entry points directly in `.plang`:
     ```

@@ -196,6 +196,20 @@ pub const INTRINSIC_DOCS: &[IntrinsicDoc] = &[
     IntrinsicDoc { id: None, name: "assert", category: "test", min_arity: 1, max_arity: Some(2), params: "cond: any, [msg: str]", returns: "none", summary: "Assert cond is truthy; throws assertion fault otherwise", example: "assert (len xs > 0) \"non-empty\"" },
     IntrinsicDoc { id: None, name: "assert_eq", category: "test", min_arity: 2, max_arity: Some(3), params: "actual: any, expected: any, [msg: str]", returns: "none", summary: "Assert structural equality with structured diff on mismatch", example: "assert_eq (add 1 2) 3" },
     IntrinsicDoc { id: None, name: "assert_neq", category: "test", min_arity: 2, max_arity: Some(3), params: "actual: any, unexpected: any, [msg: str]", returns: "none", summary: "Assert structural inequality; throws assertion fault if equal", example: "assert_neq a b" },
+    IntrinsicDoc { id: None, name: "bytes.extend", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, src: bytes | str | list<int>", returns: "none", summary: "Append all bytes of src into dst in-place (zero intermediate allocation)", example: "bytes.extend dst chunk" },
+    IntrinsicDoc { id: None, name: "bytes.index_from", category: "bytes", min_arity: 3, max_arity: Some(3), params: "hay: bytes, needle: bytes | str | int, offset: int", returns: "int | none", summary: "Zero-copy search for needle in hay starting at offset; returns absolute index or none", example: "pos = bytes.index_from body delim start" },
+    IntrinsicDoc { id: None, name: "bytes.fill", category: "bytes", min_arity: 2, max_arity: Some(2), params: "buf: bytes, val: int", returns: "none", summary: "Fill every byte of buf in-place with byte val (0..=255)", example: "bytes.fill buf 0xFF" },
+    IntrinsicDoc { id: None, name: "bytes.copy_into", category: "bytes", min_arity: 5, max_arity: Some(5), params: "dst: bytes, dst_off: int, src: bytes, src_off: int, len: int", returns: "none", summary: "Copy len bytes from src[src_off..] into dst[dst_off..] in-place (supports aliasing)", example: "bytes.copy_into dst 0 src 4 16" },
+    IntrinsicDoc { id: None, name: "bytes.u16_be", category: "bytes", min_arity: 2, max_arity: Some(2), params: "buf: bytes, off: int", returns: "int", summary: "Read unsigned 16-bit big-endian integer at byte offset off", example: "marker = bytes.u16_be data pos" },
+    IntrinsicDoc { id: None, name: "bytes.u32_be", category: "bytes", min_arity: 2, max_arity: Some(2), params: "buf: bytes, off: int", returns: "int", summary: "Read unsigned 32-bit big-endian integer at byte offset off", example: "hdr = bytes.u32_be data 0" },
+    IntrinsicDoc { id: None, name: "bytes.u16_le", category: "bytes", min_arity: 2, max_arity: Some(2), params: "buf: bytes, off: int", returns: "int", summary: "Read unsigned 16-bit little-endian integer at byte offset off", example: "len16 = bytes.u16_le data pos" },
+    IntrinsicDoc { id: None, name: "bytes.u32_le", category: "bytes", min_arity: 2, max_arity: Some(2), params: "buf: bytes, off: int", returns: "int", summary: "Read unsigned 32-bit little-endian integer at byte offset off", example: "crc = bytes.u32_le data pos" },
+    IntrinsicDoc { id: None, name: "bytes.push_u16_be", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, val: int", returns: "none", summary: "Append 16-bit big-endian integer (low 16 bits of val) to dst in-place", example: "bytes.push_u16_be out 0xFFD8" },
+    IntrinsicDoc { id: None, name: "bytes.push_u32_be", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, val: int", returns: "none", summary: "Append 32-bit big-endian integer (low 32 bits of val) to dst in-place", example: "bytes.push_u32_be out 0x01020304" },
+    IntrinsicDoc { id: None, name: "bytes.push_u16_le", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, val: int", returns: "none", summary: "Append 16-bit little-endian integer (low 16 bits of val) to dst in-place", example: "bytes.push_u16_le out 0x1234" },
+    IntrinsicDoc { id: None, name: "bytes.push_u32_le", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, val: int", returns: "none", summary: "Append 32-bit little-endian integer (low 32 bits of val) to dst in-place", example: "bytes.push_u32_le out 0x12345678" },
+    IntrinsicDoc { id: None, name: "list.fill", category: "collections", min_arity: 2, max_arity: Some(2), params: "n: int, val: any", returns: "list", summary: "Construct an n-element mutable list initialized to val", example: "zeros = list.fill 64 0" },
+    IntrinsicDoc { id: None, name: "ushr", category: "math", min_arity: 2, max_arity: Some(2), params: "x: int, shift: int", returns: "int", summary: "Logical unsigned 64-bit right shift (zero-filling high bits)", example: "hi = ushr x 32" },
 ];
 
 /// Look up intrinsic documentation/arity metadata by canonical `.plang` name.
@@ -215,9 +229,9 @@ pub fn generate_cheatsheet() -> String {
     out.push_str("- GOTCHA negative args: `del ys -1` parses as `(del ys) - 1`! Write `del ys (-1)` or `del(ys, -1)`.\n");
     out.push_str("- GOTCHA nested calls in method/space calls: `xs.push chr (ord c)` passes 2 args! Parenthesize: `xs.push (chr (ord c))`.\n");
     out.push_str("- GOTCHA closures in `[...]`: comma-separate them (`task.all [fn -> a(), fn -> b()]`).\n");
-    out.push_str("- Data: list `[1 2 3]`, rec `{a: 1 b}` (shorthand `{b}`=`{b: b}`), dict `dict{\"k\": v}`, range `0..n`, slice `xs[a..b]`, optional `x?.k ?? def`, membership `x in col`, length `len col`, push `xs.push v`, pop `xs.pop()`.\n");
-    out.push_str("- Control: `if`/`elif`/`else`, `match x` (`pat -> body`, `_ -> ...`), `for x in iter`, `while cond`, `break`/`continue`, `ret expr`, `try ... catch e ...`, `fail msg`, `defer expr`, `say Hello $name!`, `out expr`.\n");
-    out.push_str("- Modules & API: `use mod`, `pub fn name p0 p1`, `pub type T {k: int}`, `get \"/p/:id:int\" req`, `post \"/p\" {k: str} req`, `fn test_*` / `test \"desc\"` with `assert`, `assert_eq`, `assert_neq`.\n\n");
+    out.push_str("- Data: list `[1 2 3]`, rec `{a: 1 b}` (shorthand `{b}`=`{b: b}`, `{buf: bytes.new 0}`), dict `dict{\"k\": v}`, hex/bin/sep numbers `0xFF` `0b1010_0101` `1_000_000`, range `0..n`, slice `xs[a..b]`, optional `x?.k ?? def`, membership `x in col`, length `len col`, push `xs.push v`, pop `xs.pop()`.\n");
+    out.push_str("- Control: `if`/`elif`/`else`, `match x` (`pat -> body`, `_ -> ...`), `for x in iter` / `for _ in 0..n`, `while cond`, `break`/`continue`, `ret expr`, `try ... catch e ...`, `fail msg`, `defer expr`, `say Hello $name!`, `out expr`.\n");
+    out.push_str("- Modules & API: `use mod`, `const K = expr` / `pub const K = expr` (once-initialized), `pub fn name p0 p1`, `pub type T {k: int}`, `get \"/p/:id:int\" req`, `post \"/p\" {k: str} req`, `fn test_*` / `test \"desc\"` with `assert`, `assert_eq`, `assert_neq`.\n\n");
 
     out.push_str("## Built-in Types (T:0..T:15)\n");
     for (i, (id, name)) in BUILTIN_TYPES.iter().enumerate() {
@@ -476,6 +490,13 @@ pub struct OutlineType {
 }
 
 #[derive(Debug, Clone)]
+pub struct OutlineConst {
+    pub name: String,
+    pub public: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct OutlineFn {
     pub name: String,
     pub public: bool,
@@ -505,6 +526,7 @@ pub struct FileOutline {
     pub path: String,
     pub imports: Vec<String>,
     pub types: Vec<OutlineType>,
+    pub consts: Vec<OutlineConst>,
     pub fns: Vec<OutlineFn>,
     pub routes: Vec<OutlineRoute>,
     pub extern_fns: Vec<OutlineExternFn>,
@@ -579,6 +601,7 @@ pub fn outline_path(path: &Path, include_private: bool) -> Result<ProjectOutline
 pub fn outline_program(path: &str, prog: &Program, include_private: bool) -> FileOutline {
     let mut imports = Vec::new();
     let mut types = Vec::new();
+    let mut consts = Vec::new();
     let mut fns = Vec::new();
     let mut routes = Vec::new();
     let mut extern_fns = Vec::new();
@@ -597,6 +620,17 @@ pub fn outline_program(path: &str, prog: &Program, include_private: bool) -> Fil
                         name: name.clone(),
                         public: *public,
                         fields: fields.clone(),
+                        line: span.line,
+                    });
+                }
+            }
+            TopItem::ConstDecl {
+                public, name, span, ..
+            } => {
+                if *public || include_private {
+                    consts.push(OutlineConst {
+                        name: name.clone(),
+                        public: *public,
                         line: span.line,
                     });
                 }
@@ -645,6 +679,7 @@ pub fn outline_program(path: &str, prog: &Program, include_private: bool) -> Fil
         path: path.to_string(),
         imports,
         types,
+        consts,
         fns,
         routes,
         extern_fns,
@@ -713,6 +748,7 @@ pub fn format_outline_text(outline: &ProjectOutline) -> String {
     let mut out = String::new();
     for f in &outline.files {
         let has_content = !f.types.is_empty()
+            || !f.consts.is_empty()
             || !f.fns.is_empty()
             || !f.routes.is_empty()
             || !f.extern_fns.is_empty()
@@ -728,6 +764,10 @@ pub fn format_outline_text(outline: &ProjectOutline) -> String {
             let vis = if t.public { "pub " } else { "" };
             let fields: Vec<String> = t.fields.iter().map(|(k, ty)| format!("{k}: {ty}")).collect();
             let _ = writeln!(out, "  {vis}type {} {{{}}}", t.name, fields.join(" "));
+        }
+        for c in &f.consts {
+            let vis = if c.public { "pub " } else { "" };
+            let _ = writeln!(out, "  {vis}const {}", c.name);
         }
         for func in &f.fns {
             let vis = if func.public { "pub " } else { "" };
@@ -794,6 +834,20 @@ pub fn format_outline_json(outline: &ProjectOutline) -> String {
                 let _ = write!(out, "{}:{}", json_str(k), json_str(ty));
             }
             out.push_str("}}");
+        }
+
+        out.push_str("],\"consts\":[");
+        for (ci, c) in f.consts.iter().enumerate() {
+            if ci > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"name\":{},\"public\":{},\"line\":{}}}",
+                json_str(&c.name),
+                c.public,
+                c.line
+            );
         }
 
         out.push_str("],\"fns\":[");

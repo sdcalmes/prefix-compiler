@@ -805,6 +805,24 @@ impl<'a> Emitter<'a> {
             self.params.push(self.fresh_param(i));
         }
 
+        if arity == 0
+            && let Some(const_name) = name.strip_prefix(crate::compiler::CONST_FN_PREFIX)
+        {
+            if is_pub {
+                self.out.push_str("pub ");
+            }
+            self.out.push_str("const ");
+            self.out.push_str(const_name);
+            self.out.push_str(" = ");
+            let rhs = self.format_expr(body, 0);
+            self.out.push_str(&rhs);
+            self.out.push('\n');
+            self.params = saved_params;
+            self.locals = saved_locals;
+            self.local_counter = saved_counter;
+            return;
+        }
+
         if !is_pub && arity == 0 && let Some(desc) = name.strip_prefix("test:") {
             self.out.push_str("test ");
             self.out.push_str(&format!("{desc:?}"));
@@ -1367,6 +1385,14 @@ impl<'a> Emitter<'a> {
             }
 
             Node::Call { target, args } => {
+                // Re-sugar 0-arg calls to `__const$NAME` back into bare `NAME`
+                if args.is_empty()
+                    && let Node::FnRef(fid) = target.as_ref()
+                    && let Some(fname) = self.tables.fn_name(*fid)
+                    && let Some(const_name) = fname.strip_prefix(crate::compiler::CONST_FN_PREFIX)
+                {
+                    return (PREC_ATOM, const_name.to_string());
+                }
                 // Re-sugar `pop(xs)` -> `xs.pop()` (lossless with compiler.rs #100 sugar)
                 if matches!(target.as_ref(), Node::FnRef(100))
                     && args.len() == 1

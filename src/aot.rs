@@ -310,6 +310,19 @@ fn emit_generated_module_code_with_harness(
     }
 
     // 3. Emit each user function as a native Rust `fn fn_<id>(rt: &mut Rt, p0: &Val, ...) -> Res`
+    let mut const_slots: HashMap<u16, (usize, String)> = HashMap::new();
+    let mut const_order: Vec<u16> = Vec::new();
+    for &(fn_id, arity, _, _) in &fn_defs {
+        if arity == 0
+            && let Some(fname) = module.tables.fn_name(fn_id)
+            && let Some(disp) = fname.strip_prefix(crate::compiler::CONST_FN_PREFIX)
+        {
+            let slot = const_order.len();
+            const_order.push(fn_id);
+            const_slots.insert(fn_id, (slot, disp.to_string()));
+        }
+    }
+
     let mut cg = Codegen {
         tokens,
         strs: &module.tables.strs,
@@ -342,6 +355,45 @@ fn emit_generated_module_code_with_harness(
             ));
         }
 
+        if let Some((slot, disp)) = const_slots.get(&fn_id) {
+            let _ = writeln!(out, "    if let Some(v) = rt.const_cache.get({slot}).and_then(|o| o.as_ref()) {{");
+            out.push_str("        return Ok(v.clone());\n");
+            out.push_str("    }\n");
+            let _ = writeln!(out, "    if rt.const_initializing.get({slot}).copied().unwrap_or(false) {{");
+            let _ = writeln!(
+                out,
+                "        return Err(Sig::Err(format!(\"circular constant initialization involving `{disp}`\")));"
+            );
+            out.push_str("    }\n");
+            let _ = writeln!(out, "    if rt.const_cache.len() <= {slot} {{ rt.init_const_slots({slot} + 1); }}");
+            let _ = writeln!(out, "    rt.const_initializing[{slot}] = true;");
+            out.push_str("    let __const_res = rt.with_call_depth(|rt| {\n");
+            if needs_ret_sig {
+                if has_defer {
+                    out.push_str("        let __defer_base = rt.defers.len();\n");
+                }
+                let _ = writeln!(out, "        let __res: Res = (|| -> Res {{ Ok({expr_code}) }})();");
+                if has_defer {
+                    out.push_str("        if rt.defers.len() > __defer_base {\n");
+                    out.push_str("            rt.run_defers(__defer_base);\n");
+                    out.push_str("        }\n");
+                }
+                out.push_str("        match __res {\n");
+                out.push_str("            Ok(v) | Err(Sig::Ret(v)) => Ok(v),\n");
+                out.push_str("            Err(e) => Err(e),\n");
+                out.push_str("        }\n");
+            } else {
+                let _ = writeln!(out, "        Ok({expr_code})");
+            }
+            out.push_str("    });\n");
+            let _ = writeln!(out, "    rt.const_initializing[{slot}] = false;");
+            out.push_str("    let __const_val = __const_res?;\n");
+            let _ = writeln!(out, "    rt.const_cache[{slot}] = Some(__const_val.clone());");
+            out.push_str("    Ok(__const_val)\n");
+            out.push_str("}\n\n");
+            continue;
+        }
+
         out.push_str("    rt.with_call_depth(|rt| {\n");
         if needs_ret_sig {
             if has_defer {
@@ -363,6 +415,16 @@ fn emit_generated_module_code_with_harness(
         out.push_str("    })\n");
         out.push_str("}\n\n");
     }
+
+    // 3a. Emit startup module-level constant initializer
+    out.push_str("fn __init_all_consts(rt: &mut Rt) -> Res {\n");
+    if !const_order.is_empty() {
+        let _ = writeln!(out, "    rt.init_const_slots({});", const_order.len());
+        for &cid in &const_order {
+            let _ = writeln!(out, "    let _ = fn_{cid}(rt)?;");
+        }
+    }
+    out.push_str("    Ok(Val::None)\n}\n\n");
 
     // 3b. Emit typed marshaling wrappers for `extern fn` declarations
     for ef in &module.externs.fns {
@@ -437,13 +499,15 @@ fn emit_generated_module_code_with_harness(
         AotHarnessMode::Normal => {
             out.push_str("fn main() {\n");
             out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+            out.push_str("    let res: Res = __init_all_consts(&mut rt).and_then(|_| {\n");
             if let Some(mid) = main_id {
-                let _ = writeln!(out, "    let res = fn_{mid}(&mut rt);");
+                let _ = writeln!(out, "        fn_{mid}(&mut rt)");
             } else if bare_expr.is_some() {
-                out.push_str("    let res = __run_bare(&mut rt);\n");
+                out.push_str("        __run_bare(&mut rt)\n");
             } else {
-                out.push_str("    let res: Res = Ok(Val::None);\n");
+                out.push_str("        Ok(Val::None)\n");
             }
+            out.push_str("    });\n");
             out.push_str("    match res {\n");
             out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
             out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
@@ -466,7 +530,7 @@ fn emit_generated_module_code_with_harness(
             out.push_str("fn main() {\n");
             out.push_str("    let target = std::env::args().nth(1).unwrap_or_default();\n");
             out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
-            out.push_str("    let res: Res = match target.as_str() {\n");
+            out.push_str("    let res: Res = __init_all_consts(&mut rt).and_then(|_| match target.as_str() {\n");
             for &(fn_id, arity, _, _) in &fn_defs {
                 if arity == 0
                     && let Some(fname) = module.tables.fn_name(fn_id)
@@ -480,7 +544,7 @@ fn emit_generated_module_code_with_harness(
             out.push_str(
                 "        other => Err(Sig::Err(format!(\"unknown test function `{other}`\"))),\n",
             );
-            out.push_str("    };\n");
+            out.push_str("    });\n");
             out.push_str("    match res {\n");
             out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
             out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
@@ -522,6 +586,14 @@ fn emit_generated_module_code_with_harness(
             out.push_str("    let warmup: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);\n");
             out.push_str("    let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10);\n");
             out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+            out.push_str("    if let Err(e) = __init_all_consts(&mut rt) {\n");
+            out.push_str("        match e {\n");
+            out.push_str("            Sig::Throw(v) => { eprintln!(\"uncaught fault: {}\", v.format_rt(&rt)); std::process::exit(1); }\n");
+            out.push_str("            Sig::Err(m) => { eprintln!(\"runtime error: {m}\"); std::process::exit(1); }\n");
+            out.push_str("            Sig::Exit(c) => std::process::exit(c),\n");
+            out.push_str("            _ => { eprintln!(\"runtime error: unexpected signal\"); std::process::exit(1); }\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
             out.push_str("    for _ in 0..warmup {\n");
             out.push_str("        if let Err(e) = __invoke_bench(&mut rt, target) {\n");
             out.push_str("            match e {\n");

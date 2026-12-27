@@ -42,7 +42,18 @@ pub fn parse_expr_str(source: &str) -> Result<Expr, ParseError> {
     })?;
     let mut p = Parser::new(tokens);
     p.skip_newlines();
-    p.parse_expr(true)
+    p.parse_expr_mode(SpaceCallMode::Full)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceCallMode {
+    /// Full space-call syntax (`f a b`) in statements, parens, and pipe LHS.
+    Full,
+    /// Record-value syntax (`{plane: bytes.new 0}`): allows space-call args that cannot
+    /// be shorthand field names or `key:` field starts.
+    RecordValue,
+    /// Space calls disabled (inside `[a b]` and parenthesized call args).
+    None,
 }
 
 struct Parser {
@@ -114,6 +125,23 @@ impl Parser {
         }
     }
 
+    fn expect_ident_or_discard(&mut self) -> Result<String, ParseError> {
+        match self.peek_kind().clone() {
+            LexKind::Ident(name) => {
+                self.advance();
+                Ok(name)
+            }
+            LexKind::Underscore => {
+                self.advance();
+                Ok("_".to_string())
+            }
+            other => Err(ParseError {
+                message: format!("expected identifier or `_`, found {other:?}"),
+                span: self.span(),
+            }),
+        }
+    }
+
     fn expect_field_name(&mut self) -> Result<String, ParseError> {
         if let Some(name) = self.peek_kind().as_field_name() {
             let owned = name.to_string();
@@ -147,11 +175,18 @@ impl Parser {
                 match self.peek_kind() {
                     LexKind::Fn => self.parse_fn_decl(true, sp),
                     LexKind::Type => self.parse_type_decl(true, sp),
+                    LexKind::Const => self.parse_const_decl(true, sp),
                     other => Err(ParseError {
-                        message: format!("expected `fn` or `type` after `pub`, found {other:?}"),
+                        message: format!(
+                            "expected `fn`, `type`, or `const` after `pub`, found {other:?}"
+                        ),
                         span: self.span(),
                     }),
                 }
+            }
+            LexKind::Const => {
+                let sp = self.span();
+                self.parse_const_decl(false, sp)
             }
             LexKind::Type => {
                 let sp = self.span();
@@ -414,6 +449,20 @@ impl Parser {
         })
     }
 
+    fn parse_const_decl(&mut self, public: bool, sp: Span) -> Result<TopItem, ParseError> {
+        self.expect(&LexKind::Const)?;
+        let name = self.expect_ident()?;
+        self.expect(&LexKind::Eq)?;
+        let value = self.parse_expr(true)?;
+        self.consume_stmt_end();
+        Ok(TopItem::ConstDecl {
+            public,
+            name,
+            value,
+            span: sp,
+        })
+    }
+
     fn parse_schema_fields(&mut self) -> Result<Vec<(String, String)>, ParseError> {
         self.expect(&LexKind::LBrace)?;
         let mut fields = Vec::new();
@@ -438,15 +487,15 @@ impl Parser {
         if matches!(self.peek_kind(), LexKind::LParen) {
             self.advance();
             while !matches!(self.peek_kind(), LexKind::RParen | LexKind::Eof) {
-                params.push(self.expect_ident()?);
+                params.push(self.expect_ident_or_discard()?);
                 if matches!(self.peek_kind(), LexKind::Comma) {
                     self.advance();
                 }
             }
             self.expect(&LexKind::RParen)?;
         } else {
-            while matches!(self.peek_kind(), LexKind::Ident(_)) {
-                params.push(self.expect_ident()?);
+            while matches!(self.peek_kind(), LexKind::Ident(_) | LexKind::Underscore) {
+                params.push(self.expect_ident_or_discard()?);
             }
         }
         let body = self.parse_block()?;
@@ -758,7 +807,7 @@ impl Parser {
 
     fn parse_for_stmt(&mut self) -> Result<StmtKind, ParseError> {
         self.expect(&LexKind::For)?;
-        let var = self.expect_ident()?;
+        let var = self.expect_ident_or_discard()?;
         self.expect(&LexKind::In)?;
         let iter = self.parse_expr(true)?;
         let body = self.parse_block()?;
@@ -798,12 +847,22 @@ impl Parser {
     // =========================================================================
 
     /// Parse an expression. `allow_space_call` enables juxtaposition calls like `f a b`;
-    /// it is disabled inside whitespace-delimited lists `[a b]`, records `{a: x b}`, and arg lists.
+    /// it is disabled inside whitespace-delimited lists `[a b]` and arg lists, while record
+    /// values use `SpaceCallMode::RecordValue` so `{plane: bytes.new 0}` parses cleanly.
     fn parse_expr(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
+        let mode = if allow_space_call {
+            SpaceCallMode::Full
+        } else {
+            SpaceCallMode::None
+        };
+        self.parse_expr_mode(mode)
+    }
+
+    fn parse_expr_mode(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
         if matches!(self.peek_kind(), LexKind::Fn) {
             return self.parse_closure();
         }
-        self.parse_pipe(allow_space_call)
+        self.parse_pipe(mode)
     }
 
     fn parse_closure(&mut self) -> Result<Expr, ParseError> {
@@ -811,7 +870,7 @@ impl Parser {
         self.expect(&LexKind::Fn)?;
         let mut params = Vec::new();
         while !matches!(self.peek_kind(), LexKind::Arrow | LexKind::Eof) {
-            params.push(self.expect_ident()?);
+            params.push(self.expect_ident_or_discard()?);
             if matches!(self.peek_kind(), LexKind::Comma) {
                 self.advance();
             }
@@ -832,8 +891,8 @@ impl Parser {
         })
     }
 
-    fn parse_pipe(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_coalesce(allow_space_call)?;
+    fn parse_pipe(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_coalesce(mode)?;
         while matches!(self.peek_kind(), LexKind::Pipe) {
             let sp = self.span();
             self.advance();
@@ -842,7 +901,7 @@ impl Parser {
             // - Otherwise parse callee (postfix) followed by zero or more full-precedence args
             //   (allowing `items | find it.id == id`, `xs | replace "a" "b"`, `xs | sum`, etc.)
             if matches!(self.peek_kind(), LexKind::Ident(s) if s == "it") {
-                let expr = self.parse_coalesce(false)?;
+                let expr = self.parse_coalesce(SpaceCallMode::None)?;
                 lhs = Expr {
                     kind: ExprKind::Pipe {
                         lhs: Box::new(lhs),
@@ -869,7 +928,7 @@ impl Parser {
                                 args.push(self.parse_closure()?);
                                 break;
                             } else {
-                                args.push(self.parse_coalesce(false)?);
+                                args.push(self.parse_coalesce(SpaceCallMode::None)?);
                             }
                         }
                         callee
@@ -888,12 +947,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_coalesce(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_or(allow_space_call)?;
+    fn parse_coalesce(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_or(mode)?;
         while matches!(self.peek_kind(), LexKind::Coalesce) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_or(allow_space_call)?;
+            let rhs = self.parse_or(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::Coalesce, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -902,12 +961,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_or(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_and(allow_space_call)?;
+    fn parse_or(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_and(mode)?;
         while matches!(self.peek_kind(), LexKind::Or) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_and(allow_space_call)?;
+            let rhs = self.parse_and(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -916,12 +975,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_and(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_not(allow_space_call)?;
+    fn parse_and(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_not(mode)?;
         while matches!(self.peek_kind(), LexKind::And) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_not(allow_space_call)?;
+            let rhs = self.parse_not(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::And, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -930,21 +989,21 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_not(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
+    fn parse_not(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
         if matches!(self.peek_kind(), LexKind::Not) {
             let sp = self.span();
             self.advance();
-            let operand = self.parse_not(allow_space_call)?;
+            let operand = self.parse_not(mode)?;
             return Ok(Expr {
                 kind: ExprKind::Unary(UnaryOp::Not, Box::new(operand)),
                 span: sp,
             });
         }
-        self.parse_comparison(allow_space_call)
+        self.parse_comparison(mode)
     }
 
-    fn parse_comparison(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bor(allow_space_call)?;
+    fn parse_comparison(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_bor(mode)?;
         loop {
             let sp = self.span();
             let op = match self.peek_kind() {
@@ -958,7 +1017,7 @@ impl Parser {
                 LexKind::Not if matches!(self.peek_at(1), LexKind::In) => {
                     self.advance();
                     self.advance();
-                    let rhs = self.parse_bor(allow_space_call)?;
+                    let rhs = self.parse_bor(mode)?;
                     lhs = Expr {
                         kind: ExprKind::Unary(
                             UnaryOp::Not,
@@ -974,7 +1033,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let rhs = self.parse_bor(allow_space_call)?;
+            let rhs = self.parse_bor(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -983,12 +1042,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_bor(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bxor(allow_space_call)?;
+    fn parse_bor(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_bxor(mode)?;
         while matches!(self.peek_kind(), LexKind::Bor) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_bxor(allow_space_call)?;
+            let rhs = self.parse_bxor(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::Bor, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -997,12 +1056,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_bxor(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_band(allow_space_call)?;
+    fn parse_bxor(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_band(mode)?;
         while matches!(self.peek_kind(), LexKind::Bxor) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_band(allow_space_call)?;
+            let rhs = self.parse_band(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::Bxor, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1011,12 +1070,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_band(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_shift(allow_space_call)?;
+    fn parse_band(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_shift(mode)?;
         while matches!(self.peek_kind(), LexKind::Band) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_shift(allow_space_call)?;
+            let rhs = self.parse_shift(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(BinOp::Band, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1025,8 +1084,8 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_shift(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_range(allow_space_call)?;
+    fn parse_shift(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_range(mode)?;
         loop {
             let sp = self.span();
             let op = match self.peek_kind() {
@@ -1035,7 +1094,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let rhs = self.parse_range(allow_space_call)?;
+            let rhs = self.parse_range(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1044,12 +1103,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_range(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let lhs = self.parse_additive(allow_space_call)?;
+    fn parse_range(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let lhs = self.parse_additive(mode)?;
         if matches!(self.peek_kind(), LexKind::DotDot) {
             let sp = self.span();
             self.advance();
-            let rhs = self.parse_additive(allow_space_call)?;
+            let rhs = self.parse_additive(mode)?;
             return Ok(Expr {
                 kind: ExprKind::Binary(BinOp::Range, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1058,8 +1117,8 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_additive(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_multiplicative(allow_space_call)?;
+    fn parse_additive(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_multiplicative(mode)?;
         loop {
             let sp = self.span();
             let op = match self.peek_kind() {
@@ -1068,7 +1127,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let rhs = self.parse_multiplicative(allow_space_call)?;
+            let rhs = self.parse_multiplicative(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1077,8 +1136,8 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_multiplicative(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_unary(allow_space_call)?;
+    fn parse_multiplicative(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_unary(mode)?;
         loop {
             let sp = self.span();
             let op = match self.peek_kind() {
@@ -1089,7 +1148,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let rhs = self.parse_unary(allow_space_call)?;
+            let rhs = self.parse_unary(mode)?;
             lhs = Expr {
                 kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
                 span: sp,
@@ -1098,12 +1157,12 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
+    fn parse_unary(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
         let sp = self.span();
         match self.peek_kind() {
             LexKind::Minus => {
                 self.advance();
-                let operand = self.parse_unary(allow_space_call)?;
+                let operand = self.parse_unary(mode)?;
                 // Fold negative numeric literals directly so `-5` emits `<NUM> <I-> <ARITY:1> 5`
                 match operand.kind {
                     ExprKind::Int(v) => Ok(Expr {
@@ -1122,7 +1181,7 @@ impl Parser {
             }
             LexKind::Bnot => {
                 self.advance();
-                let operand = self.parse_unary(allow_space_call)?;
+                let operand = self.parse_unary(mode)?;
                 Ok(Expr {
                     kind: ExprKind::Unary(UnaryOp::Bnot, Box::new(operand)),
                     span: sp,
@@ -1136,16 +1195,16 @@ impl Parser {
                     span: sp,
                 })
             }
-            _ => self.parse_pow(allow_space_call),
+            _ => self.parse_pow(mode),
         }
     }
 
-    fn parse_pow(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
-        let base = self.parse_call_or_postfix(allow_space_call)?;
+    fn parse_pow(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
+        let base = self.parse_call_or_postfix(mode)?;
         if matches!(self.peek_kind(), LexKind::Pow) {
             let sp = self.span();
             self.advance();
-            let exp = self.parse_unary(allow_space_call)?;
+            let exp = self.parse_unary(mode)?;
             return Ok(Expr {
                 kind: ExprKind::Binary(BinOp::Pow, Box::new(base), Box::new(exp)),
                 span: sp,
@@ -1154,20 +1213,20 @@ impl Parser {
         Ok(base)
     }
 
-    fn parse_call_or_postfix(&mut self, allow_space_call: bool) -> Result<Expr, ParseError> {
+    fn parse_call_or_postfix(&mut self, mode: SpaceCallMode) -> Result<Expr, ParseError> {
         let expr = self.parse_postfix()?;
-        if !allow_space_call || !is_space_callable(&expr.kind) {
+        if mode == SpaceCallMode::None || !is_space_callable(&expr.kind) {
             return Ok(expr);
         }
 
         // Check if followed on the same line by one or more space-separated argument atoms
-        if !self.can_start_space_arg() {
+        if !self.can_start_space_arg_in_mode(mode) {
             return Ok(expr);
         }
 
         let sp = expr.span;
         let mut args = Vec::new();
-        while self.can_start_space_arg() {
+        while self.can_start_space_arg_in_mode(mode) {
             if matches!(self.peek_kind(), LexKind::Fn) {
                 args.push(self.parse_closure()?);
                 break;
@@ -1182,6 +1241,31 @@ impl Parser {
             },
             span: sp,
         })
+    }
+
+    fn can_start_space_arg_in_mode(&self, mode: SpaceCallMode) -> bool {
+        match mode {
+            SpaceCallMode::None => false,
+            SpaceCallMode::Full => self.can_start_space_arg(),
+            SpaceCallMode::RecordValue => {
+                !self.is_record_field_start()
+                    && matches!(
+                        self.peek_kind(),
+                        LexKind::Int(_)
+                            | LexKind::Float(_)
+                            | LexKind::Str(_)
+                            | LexKind::InterpStr(_)
+                            | LexKind::None
+                            | LexKind::True
+                            | LexKind::False
+                            | LexKind::LBracket
+                            | LexKind::LBrace
+                            | LexKind::Dict
+                            | LexKind::LParen
+                            | LexKind::Fn
+                    )
+            }
+        }
     }
 
     fn can_start_space_arg(&self) -> bool {
@@ -1387,7 +1471,7 @@ impl Parser {
                     let key = self.expect_field_name()?;
                     let val = if matches!(self.peek_kind(), LexKind::Colon) {
                         self.advance();
-                        self.parse_expr(false)?
+                        self.parse_expr_mode(SpaceCallMode::RecordValue)?
                     } else {
                         // Shorthand `{name}` -> `{name: name}`
                         Expr {

@@ -62,6 +62,7 @@ pub enum LexKind {
     Len,
     Dict,
     Extern,
+    Const,
 
     // Operators & Punctuation
     Arrow,        // ->
@@ -142,6 +143,7 @@ impl LexKind {
             LexKind::Len => Some("len"),
             LexKind::Dict => Some("dict"),
             LexKind::Extern => Some("extern"),
+            LexKind::Const => Some("const"),
             _ => None,
         }
     }
@@ -551,11 +553,12 @@ impl<'a> Lexer<'a> {
         // Hex or binary prefix
         if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'x' | b'X' | b'b' | b'B')) {
             let radix_ch = self.peek_at(1).unwrap();
+            let is_hex = radix_ch == b'x' || radix_ch == b'X';
             self.advance_byte();
             self.advance_byte();
             let digits_start = self.pos;
             while let Some(b) = self.peek() {
-                let valid = if radix_ch == b'x' || radix_ch == b'X' {
+                let valid = if is_hex {
                     b.is_ascii_hexdigit() || b == b'_'
                 } else {
                     b == b'0' || b == b'1' || b == b'_'
@@ -566,16 +569,28 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
+            if let Some(bad) = self.peek()
+                && bad.is_ascii_alphanumeric()
+            {
+                let kind_name = if is_hex { "hex" } else { "binary" };
+                return Err(LexError {
+                    message: format!("invalid digit `{}` in {kind_name} literal", bad as char),
+                    span: start_span,
+                });
+            }
             let raw = self.src[digits_start..self.pos].replace('_', "");
-            let radix = if radix_ch == b'x' || radix_ch == b'X' {
-                16
-            } else {
-                2
-            };
-            let v = i64::from_str_radix(&raw, radix).map_err(|e| LexError {
+            if raw.is_empty() {
+                let kind_name = if is_hex { "hex" } else { "binary" };
+                return Err(LexError {
+                    message: format!("empty {kind_name} integer literal"),
+                    span: start_span,
+                });
+            }
+            let radix = if is_hex { 16 } else { 2 };
+            let v = u64::from_str_radix(&raw, radix).map_err(|e| LexError {
                 message: format!("invalid integer literal: {e}"),
                 span: start_span,
-            })?;
+            })? as i64;
             return Ok(LexKind::Int(v));
         }
 
@@ -938,6 +953,7 @@ fn keyword_or_ident(s: String) -> LexKind {
         "len" => LexKind::Len,
         "dict" => LexKind::Dict,
         "extern" => LexKind::Extern,
+        "const" => LexKind::Const,
         _ => LexKind::Ident(s),
     }
 }

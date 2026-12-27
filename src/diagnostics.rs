@@ -359,6 +359,8 @@ pub fn lint_program(
         user_fns: HashMap::new(),
         extern_fns: HashMap::new(),
         imported_fns: HashMap::new(),
+        user_consts: HashMap::new(),
+        imported_consts: HashSet::new(),
         type_schemas: HashMap::new(),
         imports: Vec::new(),
         used_imports: HashSet::new(),
@@ -399,6 +401,10 @@ struct Linter<'a> {
     extern_fns: HashMap<String, usize>,
     /// Imported local module public fns: "alias.fn" -> param count
     imported_fns: HashMap<String, usize>,
+    /// Module-level `const` declarations in this file: name -> inferred type
+    user_consts: HashMap<String, StaticType>,
+    /// Imported local module public constants: "alias.CONST"
+    imported_consts: HashSet<String>,
     /// Declared type schemas: name -> fields
     type_schemas: HashMap<String, Vec<(String, String)>>,
     /// Top-level `use` imports: (alias, full_module, span)
@@ -440,6 +446,9 @@ impl<'a> Linter<'a> {
                 TopItem::TypeDecl { name, fields, .. } => {
                     self.type_schemas.insert(name.clone(), fields.clone());
                 }
+                TopItem::ConstDecl { name, .. } => {
+                    self.user_consts.insert(name.clone(), StaticType::Unknown);
+                }
                 TopItem::FnDecl { name, params, .. } => {
                     self.user_fns.insert(name.clone(), params.len());
                 }
@@ -478,6 +487,13 @@ impl<'a> Linter<'a> {
                         self.imported_fns
                             .insert(format!("{alias}.{name}"), params.len());
                     }
+                    TopItem::ConstDecl {
+                        public: true,
+                        name,
+                        ..
+                    } => {
+                        self.imported_consts.insert(format!("{alias}.{name}"));
+                    }
                     TopItem::TypeDecl {
                         public: true,
                         name,
@@ -503,6 +519,17 @@ impl<'a> Linter<'a> {
         let mut top_stmts: Vec<&Stmt> = Vec::new();
         for item in &program.items {
             match item {
+                TopItem::ConstDecl {
+                    name, value, span, ..
+                } => {
+                    self.check_shadowing(name, *span);
+                    let mut const_scopes = vec![Scope {
+                        vars: HashMap::new(),
+                        field_schemas: HashMap::new(),
+                    }];
+                    let ty = self.check_expr(value, &mut const_scopes);
+                    self.user_consts.insert(name.clone(), ty);
+                }
                 TopItem::FnDecl {
                     params, body, span, ..
                 } => {
@@ -809,16 +836,18 @@ impl<'a> Linter<'a> {
                     vars: HashMap::new(),
                     field_schemas: HashMap::new(),
                 };
-                loop_scope.vars.insert(
-                    var.clone(),
-                    VarInfo {
-                        span: stmt.span,
-                        ty: StaticType::Unknown,
-                        read: false,
-                        is_param: false,
-                        is_int_list_buf: false,
-                    },
-                );
+                if var != "_" {
+                    loop_scope.vars.insert(
+                        var.clone(),
+                        VarInfo {
+                            span: stmt.span,
+                            ty: StaticType::Unknown,
+                            read: false,
+                            is_param: false,
+                            is_int_list_buf: false,
+                        },
+                    );
+                }
                 scopes.push(loop_scope);
                 self.loop_depth += 1;
                 self.check_block(body, scopes);
@@ -957,6 +986,8 @@ impl<'a> Linter<'a> {
                     let ty = info.ty.clone();
                     Self::mark_read(scopes, name);
                     ty
+                } else if let Some(ty) = self.user_consts.get(name) {
+                    ty.clone()
                 } else if self.user_fns.contains_key(name)
                     || lookup_intrinsic(name).is_some()
                     || is_ext_intrinsic(name)
@@ -1048,12 +1079,17 @@ impl<'a> Linter<'a> {
                 let qualified = flatten_dotted_expr(obj, field);
                 if let Some((root, qname)) = qualified
                     && Self::lookup_var(scopes, root).is_none()
-                    && (lookup_intrinsic(&qname).is_some()
+                {
+                    if self.imported_consts.contains(&qname) {
+                        return StaticType::Unknown;
+                    }
+                    if lookup_intrinsic(&qname).is_some()
                         || is_ext_intrinsic(&qname)
                         || self.imported_fns.contains_key(&qname)
-                        || self.extern_fns.contains_key(&qname))
-                {
-                    return StaticType::Fn;
+                        || self.extern_fns.contains_key(&qname)
+                    {
+                        return StaticType::Fn;
+                    }
                 }
                 self.check_expr(obj, scopes);
                 StaticType::Unknown

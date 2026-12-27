@@ -304,6 +304,7 @@ enum TopGroup {
     Use,
     Extern,
     Type,
+    Const,
     Fn,
     Stmt,
 }
@@ -313,6 +314,7 @@ fn top_group(item: &TopItem) -> TopGroup {
         TopItem::Use { .. } => TopGroup::Use,
         TopItem::ExternCrate { .. } | TopItem::ExternFn { .. } => TopGroup::Extern,
         TopItem::TypeDecl { .. } => TopGroup::Type,
+        TopItem::ConstDecl { .. } => TopGroup::Const,
         TopItem::FnDecl { .. } => TopGroup::Fn,
         TopItem::Stmt(_) => TopGroup::Stmt,
     }
@@ -322,6 +324,7 @@ fn top_item_line(item: &TopItem) -> usize {
     match item {
         TopItem::Use { span, .. }
         | TopItem::TypeDecl { span, .. }
+        | TopItem::ConstDecl { span, .. }
         | TopItem::FnDecl { span, .. }
         | TopItem::ExternCrate { span, .. }
         | TopItem::ExternFn { span, .. } => span.line,
@@ -565,6 +568,23 @@ impl AstFormatter {
                     self.out.push_str(t);
                 }
                 self.out.push('}');
+                self.append_inline_comment(span.line);
+                self.out.push('\n');
+            }
+            TopItem::ConstDecl {
+                public,
+                name,
+                value,
+                span,
+            } => {
+                if *public {
+                    self.out.push_str("pub ");
+                }
+                self.out.push_str("const ");
+                self.out.push_str(name);
+                self.out.push_str(" = ");
+                let val_s = indent_multiline(&self.format_stmt_expr(value), 0);
+                self.out.push_str(&val_s);
                 self.append_inline_comment(span.line);
                 self.out.push('\n');
             }

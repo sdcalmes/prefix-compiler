@@ -7,8 +7,11 @@
 //! - Desugaring of pipes (`|`), implicit `it` lambdas, shorthand records, compound assignments,
 //!   string interpolation (`<STR_CAT>`), `.push`, and declarative HTTP routes with hoisted schemas.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+
+/// Reserved prefix for zero-arg constant initializer `<DEF>` functions lowered from `const` / `pub const`.
+pub const CONST_FN_PREFIX: &str = "__const$";
 
 use crate::ast::{
     AssignTarget, BinOp, CompoundOp, Expr, ExprKind, HttpMethod, Pattern, Program, RouteDecl, Stmt,
@@ -104,6 +107,8 @@ struct Compiler {
     loop_depth: usize,
     /// Counter for synthetic route schema names.
     route_schema_counter: usize,
+    /// Module-level immutable constants (`const_name -> synthetic __const$ fn_id`).
+    consts: HashMap<String, u16>,
 }
 
 impl Compiler {
@@ -119,6 +124,7 @@ impl Compiler {
             locals: Vec::new(),
             loop_depth: 0,
             route_schema_counter: 0,
+            consts: HashMap::new(),
         }
     }
 
@@ -238,6 +244,18 @@ impl Compiler {
                 TopItem::TypeDecl { name, .. } => {
                     has_decls = true;
                     self.tables.intern_type_placeholder(name);
+                }
+                TopItem::ConstDecl { name, span, .. } => {
+                    has_decls = true;
+                    if self.consts.contains_key(name) {
+                        return Err(CompileError {
+                            message: format!("duplicate constant `{name}`"),
+                            span: *span,
+                        });
+                    }
+                    let synth = format!("{CONST_FN_PREFIX}{name}");
+                    let fid = self.tables.intern_fn(&synth);
+                    self.consts.insert(name.clone(), fid);
                 }
                 TopItem::FnDecl { name, .. } => {
                     has_decls = true;
@@ -366,6 +384,32 @@ impl Compiler {
                         self.emit_type_id(type_id, *span);
                     }
                 }
+                TopItem::ConstDecl {
+                    public,
+                    name,
+                    value,
+                    span,
+                } => {
+                    let fn_id = self.consts[name];
+                    self.emit_op(Opcode::Def, *span);
+                    self.emit_fn_id(fn_id, *span);
+                    self.emit(Token::Arity(0), *span);
+
+                    let saved_params = std::mem::take(&mut self.def_params);
+                    let saved_locals = std::mem::take(&mut self.locals);
+                    let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+
+                    self.compile_expr(value)?;
+
+                    self.def_params = saved_params;
+                    self.locals = saved_locals;
+                    self.loop_depth = saved_loop;
+
+                    if *public {
+                        self.emit_op(Opcode::Export, *span);
+                        self.emit_fn_id(fn_id, *span);
+                    }
+                }
                 TopItem::FnDecl {
                     public,
                     name,
@@ -470,6 +514,12 @@ impl Compiler {
             let already_bound =
                 self.resolve_local(name).is_some() || self.resolve_param(name).is_some();
             if !already_bound {
+                if self.consts.contains_key(name) {
+                    return Err(CompileError {
+                        message: format!("cannot reassign immutable constant `{name}`"),
+                        span: stmts[0].span,
+                    });
+                }
                 let op = if mutated.contains(name) {
                     Opcode::Box
                 } else {
@@ -594,6 +644,14 @@ impl Compiler {
                 match target {
                     AssignTarget::Var(name) => {
                         let Some(local_idx) = self.resolve_local(name) else {
+                            if self.consts.contains_key(name) {
+                                return Err(CompileError {
+                                    message: format!(
+                                        "cannot reassign immutable constant `{name}`"
+                                    ),
+                                    span: sp,
+                                });
+                            }
                             return Err(CompileError {
                                 message: format!("unbound variable `{name}` in compound assignment"),
                                 span: sp,
@@ -921,6 +979,10 @@ impl Compiler {
                     self.emit(Token::Local(d), sp);
                 } else if let Some(i) = self.resolve_param(name) {
                     self.emit(Token::Param(i), sp);
+                } else if let Some(&const_fid) = self.consts.get(name) {
+                    self.emit_op(Opcode::Call, sp);
+                    self.emit_fn_id(const_fid, sp);
+                    self.emit(Token::Arity(0), sp);
                 } else if let Some(fid) = self.tables.lookup_user_fn(name) {
                     self.emit_fn_id(fid, sp);
                 } else if let Some(id) = lookup_intrinsic(name) {
@@ -949,11 +1011,17 @@ impl Compiler {
                 self.compile_chunked_dict(entries, sp)?;
             }
             ExprKind::GetField(obj, field) => {
-                // Check for namespaced stdlib intrinsic, extended stdlib (`db.*`), or extern/module fn
+                // Check for namespaced stdlib intrinsic, extended stdlib (`db.*`), module const, or extern/module fn
                 if let Some((root, qualified)) = flatten_dotted_name(obj, field) {
                     let is_var =
                         self.resolve_local(root).is_some() || self.resolve_param(root).is_some();
                     if !is_var {
+                        if let Some(&const_fid) = self.consts.get(&qualified) {
+                            self.emit_op(Opcode::Call, sp);
+                            self.emit_fn_id(const_fid, sp);
+                            self.emit(Token::Arity(0), sp);
+                            return Ok(());
+                        }
                         if let Some(id) = lookup_intrinsic(&qualified) {
                             self.emit(Token::Fn(id), sp);
                             return Ok(());
