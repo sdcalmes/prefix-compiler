@@ -1,0 +1,118 @@
+# Pure .plang end-to-end live HTTP verification client for server.plang.
+# Zero external dependencies: exercises the running thumbnail server via http.fetch.
+#
+# Usage:
+#   # Terminal 1: start the server (VM or AOT binary)
+#   PORT=18080 prefix-compiler run examples/jpeg-thumbnailer/server.plang
+#   # Terminal 2: run this proof script
+#   PORT=18080 prefix-compiler run examples/jpeg-thumbnailer/verify.plang
+
+use http
+use jpeg_dec
+use jpeg_enc
+
+fn make_scene_rgb w h
+  rgb = bytes.new(w * h * 3)
+  hw = w // 2
+  hh = h // 2
+  p = 0
+  for y in 0..h
+    for x in 0..w
+      # Distinct color quadrants with smooth gradient for visual & numeric verification
+      grad = x * 40 // max(1, w - 1)
+      r = 200 + grad // 2
+      g = 195 + grad // 2
+      b = 45
+      if y < hh and x < hw
+        r = 215 + grad // 2
+        g = 45 + y * 30 // max(1, hh)
+        b = 45
+      elif y < hh and x >= hw
+        r = 40
+        g = 185 + grad // 2
+        b = 55
+      elif y >= hh and x < hw
+        r = 45
+        g = 75 + y * 25 // max(1, h)
+        b = 210 + grad // 2
+      rgb[p] = clamp r 0 255
+      rgb[p + 1] = clamp g 0 255
+      rgb[p + 2] = clamp b 0 255
+      p += 3
+  {width: w height: h rgb}
+
+fn check_quadrant_colors dec
+  w = dec.width
+  h = dec.height
+  qx1 = w // 4
+  qx2 = w * 3 // 4
+  qy1 = h // 4
+  qy2 = h * 3 // 4
+  tl = (qy1 * w + qx1) * 3
+  tr = (qy1 * w + qx2) * 3
+  bl = (qy2 * w + qx1) * 3
+  br = (qy2 * w + qx2) * 3
+  assert(dec.rgb[tl]) > 180 and dec.rgb[tl + 1] < 90 and dec.rgb[tl + 2] < 90
+  assert(dec.rgb[tr]) < 90 and dec.rgb[tr + 1] > 155 and dec.rgb[tr + 2] < 90
+  assert(dec.rgb[bl]) < 90 and dec.rgb[bl + 1] < 120 and dec.rgb[bl + 2] > 175
+  assert(dec.rgb[br]) > 175 and dec.rgb[br + 1] > 170 and dec.rgb[br + 2] < 90
+
+fn main
+  host = env.get("HOST") ?? "127.0.0.1"
+  port = env.get("PORT") ?? "8080"
+  base = "http://$host:$port"
+  say Verifying pure-.plang JPEG thumbnail server at $base
+  # 1. GET / and GET /health
+  root = http.fetch "$base/"
+  assert_eq root.status 200
+  assert_eq root.json.service "plang-jpeg-thumbnailer"
+  say [PASS] GET / -> service=${root.json.service}
+  # 2. Landscape raw binary POST /thumbnail?long=160&quality=88 (320x240 -> 160x120)
+  land_jpg = jpeg_enc.encode(make_scene_rgb(320, 240), 90)
+  r1 = http.fetch "$base/thumbnail?long=160&quality=88" {method: "POST" headers: dict{"Content-Type": "image/jpeg"} body: land_jpg}
+  assert_eq r1.status 200
+  assert_eq r1.headers["content-type"] "image/jpeg"
+  assert_eq r1.headers["x-original-width"] "320"
+  assert_eq r1.headers["x-original-height"] "240"
+  assert_eq r1.headers["x-width"] "160"
+  assert_eq r1.headers["x-height"] "120"
+  d1 = jpeg_dec.decode r1.bytes
+  assert_eq d1.width 160
+  assert_eq d1.height 120
+  check_quadrant_colors d1
+  say("[PASS] POST /thumbnail?long=160 (raw binary): 320x240 (${len land_jpg} B) -> 160x120 (${len r1.bytes} B) in ${r1.headers["x-processing-ms"]} ms")
+  # 3. Portrait path-param POST /thumbnail/100 (150x250 -> 60x100)
+  port_jpg = jpeg_enc.encode(make_scene_rgb(150, 250), 88)
+  r2 = http.fetch "$base/thumbnail/100" {method: "POST" headers: dict{"Content-Type": "image/jpeg"} body: port_jpg}
+  assert_eq r2.status 200
+  assert_eq r2.headers["content-type"] "image/jpeg"
+  d2 = jpeg_dec.decode r2.bytes
+  assert_eq d2.width 60
+  assert_eq d2.height 100
+  check_quadrant_colors d2
+  say("[PASS] POST /thumbnail/100 (path param): 150x250 (${len port_jpg} B) -> 60x100 (${len r2.bytes} B) in ${r2.headers["x-processing-ms"]} ms")
+  # 4. Multipart/form-data upload POST /resize (200x160 -> 80x64)
+  mp_jpg = jpeg_enc.encode(make_scene_rgb(200, 160), 90)
+  p1 = bytes.from_str "----PlangBoundary\r\nContent-Disposition: form-data; name=\"long\"\r\n\r\n80\r\n----PlangBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+  p2 = bytes.from_str "\r\n----PlangBoundary--\r\n"
+  mp_body = concat p1 mp_jpg p2
+  r3 = http.fetch "$base/resize" {method: "POST" headers: dict{"Content-Type": "multipart/form-data; boundary=--PlangBoundary"} body: mp_body}
+  assert_eq r3.status 200
+  assert_eq r3.headers["content-type"] "image/jpeg"
+  d3 = jpeg_dec.decode r3.bytes
+  assert_eq d3.width 80
+  assert_eq d3.height 64
+  check_quadrant_colors d3
+  say("[PASS] POST /resize (multipart/form-data): 200x160 (${len mp_jpg} B) -> 80x64 (${len r3.bytes} B) in ${r3.headers["x-processing-ms"]} ms")
+  # 5. Error handling: missing long axis -> 400, non-JPEG bytes -> 400
+  r4 = http.fetch "$base/thumbnail" {method: "POST" headers: dict{"Content-Type": "image/jpeg"} body: land_jpg}
+  assert_eq r4.status 400
+  r5 = http.fetch "$base/thumbnail?long=100" {method: "POST" headers: dict{"Content-Type": "application/octet-stream"} body: bytes.from_str("definitely not a jpeg")}
+  assert_eq r5.status 400
+  say [PASS] Error handling: missing 'long' -> 400, invalid JPEG -> 400
+  # 6. GET /health reflects requests served
+  health = http.fetch "$base/health"
+  assert_eq health.status 200
+  assert(health.json.requests_served) >= 3
+  say("[PASS] GET /health -> status=${health.json.status} requests_served=${health.json.requests_served}")
+  say All live HTTP JPEG thumbnail verification checks passed!

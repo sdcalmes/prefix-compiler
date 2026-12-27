@@ -1,0 +1,190 @@
+# Pure .plang Image Resizer — zero external dependencies.
+# Separable two-pass resampling on packed 8-bit RGB byte buffers:
+# - Exact fixed-point area averaging (box filter) when shrinking (anti-aliased)
+# - Center-aligned fixed-point bilinear interpolation when enlarging
+
+pub fn target_dims w h long_axis
+  if w <= 0 or h <= 0
+    fail "invalid source image dimensions ${w}x$h"
+  if long_axis <= 0
+    fail "long axis must be a positive integer, got $long_axis"
+  if w >= h
+    nw = long_axis
+    nh = max(1, (h * long_axis + w // 2) // w)
+    ret {width: nw height: nh}
+  nh = long_axis
+  nw = max(1, (w * long_axis + h // 2) // h)
+  {width: nw height: nh}
+
+fn resize_horiz_area src w h nw
+  dst = bytes.new(nw * h * 3)
+  x0s = []
+  x1s = []
+  limit = w shl 10
+  for dx in 0..nw
+    x0 = dx * w * 1024 // nw
+    x1 = (dx + 1) * w * 1024 // nw
+    if x1 > limit
+      x1 = limit
+    if x1 <= x0
+      x1 = x0 + 1
+    x0s.push x0
+    x1s.push x1
+  src_stride = w * 3
+  dst_stride = nw * 3
+  for y in 0..h
+    srow = y * src_stride
+    drow = y * dst_stride
+    for dx in 0..nw
+      x0 = x0s[dx]
+      x1 = x1s[dx]
+      ix0 = x0 shr 10
+      ix1 = x1 - 1 shr 10
+      rsum = 0
+      gsum = 0
+      bsum = 0
+      wsum = 0
+      for sx in ix0..ix1 + 1
+        lo = sx shl 10
+        if x0 > lo
+          lo = x0
+        hi = sx + 1 shl 10
+        if x1 < hi
+          hi = x1
+        wt = hi - lo
+        sp = srow + sx * 3
+        rsum += src[sp] * wt
+        gsum += src[sp + 1] * wt
+        bsum += src[sp + 2] * wt
+        wsum += wt
+      half = wsum // 2
+      dp = drow + dx * 3
+      dst[dp] = (rsum + half) // wsum
+      dst[dp + 1] = (gsum + half) // wsum
+      dst[dp + 2] = (bsum + half) // wsum
+  dst
+
+fn resize_horiz_linear src w h nw
+  dst = bytes.new(nw * h * 3)
+  i0s = []
+  i1s = []
+  frs = []
+  max_pos = w - 1 shl 10
+  for dx in 0..nw
+    pos = (dx * 2 + 1) * w * 512 // nw - 512
+    pos = clamp pos 0 max_pos
+    ix0 = pos shr 10
+    ix1 = ix0 + 1
+    if ix1 >= w
+      ix1 = w - 1
+    i0s.push(ix0 * 3)
+    i1s.push(ix1 * 3)
+    frs.push(pos band 1023)
+  src_stride = w * 3
+  dst_stride = nw * 3
+  for y in 0..h
+    srow = y * src_stride
+    drow = y * dst_stride
+    for dx in 0..nw
+      p0 = srow + i0s[dx]
+      p1 = srow + i1s[dx]
+      fr = frs[dx]
+      inv = 1024 - fr
+      dp = drow + dx * 3
+      dst[dp] = src[p0] * inv + src[p1] * fr + 512 shr 10
+      dst[dp + 1] = src[p0 + 1] * inv + src[p1 + 1] * fr + 512 shr 10
+      dst[dp + 2] = src[p0 + 2] * inv + src[p1 + 2] * fr + 512 shr 10
+  dst
+
+fn resize_vert_area src w h nh
+  dst = bytes.new(w * nh * 3)
+  stride = w * 3
+  limit = h shl 10
+  for dy in 0..nh
+    y0 = dy * h * 1024 // nh
+    y1 = (dy + 1) * h * 1024 // nh
+    if y1 > limit
+      y1 = limit
+    if y1 <= y0
+      y1 = y0 + 1
+    iy0 = y0 shr 10
+    iy1 = y1 - 1 shr 10
+    wts = []
+    wsum = 0
+    for sy in iy0..iy1 + 1
+      lo = sy shl 10
+      if y0 > lo
+        lo = y0
+      hi = sy + 1 shl 10
+      if y1 < hi
+        hi = y1
+      wt = hi - lo
+      wts.push wt
+      wsum += wt
+    half = wsum // 2
+    drow = dy * stride
+    for x in 0..w
+      x3 = x * 3
+      rsum = 0
+      gsum = 0
+      bsum = 0
+      k = 0
+      for sy in iy0..iy1 + 1
+        wt = wts[k]
+        sp = sy * stride + x3
+        rsum += src[sp] * wt
+        gsum += src[sp + 1] * wt
+        bsum += src[sp + 2] * wt
+        k += 1
+      dp = drow + x3
+      dst[dp] = (rsum + half) // wsum
+      dst[dp + 1] = (gsum + half) // wsum
+      dst[dp + 2] = (bsum + half) // wsum
+  dst
+
+fn resize_vert_linear src w h nh
+  dst = bytes.new(w * nh * 3)
+  stride = w * 3
+  max_pos = h - 1 shl 10
+  for dy in 0..nh
+    pos = (dy * 2 + 1) * h * 512 // nh - 512
+    pos = clamp pos 0 max_pos
+    iy0 = pos shr 10
+    iy1 = iy0 + 1
+    if iy1 >= h
+      iy1 = h - 1
+    fr = pos band 1023
+    inv = 1024 - fr
+    r0 = iy0 * stride
+    r1 = iy1 * stride
+    drow = dy * stride
+    for x in 0..w
+      x3 = x * 3
+      p0 = r0 + x3
+      p1 = r1 + x3
+      dp = drow + x3
+      dst[dp] = src[p0] * inv + src[p1] * fr + 512 shr 10
+      dst[dp + 1] = src[p0 + 1] * inv + src[p1 + 1] * fr + 512 shr 10
+      dst[dp + 2] = src[p0 + 2] * inv + src[p1 + 2] * fr + 512 shr 10
+  dst
+
+pub fn resize_dims img nw nh
+  w = img.width
+  h = img.height
+  if nw == w and nh == h
+    ret {width: nw height: nh rgb: copy(img.rgb)}
+  mid = img.rgb
+  if nw < w
+    mid = resize_horiz_area mid w h nw
+  elif nw > w
+    mid = resize_horiz_linear mid w h nw
+  final_rgb = mid
+  if nh < h
+    final_rgb = resize_vert_area mid nw h nh
+  elif nh > h
+    final_rgb = resize_vert_linear mid nw h nh
+  {width: nw height: nh rgb: final_rgb}
+
+pub fn resize img long_axis
+  dims = target_dims img.width img.height long_axis
+  resize_dims img dims.width dims.height
