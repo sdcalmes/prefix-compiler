@@ -1,0 +1,546 @@
+# Pure .plang Baseline JPEG (SOF0 / SOF1) Decoder — zero external dependencies.
+# Supports grayscale (1-comp) and YCbCr (3-comp) with arbitrary subsampling
+# (4:4:4, 4:2:2, 4:2:0, 4:4:0), interleaved & non-interleaved scans,
+# 8-bit/16-bit DQT tables, and DRI/RST restart markers.
+
+fn make_zigzag
+  bytes.hex_dec "000108100902030a11182019120b04050c131a21283029221b140d06070e151c232a313839322b241d160f171e252c333a3b342d261f272e353c3d362f373e3f"
+
+fn make_int_list n val
+  res = []
+  for _idx in 0..n
+    res.push val
+  res
+
+fn read_u16 data pos
+  data[pos] shl 8 bor data[pos + 1]
+
+fn build_huffman bits huffval
+  maxcode = make_int_list(17, -1)
+  valoffset = make_int_list 17 0
+  fast_sym = bytes.new 256
+  fast_len = bytes.new 256
+  code = 0
+  k = 0
+  for i in 1..17
+    cnt = bits[i - 1]
+    if cnt > 0
+      valoffset[i] = code - k
+      for _j in 0..cnt
+        sym = huffval[k]
+        if i <= 8
+          shift = 8 - i
+          base = code shl shift
+          span = 1 shl shift
+          for m in 0..span
+            idx = base + m
+            fast_sym[idx] = sym
+            fast_len[idx] = i
+        code += 1
+        k += 1
+      maxcode[i] = code - 1
+    code = code shl 1
+  {maxcode valoffset huffval fast_sym fast_len}
+
+fn parse_dqt st seg_end
+  data = st.data
+  while st.pos < seg_end
+    pq_tq = data[st.pos]
+    st.pos += 1
+    prec = pq_tq shr 4
+    tq = pq_tq band 15
+    if tq > 3
+      fail "invalid DQT table index $tq"
+    qt = make_int_list 64 0
+    if prec == 0
+      for i in 0..64
+        qt[i] = data[st.pos]
+        st.pos += 1
+    elif prec == 1
+      for i in 0..64
+        qt[i] = read_u16 data st.pos
+        st.pos += 2
+    else
+      fail "unsupported DQT precision $prec"
+    st.qtables[tq] = qt
+
+fn parse_dht st seg_end
+  data = st.data
+  while st.pos < seg_end
+    tc_th = data[st.pos]
+    st.pos += 1
+    tc = tc_th shr 4
+    th = tc_th band 15
+    if tc > 1 or th > 3
+      fail "invalid DHT class/id ($tc, $th)"
+    bits = []
+    total = 0
+    for _idx in 0..16
+      c = data[st.pos]
+      st.pos += 1
+      bits.push c
+      total += c
+    huffval = data[st.pos..st.pos + total]
+    st.pos += total
+    ht = build_huffman bits huffval
+    if tc == 0
+      st.dc_huff[th] = ht
+    else
+      st.ac_huff[th] = ht
+
+fn parse_sof st seg_end
+  data = st.data
+  prec = data[st.pos]
+  if prec != 8
+    fail "unsupported JPEG sample precision $prec (only 8-bit supported)"
+  st.height = read_u16(data, st.pos + 1)
+  st.width = read_u16(data, st.pos + 3)
+  nc = data[st.pos + 5]
+  st.pos += 6
+  if st.width <= 0 or st.height <= 0
+    fail "invalid JPEG dimensions ${st.width}x${st.height}"
+  if nc != 1 and nc != 3
+    fail "unsupported JPEG component count $nc (expected 1 or 3)"
+  comps = []
+  max_h = 1
+  max_v = 1
+  for _idx in 0..nc
+    cid = data[st.pos]
+    samp = data[st.pos + 1]
+    tq = data[st.pos + 2]
+    st.pos += 3
+    h = samp shr 4
+    v = samp band 15
+    if h < 1 or v < 1 or h > 4 or v > 4
+      fail "invalid sampling factor ${h}x$v"
+    if h > max_h
+      max_h = h
+    if v > max_v
+      max_v = v
+    comps.push {id: cid h v tq td: 0 ta: 0 dc: 0 stride: 0 plane: bytes.new(0)}
+  mcu_w = max_h * 8
+  mcu_h = max_v * 8
+  mcus_x = (st.width + mcu_w - 1) // mcu_w
+  mcus_y = (st.height + mcu_h - 1) // mcu_h
+  for c in comps
+    cw = mcus_x * c.h * 8
+    ch = mcus_y * c.v * 8
+    c.stride = cw
+    c.plane = bytes.new(cw * ch)
+  st.comps = comps
+  st.max_h = max_h
+  st.max_v = max_v
+  st.mcus_x = mcus_x
+  st.mcus_y = mcus_y
+  st.pos = seg_end
+
+fn br_refill br
+  data = br.data
+  end = br.end
+  while br.bits < 16
+    if br.marker != 0 or br.pos >= end
+      br.buf = br.buf shl 8
+      br.bits += 8
+    else
+      b = data[br.pos]
+      br.pos += 1
+      if b == 255
+        while br.pos < end and data[br.pos] == 255
+          br.pos += 1
+        if br.pos >= end
+          br.marker = 217
+          br.buf = br.buf shl 8
+          br.bits += 8
+        else
+          b2 = data[br.pos]
+          br.pos += 1
+          if b2 == 0
+            br.buf = br.buf shl 8 bor 255
+            br.bits += 8
+          else
+            br.marker = b2
+            br.buf = br.buf shl 8
+            br.bits += 8
+      else
+        br.buf = br.buf shl 8 bor b
+        br.bits += 8
+
+fn br_read_bits br n
+  if n == 0
+    ret 0
+  if br.bits < n
+    br_refill br
+  br.bits -= n
+  val = br.buf shr br.bits band (1 shl n) - 1
+  if br.bits == 0
+    br.buf = 0
+  else
+    br.buf = br.buf band (1 shl br.bits) - 1
+  val
+
+fn br_decode_huff br ht
+  if br.bits < 8
+    br_refill br
+  peek = br.buf shr br.bits - 8 band 255
+  flen = ht.fast_len[peek]
+  if flen > 0
+    br.bits -= flen
+    if br.bits == 0
+      br.buf = 0
+    else
+      br.buf = br.buf band (1 shl br.bits) - 1
+    ret ht.fast_sym[peek]
+  if br.bits < 16
+    br_refill br
+  code = peek
+  br.bits -= 8
+  for nbits in 9..17
+    br.bits -= 1
+    bit = br.buf shr br.bits band 1
+    code = code shl 1 bor bit
+    if code <= ht.maxcode[nbits]
+      if br.bits == 0
+        br.buf = 0
+      else
+        br.buf = br.buf band (1 shl br.bits) - 1
+      ret ht.huffval[code - ht.valoffset[nbits]]
+  fail "invalid Huffman code in JPEG bitstream"
+
+fn br_sync_restart br
+  br.buf = 0
+  br.bits = 0
+  if br.marker == 0
+    data = br.data
+    end = br.end
+    while br.pos < end
+      b = data[br.pos]
+      br.pos += 1
+      if b == 255
+        while br.pos < end and data[br.pos] == 255
+          br.pos += 1
+        if br.pos < end
+          m = data[br.pos]
+          br.pos += 1
+          if m != 0
+            br.marker = m
+            break
+  if br.marker >= 208 and br.marker <= 215
+    br.marker = 0
+
+fn extend_val v t
+  if t == 0
+    ret 0
+  vt = 1 shl t - 1
+  if v < vt
+    ret v - ((1 shl t) - 1)
+  v
+
+fn decode_block br dc_ht ac_ht qt zz comp block
+  for i in 0..64
+    block[i] = 0
+  t = br_decode_huff br dc_ht
+  diff = 0
+  if t > 0
+    diff = extend_val(br_read_bits(br, t), t)
+  comp.dc += diff
+  block[0] = comp.dc * qt[0]
+  k = 1
+  while k < 64
+    rs = br_decode_huff br ac_ht
+    if rs == 0
+      break
+    r = rs shr 4
+    s = rs band 15
+    if s == 0
+      if r == 15
+        k += 16
+      else
+        break
+    else
+      k += r
+      if k >= 64
+        break
+      val = extend_val(br_read_bits(br, s), s)
+      block[zz[k]] = val * qt[k]
+      k += 1
+
+fn idct_row b tmp o
+  s0 = b[o]
+  s1 = b[o + 1]
+  s2 = b[o + 2]
+  s3 = b[o + 3]
+  s4 = b[o + 4]
+  s5 = b[o + 5]
+  s6 = b[o + 6]
+  s7 = b[o + 7]
+  if s1 == 0 and s2 == 0 and s3 == 0 and s4 == 0 and s5 == 0 and s6 == 0 and s7 == 0
+    dc = s0 shl 2
+    for i in 0..8
+      tmp[o + i] = dc
+    ret
+  p1 = (s2 + s6) * 2217
+  t2 = p1 + s6 * -7567
+  t3 = p1 + s2 * 3135
+  t0 = s0 + s4 shl 12
+  t1 = s0 - s4 shl 12
+  x0 = t0 + t3 + 512
+  x3 = t0 - t3 + 512
+  x1 = t1 + t2 + 512
+  x2 = t1 - t2 + 512
+  p3 = s7 + s3
+  p4 = s5 + s1
+  p5 = (p3 + p4) * 4816
+  q1 = p5 + (s7 + s1) * -3685
+  q2 = p5 + (s5 + s3) * -10497
+  q3 = p3 * -8034
+  q4 = p4 * -1597
+  u0 = s7 * 1223 + q1 + q3
+  u1 = s5 * 8410 + q2 + q4
+  u2 = s3 * 12586 + q2 + q3
+  u3 = s1 * 6149 + q1 + q4
+  tmp[o] = x0 + u3 shr 10
+  tmp[o + 7] = x0 - u3 shr 10
+  tmp[o + 1] = x1 + u2 shr 10
+  tmp[o + 6] = x1 - u2 shr 10
+  tmp[o + 2] = x2 + u1 shr 10
+  tmp[o + 5] = x2 - u1 shr 10
+  tmp[o + 3] = x3 + u0 shr 10
+  tmp[o + 4] = x3 - u0 shr 10
+
+fn idct_col tmp plane base stride c
+  s0 = tmp[c]
+  s1 = tmp[c + 8]
+  s2 = tmp[c + 16]
+  s3 = tmp[c + 24]
+  s4 = tmp[c + 32]
+  s5 = tmp[c + 40]
+  s6 = tmp[c + 48]
+  s7 = tmp[c + 56]
+  p1 = (s2 + s6) * 2217
+  t2 = p1 + s6 * -7567
+  t3 = p1 + s2 * 3135
+  t0 = s0 + s4 shl 12
+  t1 = s0 - s4 shl 12
+  x0 = t0 + t3 + 16842752
+  x3 = t0 - t3 + 16842752
+  x1 = t1 + t2 + 16842752
+  x2 = t1 - t2 + 16842752
+  p3 = s7 + s3
+  p4 = s5 + s1
+  p5 = (p3 + p4) * 4816
+  q1 = p5 + (s7 + s1) * -3685
+  q2 = p5 + (s5 + s3) * -10497
+  q3 = p3 * -8034
+  q4 = p4 * -1597
+  u0 = s7 * 1223 + q1 + q3
+  u1 = s5 * 8410 + q2 + q4
+  u2 = s3 * 12586 + q2 + q3
+  u3 = s1 * 6149 + q1 + q4
+  pos = base + c
+  plane[pos] = clamp(x0 + u3 shr 17, 0, 255)
+  plane[pos + stride] = clamp(x1 + u2 shr 17, 0, 255)
+  plane[pos + stride * 2] = clamp(x2 + u1 shr 17, 0, 255)
+  plane[pos + stride * 3] = clamp(x3 + u0 shr 17, 0, 255)
+  plane[pos + stride * 4] = clamp(x3 - u0 shr 17, 0, 255)
+  plane[pos + stride * 5] = clamp(x2 - u1 shr 17, 0, 255)
+  plane[pos + stride * 6] = clamp(x1 - u2 shr 17, 0, 255)
+  plane[pos + stride * 7] = clamp(x0 - u3 shr 17, 0, 255)
+
+fn idct_to_plane block tmp plane bx by stride
+  for r in 0..8
+    idct_row(block, tmp, r * 8)
+  base = by * stride + bx
+  for c in 0..8
+    idct_col tmp plane base stride c
+
+fn decode_scan_interleaved st scan_comps br block tmp
+  zz = st.zz
+  ri = st.restart_interval
+  todo = ri
+  total_mcus = st.mcus_x * st.mcus_y
+  done_mcus = 0
+  for my in 0..st.mcus_y
+    for mx in 0..st.mcus_x
+      for comp in scan_comps
+        dc_ht = st.dc_huff[comp.td]
+        ac_ht = st.ac_huff[comp.ta]
+        qt = st.qtables[comp.tq]
+        if not dc_ht or not ac_ht or not qt
+          fail "missing Huffman or quantization table for scan"
+        for vy in 0..comp.v
+          by = (my * comp.v + vy) * 8
+          for hx in 0..comp.h
+            bx = (mx * comp.h + hx) * 8
+            decode_block br dc_ht ac_ht qt zz comp block
+            idct_to_plane block tmp comp.plane bx by comp.stride
+      done_mcus += 1
+      if ri > 0 and done_mcus < total_mcus
+        todo -= 1
+        if todo == 0
+          for comp in scan_comps
+            comp.dc = 0
+          br_sync_restart br
+          todo = ri
+
+fn decode_scan_single st comp br block tmp
+  zz = st.zz
+  dc_ht = st.dc_huff[comp.td]
+  ac_ht = st.ac_huff[comp.ta]
+  qt = st.qtables[comp.tq]
+  if not dc_ht or not ac_ht or not qt
+    fail "missing Huffman or quantization table for scan"
+  cw = (st.width * comp.h + st.max_h - 1) // st.max_h
+  ch = (st.height * comp.v + st.max_v - 1) // st.max_v
+  bx_cnt = (cw + 7) // 8
+  by_cnt = (ch + 7) // 8
+  ri = st.restart_interval
+  todo = ri
+  total = bx_cnt * by_cnt
+  done = 0
+  for by in 0..by_cnt
+    for bx in 0..bx_cnt
+      decode_block br dc_ht ac_ht qt zz comp block
+      idct_to_plane(block, tmp, comp.plane, bx * 8, by * 8, comp.stride)
+      done += 1
+      if ri > 0 and done < total
+        todo -= 1
+        if todo == 0
+          comp.dc = 0
+          br_sync_restart br
+          todo = ri
+
+fn parse_sos st seg_end
+  data = st.data
+  if len st.comps == 0
+    fail "SOS encountered before SOF0 frame header"
+  ns = data[st.pos]
+  st.pos += 1
+  if ns < 1 or ns > len st.comps
+    fail "invalid SOS component count $ns"
+  scan_comps = []
+  for _idx in 0..ns
+    cs = data[st.pos]
+    td_ta = data[st.pos + 1]
+    st.pos += 2
+    comp = st.comps | find it.id == cs
+    if not comp
+      fail "SOS references unknown component id $cs"
+    comp.td = td_ta shr 4
+    comp.ta = td_ta band 15
+    comp.dc = 0
+    scan_comps.push comp
+  st.pos = seg_end
+  br = {data pos: st.pos end: len data buf: 0 bits: 0 marker: 0}
+  block = make_int_list 64 0
+  tmp = make_int_list 64 0
+  if ns == 1
+    decode_scan_single st scan_comps[0] br block tmp
+  else
+    decode_scan_interleaved st scan_comps br block tmp
+  if br.marker != 0
+    st.pending_marker = br.marker
+  st.pos = br.pos
+
+fn planes_to_rgb st
+  w = st.width
+  h = st.height
+  rgb = bytes.new(w * h * 3)
+  comps = st.comps
+  if len comps == 1
+    c0 = comps[0]
+    p0 = c0.plane
+    s0 = c0.stride
+    dst = 0
+    for py in 0..h
+      row = py * s0
+      for px in 0..w
+        y = p0[row + px]
+        rgb[dst] = y
+        rgb[dst + 1] = y
+        rgb[dst + 2] = y
+        dst += 3
+    ret {width: w height: h rgb}
+  c0 = comps[0]
+  c1 = comps[1]
+  c2 = comps[2]
+  p0 = c0.plane
+  p1 = c1.plane
+  p2 = c2.plane
+  s0 = c0.stride
+  s1 = c1.stride
+  s2 = c2.stride
+  mh = st.max_h
+  mv = st.max_v
+  dst = 0
+  for py in 0..h
+    r0 = py * c0.v // mv * s0
+    r1 = py * c1.v // mv * s1
+    r2 = py * c2.v // mv * s2
+    for px in 0..w
+      y = p0[r0 + px * c0.h // mh]
+      cb = p1[r1 + px * c1.h // mh] - 128
+      cr = p2[r2 + px * c2.h // mh] - 128
+      r = clamp(y + (91881 * cr + 32768 shr 16), 0, 255)
+      g = clamp(y - (22554 * cb + 46802 * cr + 32768 shr 16), 0, 255)
+      b = clamp(y + (116130 * cb + 32768 shr 16), 0, 255)
+      rgb[dst] = r
+      rgb[dst + 1] = g
+      rgb[dst + 2] = b
+      dst += 3
+  {width: w height: h rgb}
+
+fn next_marker st
+  if st.pending_marker != 0
+    m = st.pending_marker
+    st.pending_marker = 0
+    ret m
+  data = st.data
+  n = len data
+  while st.pos < n and data[st.pos] != 255
+    st.pos += 1
+  while st.pos < n and data[st.pos] == 255
+    st.pos += 1
+  if st.pos >= n
+    ret 217
+  m = data[st.pos]
+  st.pos += 1
+  m
+
+pub fn decode data
+  n = len data
+  if n < 4 or data[0] != 255 or data[1] != 216
+    fail "not a valid JPEG (missing SOI 0xFFD8 header)"
+  st = {data pos: 2 pending_marker: 0 width: 0 height: 0 max_h: 1 max_v: 1 mcus_x: 0 mcus_y: 0 restart_interval: 0 qtables: [none none none none] dc_huff: [none none none none] ac_huff: [none none none none] comps: [] zz: make_zigzag()}
+  decoded_scan = false
+  while st.pos < n or st.pending_marker != 0
+    m = next_marker st
+    if m == 217
+      break
+    if m == 0 or m >= 208 and m <= 215 or m == 1
+      continue
+    if st.pos + 2 > n
+      fail "truncated JPEG marker segment"
+    seg_len = read_u16 data st.pos
+    if seg_len < 2 or st.pos + seg_len > n
+      fail "invalid JPEG segment length $seg_len"
+    seg_end = st.pos + seg_len
+    st.pos += 2
+    if m == 219
+      parse_dqt st seg_end
+    elif m == 196
+      parse_dht st seg_end
+    elif m == 221
+      st.restart_interval = read_u16 data st.pos
+      st.pos = seg_end
+    elif m == 192 or m == 193
+      parse_sof st seg_end
+    elif m == 194
+      fail "progressive JPEG (SOF2) is not supported; please upload a baseline JPEG"
+    elif m == 218
+      parse_sos st seg_end
+      decoded_scan = true
+    else
+      st.pos = seg_end
+  if not decoded_scan or st.width <= 0 or st.height <= 0
+    fail "incomplete JPEG stream (no image scan decoded)"
+  planes_to_rgb st

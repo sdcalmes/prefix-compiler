@@ -1,0 +1,104 @@
+# Thumbnail pipeline + HTTP query & multipart/form-data helpers (zero external dependencies).
+
+use jpeg_dec
+use resize
+use jpeg_enc
+
+pub fn parse_query qs
+  res = dict{}
+  if not qs or len qs == 0
+    ret res
+  for pair in qs | split "&"
+    if len pair == 0
+      continue
+    eq = pair | index "="
+    if eq == none
+      k = url.decode pair
+      res[k] = ""
+    else
+      k = url.decode pair[0..eq]
+      v = url.decode pair[eq + 1..len pair]
+      res[k] = v
+  res
+
+fn extract_boundary ct
+  if not ct
+    ret
+  low = ct | lower
+  if not (low | starts "multipart/form-data")
+    ret
+  idx = low | index "boundary="
+  if idx == none
+    ret
+  raw = ct[idx + 9..len ct] | trim
+  semi = raw | index ";"
+  if semi != none
+    raw = raw[0..semi] | trim
+  if len raw >= 2 and (raw | starts "\"") and (raw | ends "\"")
+    raw = raw[1..len raw - 1]
+  if len raw == 0
+    ret
+  raw
+
+fn parse_disp_attr line attr
+  needle = "$attr=\""
+  idx = line | index needle
+  if idx == none
+    ret
+  rest = line[idx + len needle..len line]
+  q = rest | index "\""
+  if q == none
+    ret
+  rest[0..q]
+
+pub fn parse_multipart ct body
+  boundary = extract_boundary ct
+  if not boundary
+    ret
+  delim = bytes.from_str "--$boundary"
+  crlf2 = bytes.from_str "\r\n\r\n"
+  dlen = len delim
+  blen = len body
+  pos = body | index delim
+  if pos == none
+    fail "invalid multipart/form-data: boundary not found"
+  fields = dict{}
+  file_bytes = none
+  pos += dlen
+  while pos < blen
+    # Final closing delimiter "--"
+    if pos + 2 <= blen and body[pos] == 45 and body[pos + 1] == 45
+      break
+    if pos + 2 <= blen and body[pos] == 13 and body[pos + 1] == 10
+      pos += 2
+    tail = body[pos..blen]
+    next_rel = tail | index delim
+    if next_rel == none
+      break
+    part_end = pos + next_rel
+    # Strip trailing CRLF before next boundary
+    content_end = part_end
+    if content_end >= pos + 2 and body[content_end - 2] == 13 and body[content_end - 1] == 10
+      content_end -= 2
+    part = body[pos..content_end]
+    sep = part | index crlf2
+    if sep != none
+      hdr_str = bytes.to_str part[0..sep]
+      val_bytes = part[sep + 4..len part]
+      name = parse_disp_attr hdr_str "name"
+      fname = parse_disp_attr hdr_str "filename"
+      if fname != none or name == "file" or name == "image"
+        file_bytes = val_bytes
+      elif name != none
+        fields[name] = bytes.to_str(val_bytes) | trim
+    pos = part_end + dlen
+  {file: file_bytes fields}
+
+pub fn generate jpeg_bytes long_axis quality
+  t0 = time.now()
+  img = jpeg_dec.decode jpeg_bytes
+  resized = resize.resize img long_axis
+  q = clamp quality 1 100
+  out_jpeg = jpeg_enc.encode resized q
+  elapsed = time.now() - t0
+  {bytes: out_jpeg orig_width: img.width orig_height: img.height width: resized.width height: resized.height quality: q elapsed_ms: elapsed}

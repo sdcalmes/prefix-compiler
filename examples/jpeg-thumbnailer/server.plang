@@ -1,0 +1,86 @@
+# On-the-fly JPEG Thumbnail Generator Web Server written in pure .plang
+# Zero external dependencies — pure .plang JPEG decoder, anti-aliased resizer, and JPEG encoder.
+#
+# Run (Tier 2 VM):
+#   PORT=8080 prefix-compiler run examples/jpeg-thumbnailer/server.plang
+# Build & Run (Tier 3 AOT native binary — recommended for fast image processing):
+#   prefix-compiler build examples/jpeg-thumbnailer/server.plang -o /tmp/jpeg_thumbnailer
+#   PORT=8080 /tmp/jpeg_thumbnailer
+
+use http
+use thumbnail
+
+fn parse_pos_int s
+  if not s
+    ret
+  n = int(s | trim)
+  if n == none or n <= 0
+    ret
+  n
+
+fn handle_thumbnail stats req path_long
+  qmap = thumbnail.parse_query req.query
+  ct = req.headers["content-type"]
+  raw = req.bytes
+  if not raw or len raw == 0
+    ret http.err 400 "empty request body: send JPEG bytes or multipart/form-data"
+  mp = none
+  try
+    mp = thumbnail.parse_multipart ct raw
+  catch e
+    ret http.err 400 "$e"
+  jpeg_data = raw
+  mfields = dict{}
+  if mp != none
+    if not mp.file or len mp.file == 0
+      ret http.err 400 "multipart/form-data missing file part (use field name 'file' or 'image')"
+    jpeg_data = mp.file
+    mfields = mp.fields
+  long_axis = path_long
+  if long_axis == none
+    long_str = qmap["long"] ?? qmap["long_axis"] ?? qmap["size"] ?? mfields["long"] ?? mfields["long_axis"] ?? mfields["size"] ?? req.headers["x-long-axis"]
+    long_axis = parse_pos_int long_str
+  if long_axis == none or long_axis < 1 or long_axis > 4096
+    ret http.err 400 "invalid or missing 'long' axis (expected integer in 1..4096 via ?long=N, /thumbnail/N, form field, or X-Long-Axis header)"
+  q_str = qmap["quality"] ?? qmap["q"] ?? mfields["quality"] ?? mfields["q"] ?? req.headers["x-quality"]
+  quality = parse_pos_int(q_str) ?? 85
+  if quality > 100
+    quality = 100
+  res = none
+  try
+    res = thumbnail.generate jpeg_data long_axis quality
+  catch e
+    msg = "$e"
+    if "progressive" in msg
+      ret http.err 422 msg
+    ret http.err 400 msg
+  stats.requests += 1
+  stats.bytes_in += len jpeg_data
+  stats.bytes_out += len res.bytes
+  headers = dict{"Content-Type": "image/jpeg", "X-Original-Width": "${res.orig_width}", "X-Original-Height": "${res.orig_height}", "X-Width": "${res.width}", "X-Height": "${res.height}", "X-Quality": "${res.quality}", "X-Processing-Ms": "${res.elapsed_ms}"}
+  http.send 200 res.bytes headers
+
+stats = {requests: 0 bytes_in: 0 bytes_out: 0}
+
+get "/" req
+  http.send 200 {service: "plang-jpeg-thumbnailer" formats: ["image/jpeg"] endpoints: ["GET /health" "POST /thumbnail?long=<px>&quality=<1-100>" "POST /thumbnail/:long" "POST /resize?long=<px>&quality=<1-100>" "POST /resize/:long"] upload_modes: ["raw binary body (--data-binary @photo.jpg)" "multipart/form-data (-F file=@photo.jpg -F long=200)"]}
+
+get "/health" req
+  http.send 200 {status: "ok" requests_served: stats.requests bytes_in: stats.bytes_in bytes_out: stats.bytes_out}
+
+post "/thumbnail" req
+  handle_thumbnail stats req none
+
+post "/thumbnail/:long:int" req
+  handle_thumbnail stats req req.params.long
+
+post "/resize" req
+  handle_thumbnail stats req none
+
+post "/resize/:long:int" req
+  handle_thumbnail stats req req.params.long
+
+host = env.get("HOST") ?? "127.0.0.1"
+port = int(env.get("PORT")) ?? 8080
+say Starting pure-.plang JPEG thumbnail server on http://$host:$port
+http.listen host port

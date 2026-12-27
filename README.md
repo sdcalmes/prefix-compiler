@@ -61,6 +61,7 @@ cargo run --release -- build examples/docdb/docdb.plang -o docdb
 | REST Web Server | [`examples/web-server/server.plang`](examples/web-server/server.plang) | 6-endpoint CRUD API with `:id:int` & JSON schema validation (341 IR tokens) |
 | MiniDocDB | [`examples/docdb/docdb.plang`](examples/docdb/docdb.plang) | Persistent document DB with secondary indexes, query/sort/paginate, `group_by` aggregations, transactional batch rollback, and TTL expiration (1,901 IR tokens, 5.3 KB `.plbc`, 984 KB AOT ELF) |
 | Multi-Module App | [`examples/multi-module/main.plang`](examples/multi-module/main.plang) | Diamond imports (`main` → `stats` → `math_ext`), `pub fn`/`pub type` visibility |
+| JPEG Thumbnailer *(Experiment)* | [`examples/jpeg-thumbnailer/README.md`](examples/jpeg-thumbnailer/README.md) | Experimental zero-dependency pure-`.plang` Baseline JPEG decoder, anti-aliased resizer, JFIF encoder, and HTTP thumbnail server stress-test (8,187 IR tokens, 21.3 KB `.plbc`; findings tracked in #26–#33) |
 | ISA Experiment | [`examples/experiment.rs`](examples/experiment.rs) | Token density, masked information bits, 10k guided vs. unconstrained validity, and mask latency |
 
 ### MiniDocDB Benchmark: 10,000 Documents (1.4 MB JSON) + 8 Concurrent Keep-Alive Clients

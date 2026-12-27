@@ -1,0 +1,148 @@
+# Pure .plang test suite for the zero-dependency JPEG thumbnailer.
+# Run with:
+#   prefix-compiler test examples/jpeg-thumbnailer/jpeg_test.plang
+#   prefix-compiler test examples/jpeg-thumbnailer/jpeg_test.plang --aot
+
+use jpeg_dec
+use resize
+use jpeg_enc
+use thumbnail
+
+fn make_gradient_rgb w h
+  rgb = bytes.new(w * h * 3)
+  p = 0
+  for y in 0..h
+    for x in 0..w
+      r = x * 255 // max(1, w - 1)
+      g = y * 255 // max(1, h - 1)
+      b = (x + y) * 127 // max(1, w + h - 2)
+      rgb[p] = clamp r 0 255
+      rgb[p + 1] = clamp g 0 255
+      rgb[p + 2] = clamp b 0 255
+      p += 3
+  {width: w height: h rgb}
+
+fn make_quadrant_rgb w h
+  # Top-left: red, Top-right: green, Bottom-left: blue, Bottom-right: yellow
+  rgb = bytes.new(w * h * 3)
+  hw = w // 2
+  hh = h // 2
+  p = 0
+  for y in 0..h
+    for x in 0..w
+      r = 220
+      g = 220
+      b = 40
+      if y < hh and x < hw
+        r = 220
+        g = 40
+        b = 40
+      elif y < hh and x >= hw
+        r = 40
+        g = 200
+        b = 40
+      elif y >= hh and x < hw
+        r = 40
+        g = 60
+        b = 220
+      rgb[p] = r
+      rgb[p + 1] = g
+      rgb[p + 2] = b
+      p += 3
+  {width: w height: h rgb}
+
+fn mean_abs_err a b
+  n = len a
+  total = 0
+  for i in 0..n
+    total += abs(a[i] - b[i])
+  total / n
+
+test "target_dims preserves aspect ratio for landscape, portrait, and square"
+  d1 = resize.target_dims 800 600 200
+  assert_eq d1.width 200
+  assert_eq d1.height 150
+  d2 = resize.target_dims 600 800 200
+  assert_eq d2.width 150
+  assert_eq d2.height 200
+  d3 = resize.target_dims 320 320 128
+  assert_eq d3.width 128
+  assert_eq d3.height 128
+  d4 = resize.target_dims 1000 10 50
+  assert_eq d4.width 50
+  assert_eq d4.height 1
+  d5 = resize.target_dims 100 80 200
+  assert_eq d5.width 200
+  assert_eq d5.height 160
+
+test "JPEG encode -> decode round-trip on smooth gradient (non-multiple of 16)"
+  src = make_gradient_rgb 67 51
+  jpg = jpeg_enc.encode src 95
+  assert(jpg[0]) == 255 and jpg[1] == 216
+  assert(jpg[len jpg - 2]) == 255 and jpg[len jpg - 1] == 217
+  dec = jpeg_dec.decode jpg
+  assert_eq dec.width 67
+  assert_eq dec.height 51
+  err = mean_abs_err src.rgb dec.rgb
+  assert(err) < 3.0
+
+test "thumbnail.generate downscales landscape and preserves quadrant colors"
+  src = make_quadrant_rgb 160 120
+  jpg = jpeg_enc.encode src 92
+  res = thumbnail.generate jpg 80 90
+  assert_eq res.orig_width 160
+  assert_eq res.orig_height 120
+  assert_eq res.width 80
+  assert_eq res.height 60
+  dec = jpeg_dec.decode res.bytes
+  assert_eq dec.width 80
+  assert_eq dec.height 60
+  # Sample center of each quadrant: (20,15)=red, (60,15)=green, (20,45)=blue, (60,45)=yellow
+  tl = (15 * 80 + 20) * 3
+  assert(dec.rgb[tl]) > 180 and dec.rgb[tl + 1] < 80 and dec.rgb[tl + 2] < 80
+  tr = (15 * 80 + 60) * 3
+  assert(dec.rgb[tr]) < 80 and dec.rgb[tr + 1] > 160 and dec.rgb[tr + 2] < 80
+  bl = (45 * 80 + 20) * 3
+  assert(dec.rgb[bl]) < 80 and dec.rgb[bl + 1] < 100 and dec.rgb[bl + 2] > 180
+  br = (45 * 80 + 60) * 3
+  assert(dec.rgb[br]) > 180 and dec.rgb[br + 1] > 180 and dec.rgb[br + 2] < 80
+
+test "thumbnail.generate downscales portrait and upscales small images"
+  portrait = make_gradient_rgb 90 150
+  pjpg = jpeg_enc.encode portrait 90
+  pres = thumbnail.generate pjpg 50 85
+  assert_eq pres.width 30
+  assert_eq pres.height 50
+  small = make_gradient_rgb 24 16
+  sjpg = jpeg_enc.encode small 95
+  ures = thumbnail.generate sjpg 48 90
+  assert_eq ures.width 48
+  assert_eq ures.height 32
+
+test "parse_query and parse_multipart extract fields and binary JPEG payload"
+  q = thumbnail.parse_query "long=240&quality=80"
+  assert_eq q["long"] "240"
+  assert_eq q["quality"] "80"
+  src = make_gradient_rgb 32 24
+  jpg = jpeg_enc.encode src 85
+  ct = "multipart/form-data; boundary=----PlangTest123"
+  p1 = bytes.from_str "------PlangTest123\r\nContent-Disposition: form-data; name=\"long\"\r\n\r\n16\r\n------PlangTest123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pic.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+  p2 = bytes.from_str "\r\n------PlangTest123--\r\n"
+  body = concat p1 jpg p2
+  mp = thumbnail.parse_multipart ct body
+  assert(mp) != none
+  assert_eq mp.fields["long"] "16"
+  assert_eq
+  len mp.file
+  len jpg
+  assert_eq mp.file[0] 255
+  assert_eq mp.file[1] 216
+
+test "decoder rejects non-JPEG bytes cleanly"
+  bad = bytes.from_str "not a jpeg file"
+  caught = false
+  try
+    jpeg_dec.decode bad
+  catch e
+    caught = "SOI" in "$e"
+  assert caught

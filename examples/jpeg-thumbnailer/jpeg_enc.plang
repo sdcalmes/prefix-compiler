@@ -1,0 +1,380 @@
+# Pure .plang Baseline JFIF JPEG (SOF0, 4:2:0) Encoder — zero external dependencies.
+# Uses standard ITU-T T.81 Annex K quantization & Huffman tables, IJG quality
+# scaling (1..100), and fixed-point integer Loeffler/IJG Forward DCT.
+
+fn make_zigzag
+  bytes.hex_dec "000108100902030a11182019120b04050c131a21283029221b140d06070e151c232a313839322b241d160f171e252c333a3b342d261f272e353c3d362f373e3f"
+
+fn base_lum_qt
+  bytes.hex_dec "100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763"
+
+fn base_chr_qt
+  bytes.hex_dec "1112121815182f1a1a2f634238426363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363"
+
+fn dc_lum_bits
+  bytes.hex_dec "00010501010101010100000000000000"
+
+fn dc_lum_vals
+  bytes.hex_dec "000102030405060708090a0b"
+
+fn dc_chr_bits
+  bytes.hex_dec "00030101010101010101010000000000"
+
+fn dc_chr_vals
+  bytes.hex_dec "000102030405060708090a0b"
+
+fn ac_lum_bits
+  bytes.hex_dec "0002010303020403050504040000017d"
+
+fn ac_lum_vals
+  bytes.hex_dec "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+
+fn ac_chr_bits
+  bytes.hex_dec "00020102040403040705040400010277"
+
+fn ac_chr_vals
+  bytes.hex_dec "000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+
+fn make_int_list n val
+  res = []
+  for _i in 0..n
+    res.push val
+  res
+
+fn scale_qtable base q
+  q = clamp q 1 100
+  scale = 200 - q * 2
+  if q < 50
+    scale = 5000 // q
+  qt = bytes.new 64
+  for i in 0..64
+    v = (base[i] * scale + 50) // 100
+    qt[i] = clamp v 1 255
+  qt
+
+fn build_enc_huff bits hvals
+  codes = make_int_list 256 0
+  sizes = bytes.new 256
+  code = 0
+  k = 0
+  for i in 1..17
+    cnt = bits[i - 1]
+    for _j in 0..cnt
+      sym = hvals[k]
+      codes[sym] = code
+      sizes[sym] = i
+      code += 1
+      k += 1
+    code = code shl 1
+  {codes sizes bits hvals}
+
+fn push_u16 buf v
+  buf.push(v shr 8 band 255)
+  buf.push(v band 255)
+
+fn push_bytes dst src
+  for i in 0..len src
+    dst.push src[i]
+
+fn write_jfif_app0 buf
+  # FF E0 00 10 "JFIF\0" 01 01 00 00 01 00 01 00 00
+  hdr = bytes.hex_dec "ffe000104a46494600010100000100010000"
+  push_bytes buf hdr
+
+fn write_dqt buf id qt
+  buf.push 255
+  buf.push 219
+  push_u16 buf 67
+  buf.push id
+  push_bytes buf qt
+
+fn write_sof0 buf w h
+  buf.push 255
+  buf.push 192
+  push_u16 buf 17
+  buf.push 8
+  push_u16 buf h
+  push_u16 buf w
+  buf.push 3
+  # Comp 1 (Y): 2x2 sampling, QTable 0
+  buf.push 1
+  buf.push 34
+  buf.push 0
+  # Comp 2 (Cb): 1x1 sampling, QTable 1
+  buf.push 2
+  buf.push 17
+  buf.push 1
+  # Comp 3 (Cr): 1x1 sampling, QTable 1
+  buf.push 3
+  buf.push 17
+  buf.push 1
+
+fn write_dht buf tc_th ht
+  buf.push 255
+  buf.push 196
+  push_u16(buf, 19 + len ht.hvals)
+  buf.push tc_th
+  push_bytes buf ht.bits
+  push_bytes buf ht.hvals
+
+fn write_sos buf
+  # FF DA 00 0C 03  01 00  02 11  03 11  00 3F 00
+  hdr = bytes.hex_dec "ffda000c03010002110311003f00"
+  push_bytes buf hdr
+
+fn bw_put bw code nbits
+  if nbits == 0
+    ret
+  bw.buf = bw.buf shl nbits bor code
+  bw.bits += nbits
+  while bw.bits >= 8
+    bw.bits -= 8
+    b = bw.buf shr bw.bits band 255
+    bw.out.push b
+    if b == 255
+      bw.out.push 0
+  if bw.bits == 0
+    bw.buf = 0
+  else
+    bw.buf = bw.buf band (1 shl bw.bits) - 1
+
+fn bw_flush bw
+  if bw.bits > 0
+    pad = 8 - bw.bits
+    bw_put(bw, (1 shl pad) - 1, pad)
+
+fn bit_cat v
+  av = abs v
+  c = 0
+  while av > 0
+    av = av shr 1
+    c += 1
+  c
+
+fn fdct_row d o
+  t0 = d[o] + d[o + 7]
+  t7 = d[o] - d[o + 7]
+  t1 = d[o + 1] + d[o + 6]
+  t6 = d[o + 1] - d[o + 6]
+  t2 = d[o + 2] + d[o + 5]
+  t5 = d[o + 2] - d[o + 5]
+  t3 = d[o + 3] + d[o + 4]
+  t4 = d[o + 3] - d[o + 4]
+  t10 = t0 + t3
+  t13 = t0 - t3
+  t11 = t1 + t2
+  t12 = t1 - t2
+  d[o] = t10 + t11 shl 2
+  d[o + 4] = t10 - t11 shl 2
+  z1 = (t12 + t13) * 4433
+  d[o + 2] = z1 + t13 * 6270 + 1024 shr 11
+  d[o + 6] = z1 + t12 * -15137 + 1024 shr 11
+  za = t4 + t7
+  zb = t5 + t6
+  zc = t4 + t6
+  zd = t5 + t7
+  ze = (zc + zd) * 9633
+  u4 = t4 * 2446
+  u5 = t5 * 16819
+  u6 = t6 * 25172
+  u7 = t7 * 12299
+  za *= -7373
+  zb *= -20995
+  zc = zc * -16069 + ze
+  zd = zd * -3196 + ze
+  d[o + 7] = u4 + za + zc + 1024 shr 11
+  d[o + 5] = u5 + zb + zd + 1024 shr 11
+  d[o + 3] = u6 + zb + zc + 1024 shr 11
+  d[o + 1] = u7 + za + zd + 1024 shr 11
+
+fn fdct_col d c
+  t0 = d[c] + d[c + 56]
+  t7 = d[c] - d[c + 56]
+  t1 = d[c + 8] + d[c + 48]
+  t6 = d[c + 8] - d[c + 48]
+  t2 = d[c + 16] + d[c + 40]
+  t5 = d[c + 16] - d[c + 40]
+  t3 = d[c + 24] + d[c + 32]
+  t4 = d[c + 24] - d[c + 32]
+  t10 = t0 + t3
+  t13 = t0 - t3
+  t11 = t1 + t2
+  t12 = t1 - t2
+  d[c] = t10 + t11 + 16 shr 5
+  d[c + 32] = t10 - t11 + 16 shr 5
+  z1 = (t12 + t13) * 4433
+  d[c + 16] = z1 + t13 * 6270 + 131072 shr 18
+  d[c + 48] = z1 + t12 * -15137 + 131072 shr 18
+  za = t4 + t7
+  zb = t5 + t6
+  zc = t4 + t6
+  zd = t5 + t7
+  ze = (zc + zd) * 9633
+  u4 = t4 * 2446
+  u5 = t5 * 16819
+  u6 = t6 * 25172
+  u7 = t7 * 12299
+  za *= -7373
+  zb *= -20995
+  zc = zc * -16069 + ze
+  zd = zd * -3196 + ze
+  d[c + 56] = u4 + za + zc + 131072 shr 18
+  d[c + 40] = u5 + zb + zd + 131072 shr 18
+  d[c + 24] = u6 + zb + zc + 131072 shr 18
+  d[c + 8] = u7 + za + zd + 131072 shr 18
+
+fn fdct_block d
+  for r in 0..8
+    fdct_row(d, r * 8)
+  for c in 0..8
+    fdct_col d c
+
+fn quantize_round c q
+  half = q shr 1
+  if c >= 0
+    ret (c + half) // q
+  -((-c + half) // q)
+
+fn encode_block bw block qac qt dc_ht ac_ht zz prev_dc
+  fdct_block block
+  dc_q = quantize_round block[0] qt[0]
+  diff = dc_q - prev_dc
+  if diff == 0
+    bw_put bw dc_ht.codes[0] dc_ht.sizes[0]
+  else
+    cat = bit_cat diff
+    bw_put bw dc_ht.codes[cat] dc_ht.sizes[cat]
+    bits = diff
+    if diff < 0
+      bits = diff + ((1 shl cat) - 1)
+    bw_put bw bits cat
+  last_nz = 0
+  for k in 1..64
+    qv = quantize_round block[zz[k]] qt[k]
+    qac[k] = qv
+    if qv != 0
+      last_nz = k
+  if last_nz == 0
+    bw_put bw ac_ht.codes[0] ac_ht.sizes[0]
+    ret dc_q
+  zrun = 0
+  for k in 1..last_nz + 1
+    v = qac[k]
+    if v == 0
+      zrun += 1
+    else
+      while zrun >= 16
+        bw_put bw ac_ht.codes[240] ac_ht.sizes[240]
+        zrun -= 16
+      cat = bit_cat v
+      sym = zrun shl 4 bor cat
+      bw_put bw ac_ht.codes[sym] ac_ht.sizes[sym]
+      bits = v
+      if v < 0
+        bits = v + ((1 shl cat) - 1)
+      bw_put bw bits cat
+      zrun = 0
+  if last_nz < 63
+    bw_put bw ac_ht.codes[0] ac_ht.sizes[0]
+  dc_q
+
+fn rgb_luma rgb p
+  (19595 * rgb[p] + 38470 * rgb[p + 1] + 7471 * rgb[p + 2] + 32768 shr 16) - 128
+
+fn fill_mcu_ycbcr rgb w h mx my y_mcu cb_blk cr_blk
+  # Fill 16x16 Y buffer (256 entries) and 8x8 subsampled Cb/Cr blocks (level-shifted by -128)
+  stride = w * 3
+  x_max = w - 1
+  y_max = h - 1
+  for dy in 0..8
+    sy0 = min(my * 16 + dy * 2, y_max)
+    sy1 = min(sy0 + 1, y_max)
+    row0 = sy0 * stride
+    row1 = sy1 * stride
+    yrow0 = dy * 32
+    crow = dy * 8
+    for dx in 0..8
+      sx0 = min(mx * 16 + dx * 2, x_max)
+      sx1 = min(sx0 + 1, x_max)
+      p00 = row0 + sx0 * 3
+      p01 = row0 + sx1 * 3
+      p10 = row1 + sx0 * 3
+      p11 = row1 + sx1 * 3
+      y_mcu[yrow0 + dx * 2] = rgb_luma rgb p00
+      y_mcu[yrow0 + dx * 2 + 1] = rgb_luma rgb p01
+      y_mcu[yrow0 + 16 + dx * 2] = rgb_luma rgb p10
+      y_mcu[yrow0 + 16 + dx * 2 + 1] = rgb_luma rgb p11
+      ra = rgb[p00] + rgb[p01] + rgb[p10] + rgb[p11] + 2 shr 2
+      ga = rgb[p00 + 1] + rgb[p01 + 1] + rgb[p10 + 1] + rgb[p11 + 1] + 2 shr 2
+      ba = rgb[p00 + 2] + rgb[p01 + 2] + rgb[p10 + 2] + rgb[p11 + 2] + 2 shr 2
+      cb_blk[crow + dx] = -11056 * ra - 21712 * ga + 32768 * ba + 32768 shr 16
+      cr_blk[crow + dx] = 32768 * ra - 27440 * ga - 5328 * ba + 32768 shr 16
+
+fn extract_y_subblock y_mcu sub_x sub_y blk
+  x0 = sub_x * 8
+  y0 = sub_y * 8
+  for r in 0..8
+    srow = (y0 + r) * 16 + x0
+    drow = r * 8
+    for c in 0..8
+      blk[drow + c] = y_mcu[srow + c]
+
+fn encode_scan buf w h rgb y_qt c_qt dc_y ac_y dc_c ac_c
+  zz = make_zigzag()
+  bw = {out: buf buf: 0 bits: 0}
+  mcus_x = (w + 15) // 16
+  mcus_y = (h + 15) // 16
+  y_mcu = make_int_list 256 0
+  y_blk = make_int_list 64 0
+  cb_blk = make_int_list 64 0
+  cr_blk = make_int_list 64 0
+  qac = make_int_list 64 0
+  prev_y = 0
+  prev_cb = 0
+  prev_cr = 0
+  for my in 0..mcus_y
+    for mx in 0..mcus_x
+      fill_mcu_ycbcr rgb w h mx my y_mcu cb_blk cr_blk
+      extract_y_subblock y_mcu 0 0 y_blk
+      prev_y = encode_block bw y_blk qac y_qt dc_y ac_y zz prev_y
+      extract_y_subblock y_mcu 1 0 y_blk
+      prev_y = encode_block bw y_blk qac y_qt dc_y ac_y zz prev_y
+      extract_y_subblock y_mcu 0 1 y_blk
+      prev_y = encode_block bw y_blk qac y_qt dc_y ac_y zz prev_y
+      extract_y_subblock y_mcu 1 1 y_blk
+      prev_y = encode_block bw y_blk qac y_qt dc_y ac_y zz prev_y
+      prev_cb = encode_block bw cb_blk qac c_qt dc_c ac_c zz prev_cb
+      prev_cr = encode_block bw cr_blk qac c_qt dc_c ac_c zz prev_cr
+  bw_flush bw
+
+pub fn encode img quality
+  w = img.width
+  h = img.height
+  rgb = img.rgb
+  if w <= 0 or h <= 0 or w > 65535 or h > 65535
+    fail "invalid JPEG encode dimensions ${w}x$h"
+  if len rgb < w * h * 3
+    fail "RGB buffer too small for ${w}x$h image"
+  q = clamp quality 1 100
+  y_qt = scale_qtable base_lum_qt() q
+  c_qt = scale_qtable base_chr_qt() q
+  dc_y = build_enc_huff dc_lum_bits() dc_lum_vals()
+  ac_y = build_enc_huff ac_lum_bits() ac_lum_vals()
+  dc_c = build_enc_huff dc_chr_bits() dc_chr_vals()
+  ac_c = build_enc_huff ac_chr_bits() ac_chr_vals()
+  buf = bytes.new 0
+  buf.push 255
+  buf.push 216
+  write_jfif_app0 buf
+  write_dqt buf 0 y_qt
+  write_dqt buf 1 c_qt
+  write_sof0 buf w h
+  write_dht buf 0 dc_y
+  write_dht buf 16 ac_y
+  write_dht buf 1 dc_c
+  write_dht buf 17 ac_c
+  write_sos buf
+  encode_scan buf w h rgb y_qt c_qt dc_y ac_y dc_c ac_c
+  buf.push 255
+  buf.push 217
+  buf
