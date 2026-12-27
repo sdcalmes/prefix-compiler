@@ -805,16 +805,22 @@ impl<'a> Emitter<'a> {
             self.params.push(self.fresh_param(i));
         }
 
-        if is_pub {
-            self.out.push_str("pub ");
+        if !is_pub && arity == 0 && let Some(desc) = name.strip_prefix("test:") {
+            self.out.push_str("test ");
+            self.out.push_str(&format!("{desc:?}"));
+            self.out.push('\n');
+        } else {
+            if is_pub {
+                self.out.push_str("pub ");
+            }
+            self.out.push_str("fn ");
+            self.out.push_str(name);
+            for p in &self.params {
+                self.out.push(' ');
+                self.out.push_str(p);
+            }
+            self.out.push('\n');
         }
-        self.out.push_str("fn ");
-        self.out.push_str(name);
-        for p in &self.params {
-            self.out.push(' ');
-            self.out.push_str(p);
-        }
-        self.out.push('\n');
 
         // Unwrap leading parameter-boxing `<BOX> %i ...` emitted when a parameter is mutated
         let mut cur_body = body;

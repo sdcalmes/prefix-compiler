@@ -38,6 +38,30 @@ pub struct AotBuildOptions {
     pub source_dir: Option<PathBuf>,
 }
 
+/// Detailed timing and artifact-size breakdown for `prefix-compiler build --report`.
+#[derive(Debug, Clone)]
+pub struct AotBuildReport {
+    pub mode: String,
+    pub output_path: String,
+    pub ir_tokens: usize,
+    pub generated_rs_bytes: usize,
+    pub binary_bytes: u64,
+    pub codegen_rs_ms: f64,
+    pub compile_native_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Entry-point generation mode for Tier 3 AOT binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AotHarnessMode {
+    /// Normal executable calling `fn main` (or bare expression).
+    Normal,
+    /// Test harness executable taking `<fn_name>` as CLI arg 1 and invoking it.
+    TestRunner,
+    /// Micro-benchmark harness taking `<fn_name> <warmup> <iters>` and printing per-iter ns.
+    BenchRunner,
+}
+
 /// Emit a complete, self-contained Rust source file for `module` (default pure zero-dep mode).
 pub fn emit_rust(module: &CompiledModule) -> Result<String, String> {
     emit_rust_with_options(module, &AotBuildOptions::default())
@@ -48,7 +72,16 @@ pub fn emit_rust_with_options(
     module: &CompiledModule,
     opts: &AotBuildOptions,
 ) -> Result<String, String> {
-    let generated_body = emit_generated_module_code(module)?;
+    emit_rust_with_harness(module, opts, AotHarnessMode::Normal)
+}
+
+/// Emit a complete, self-contained Rust source file for `module` with a custom harness `main()`.
+pub fn emit_rust_with_harness(
+    module: &CompiledModule,
+    opts: &AotBuildOptions,
+    harness: AotHarnessMode,
+) -> Result<String, String> {
+    let generated_body = emit_generated_module_code_with_harness(module, harness)?;
     let mut out = String::with_capacity(
         AOT_RUNTIME_TEMPLATE.len()
             + NET_NATIVE_SRC.len()
@@ -187,6 +220,13 @@ fn emit_extern_wrapper(out: &mut String, ef: &ExternFn) {
 }
 
 fn emit_generated_module_code(module: &CompiledModule) -> Result<String, String> {
+    emit_generated_module_code_with_harness(module, AotHarnessMode::Normal)
+}
+
+fn emit_generated_module_code_with_harness(
+    module: &CompiledModule,
+    harness: AotHarnessMode,
+) -> Result<String, String> {
     let mut out = String::with_capacity(module.tokens.len() * 24 + 512);
     out.push_str("\n// =============================================================================\n");
     out.push_str("// Generated AOT Module Code\n");
@@ -393,32 +433,122 @@ fn emit_generated_module_code(module: &CompiledModule) -> Result<String, String>
         .lookup_user_fn("main")
         .filter(|id| fn_arities.contains_key(id));
 
-    out.push_str("fn main() {\n");
-    out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
-    if let Some(mid) = main_id {
-        let _ = writeln!(out, "    let res = fn_{mid}(&mut rt);");
-    } else if bare_expr.is_some() {
-        out.push_str("    let res = __run_bare(&mut rt);\n");
-    } else {
-        out.push_str("    let res: Res = Ok(Val::None);\n");
+    match harness {
+        AotHarnessMode::Normal => {
+            out.push_str("fn main() {\n");
+            out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+            if let Some(mid) = main_id {
+                let _ = writeln!(out, "    let res = fn_{mid}(&mut rt);");
+            } else if bare_expr.is_some() {
+                out.push_str("    let res = __run_bare(&mut rt);\n");
+            } else {
+                out.push_str("    let res: Res = Ok(Val::None);\n");
+            }
+            out.push_str("    match res {\n");
+            out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
+            out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
+            out.push_str("        Err(Sig::Throw(v)) => {\n");
+            out.push_str("            eprintln!(\"uncaught fault: {}\", v.format_rt(&rt));\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("        Err(Sig::Err(e)) => {\n");
+            out.push_str("            eprintln!(\"runtime error: {e}\");\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("        Err(_) => {\n");
+            out.push_str("            eprintln!(\"runtime error: unexpected loop signal\");\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+            out.push_str("}\n");
+        }
+        AotHarnessMode::TestRunner => {
+            out.push_str("fn main() {\n");
+            out.push_str("    let target = std::env::args().nth(1).unwrap_or_default();\n");
+            out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+            out.push_str("    let res: Res = match target.as_str() {\n");
+            for &(fn_id, arity, _, _) in &fn_defs {
+                if arity == 0
+                    && let Some(fname) = module.tables.fn_name(fn_id)
+                {
+                    let _ = writeln!(out, "        {fname:?} => fn_{fn_id}(&mut rt),");
+                }
+            }
+            if bare_expr.is_some() {
+                out.push_str("        \"<main>\" => __run_bare(&mut rt),\n");
+            }
+            out.push_str(
+                "        other => Err(Sig::Err(format!(\"unknown test function `{other}`\"))),\n",
+            );
+            out.push_str("    };\n");
+            out.push_str("    match res {\n");
+            out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
+            out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
+            out.push_str("        Err(Sig::Throw(v)) => {\n");
+            out.push_str("            eprintln!(\"uncaught fault: {}\", v.format_rt(&rt));\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("        Err(Sig::Err(e)) => {\n");
+            out.push_str("            eprintln!(\"runtime error: {e}\");\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("        Err(_) => {\n");
+            out.push_str("            eprintln!(\"runtime error: unexpected loop signal\");\n");
+            out.push_str("            std::process::exit(1);\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+            out.push_str("}\n");
+        }
+        AotHarnessMode::BenchRunner => {
+            out.push_str("fn __invoke_bench(rt: &mut Rt, name: &str) -> Res {\n");
+            out.push_str("    match name {\n");
+            for &(fn_id, arity, _, _) in &fn_defs {
+                if arity == 0
+                    && let Some(fname) = module.tables.fn_name(fn_id)
+                {
+                    let _ = writeln!(out, "        {fname:?} => fn_{fn_id}(rt),");
+                }
+            }
+            if bare_expr.is_some() {
+                out.push_str("        \"<main>\" => __run_bare(rt),\n");
+            }
+            out.push_str(
+                "        other => Err(Sig::Err(format!(\"unknown bench function `{other}`\"))),\n",
+            );
+            out.push_str("    }\n}\n\n");
+            out.push_str("fn main() {\n");
+            out.push_str("    let args: Vec<String> = std::env::args().collect();\n");
+            out.push_str("    let target = args.get(1).map(String::as_str).unwrap_or(\"\");\n");
+            out.push_str("    let warmup: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);\n");
+            out.push_str("    let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10);\n");
+            out.push_str("    let mut rt = Rt::new(STRS, KEYS, TYPES, dispatch_user);\n");
+            out.push_str("    for _ in 0..warmup {\n");
+            out.push_str("        if let Err(e) = __invoke_bench(&mut rt, target) {\n");
+            out.push_str("            match e {\n");
+            out.push_str("                Sig::Ret(_) => {}\n");
+            out.push_str("                Sig::Throw(v) => { eprintln!(\"uncaught fault: {}\", v.format_rt(&rt)); std::process::exit(1); }\n");
+            out.push_str("                Sig::Err(m) => { eprintln!(\"runtime error: {m}\"); std::process::exit(1); }\n");
+            out.push_str("                Sig::Exit(c) => std::process::exit(c),\n");
+            out.push_str("                _ => { eprintln!(\"runtime error: unexpected signal\"); std::process::exit(1); }\n");
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+            out.push_str("    for _ in 0..iters {\n");
+            out.push_str("        let t0 = std::time::Instant::now();\n");
+            out.push_str("        if let Err(e) = __invoke_bench(&mut rt, target) {\n");
+            out.push_str("            match e {\n");
+            out.push_str("                Sig::Ret(_) => {}\n");
+            out.push_str("                Sig::Throw(v) => { eprintln!(\"uncaught fault: {}\", v.format_rt(&rt)); std::process::exit(1); }\n");
+            out.push_str("                Sig::Err(m) => { eprintln!(\"runtime error: {m}\"); std::process::exit(1); }\n");
+            out.push_str("                Sig::Exit(c) => std::process::exit(c),\n");
+            out.push_str("                _ => { eprintln!(\"runtime error: unexpected signal\"); std::process::exit(1); }\n");
+            out.push_str("            }\n");
+            out.push_str("        }\n");
+            out.push_str("        println!(\"__BENCH_NS__:{}\", t0.elapsed().as_nanos());\n");
+            out.push_str("    }\n");
+            out.push_str("}\n");
+        }
     }
-    out.push_str("    match res {\n");
-    out.push_str("        Ok(_) | Err(Sig::Ret(_)) => {}\n");
-    out.push_str("        Err(Sig::Exit(code)) => std::process::exit(code),\n");
-    out.push_str("        Err(Sig::Throw(v)) => {\n");
-    out.push_str("            eprintln!(\"uncaught fault: {}\", v.format_rt(&rt));\n");
-    out.push_str("            std::process::exit(1);\n");
-    out.push_str("        }\n");
-    out.push_str("        Err(Sig::Err(e)) => {\n");
-    out.push_str("            eprintln!(\"runtime error: {e}\");\n");
-    out.push_str("            std::process::exit(1);\n");
-    out.push_str("        }\n");
-    out.push_str("        Err(_) => {\n");
-    out.push_str("            eprintln!(\"runtime error: unexpected loop signal\");\n");
-    out.push_str("            std::process::exit(1);\n");
-    out.push_str("        }\n");
-    out.push_str("    }\n");
-    out.push_str("}\n");
 
     Ok(out)
 }
@@ -441,7 +571,37 @@ pub fn build_native_binary_with_options(
     emit_rs: Option<&Path>,
     opts: &AotBuildOptions,
 ) -> Result<(), String> {
-    let out_bin = out_bin.as_ref();
+    build_native_binary_with_report(module, out_bin, emit_rs, opts).map(|_| ())
+}
+
+/// Compile `module` into a native binary and return a detailed `AotBuildReport`.
+pub fn build_native_binary_with_report(
+    module: &CompiledModule,
+    out_bin: impl AsRef<Path>,
+    emit_rs: Option<&Path>,
+    opts: &AotBuildOptions,
+) -> Result<AotBuildReport, String> {
+    build_aot_binary_internal(module, out_bin.as_ref(), emit_rs, opts, AotHarnessMode::Normal)
+}
+
+/// Compile `module` into a native AOT test or benchmark harness binary.
+pub fn build_aot_harness_binary(
+    module: &CompiledModule,
+    out_bin: impl AsRef<Path>,
+    opts: &AotBuildOptions,
+    harness: AotHarnessMode,
+) -> Result<AotBuildReport, String> {
+    build_aot_binary_internal(module, out_bin.as_ref(), None, opts, harness)
+}
+
+fn build_aot_binary_internal(
+    module: &CompiledModule,
+    out_bin: &Path,
+    emit_rs: Option<&Path>,
+    opts: &AotBuildOptions,
+    harness: AotHarnessMode,
+) -> Result<AotBuildReport, String> {
+    let t_total = std::time::Instant::now();
     if let Some(parent) = out_bin.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -449,11 +609,28 @@ pub fn build_native_binary_with_options(
     }
 
     let use_cargo = opts.cargo_mode || opts.cargo_dir.is_some() || !module.externs.crates.is_empty();
-    if use_cargo {
-        return build_cargo_binary(module, out_bin, emit_rs, opts);
+    if use_cargo && harness == AotHarnessMode::Normal {
+        let t_build = std::time::Instant::now();
+        build_cargo_binary(module, out_bin, emit_rs, opts)?;
+        let compile_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+        let binary_bytes = fs::metadata(out_bin).map(|m| m.len()).unwrap_or(0);
+        return Ok(AotBuildReport {
+            mode: "cargo".to_string(),
+            output_path: out_bin.to_string_lossy().into_owned(),
+            ir_tokens: module.tokens.len(),
+            generated_rs_bytes: 0,
+            binary_bytes,
+            codegen_rs_ms: 0.0,
+            compile_native_ms: compile_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        });
     }
 
-    let rs_src = emit_rust_with_options(module, opts)?;
+    let t_codegen = std::time::Instant::now();
+    let rs_src = emit_rust_with_harness(module, opts, harness)?;
+    let codegen_rs_ms = t_codegen.elapsed().as_secs_f64() * 1000.0;
+    let generated_rs_bytes = rs_src.len();
+
     let (rs_path, cleanup) = if let Some(p) = emit_rs {
         (p.to_path_buf(), false)
     } else {
@@ -477,6 +654,7 @@ pub fn build_native_binary_with_options(
     fs::write(&rs_path, &rs_src)
         .map_err(|e| format!("failed to write generated Rust `{}`: {e}", rs_path.display()))?;
 
+    let t_rustc = std::time::Instant::now();
     let mut cmd = Command::new("rustc");
     cmd.arg("-O")
         .arg("--edition=2024")
@@ -496,6 +674,7 @@ pub fn build_native_binary_with_options(
         .arg(out_bin)
         .output()
         .map_err(|e| format!("failed to invoke `rustc`: {e}"))?;
+    let compile_native_ms = t_rustc.elapsed().as_secs_f64() * 1000.0;
 
     if cleanup {
         let _ = fs::remove_file(&rs_path);
@@ -505,7 +684,17 @@ pub fn build_native_binary_with_options(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("rustc failed to compile AOT output:\n{stderr}"));
     }
-    Ok(())
+    let binary_bytes = fs::metadata(out_bin).map(|m| m.len()).unwrap_or(0);
+    Ok(AotBuildReport {
+        mode: "rustc".to_string(),
+        output_path: out_bin.to_string_lossy().into_owned(),
+        ir_tokens: module.tokens.len(),
+        generated_rs_bytes,
+        binary_bytes,
+        codegen_rs_ms,
+        compile_native_ms,
+        total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 fn build_cargo_binary(

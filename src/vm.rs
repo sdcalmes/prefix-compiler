@@ -18,7 +18,7 @@ use crate::intrinsics::{
     TYPE_ANY, TYPE_ATOM, TYPE_BOOL, TYPE_BYTES, TYPE_CHAN, TYPE_DB, TYPE_DICT, TYPE_FLT, TYPE_FN,
     TYPE_INT, TYPE_LIST, TYPE_NONE, TYPE_REC, TYPE_REGEX, TYPE_SET, TYPE_STR,
 };
-use crate::ir::{CompiledModule, SidecarTables, Token, decode_num_payload};
+use crate::ir::{CompiledModule, SidecarTables, Span, Token, decode_num_payload};
 use crate::net_native::{NetErr, SharedTcpListener, SharedTcpStream, tcp_connect};
 use crate::opcode::Opcode;
 use crate::regex_engine::{CompiledRegex, RegexMatch};
@@ -958,6 +958,386 @@ fn format_repr_inner(v: &Value, tables: &SidecarTables, seen: &mut Vec<usize>) -
     }
 }
 
+/// Produce a clear, human-readable structural diff when `assert_eq` fails.
+pub fn format_value_diff(tables: &SidecarTables, actual: &Value, expected: &Value) -> String {
+    let mut diffs: Vec<String> = Vec::new();
+    match (actual, expected) {
+        (Value::List(a), Value::List(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            if a.len() != b.len() {
+                diffs.push(format!(
+                    "length mismatch: actual {} vs expected {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for i in 0..a.len().min(b.len()) {
+                if !a[i].structural_eq(&b[i]) {
+                    diffs.push(format!(
+                        "[{i}]: actual {} != expected {}",
+                        a[i].format_with_tables(tables),
+                        b[i].format_with_tables(tables)
+                    ));
+                    if diffs.len() >= 8 {
+                        diffs.push("...".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        (Value::Rec(a), Value::Rec(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for (k, ev) in b.iter() {
+                let kname = tables.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                match a.iter().find(|(ak, _)| ak == k) {
+                    None => diffs.push(format!(
+                        ".{kname}: missing in actual (expected {})",
+                        ev.format_with_tables(tables)
+                    )),
+                    Some((_, av)) if !av.structural_eq(ev) => diffs.push(format!(
+                        ".{kname}: actual {} != expected {}",
+                        av.format_with_tables(tables),
+                        ev.format_with_tables(tables)
+                    )),
+                    _ => {}
+                }
+            }
+            for (k, av) in a.iter() {
+                if !b.iter().any(|(bk, _)| bk == k) {
+                    let kname = tables.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                    diffs.push(format!(
+                        ".{kname}: unexpected extra field = {}",
+                        av.format_with_tables(tables)
+                    ));
+                }
+            }
+        }
+        (Value::Dict(a), Value::Dict(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for (k, ev) in b.iter() {
+                let ks = k.format_with_tables(tables);
+                match a.get(k) {
+                    None => diffs.push(format!(
+                        "[{ks}]: missing in actual (expected {})",
+                        ev.format_with_tables(tables)
+                    )),
+                    Some(av) if !av.structural_eq(ev) => diffs.push(format!(
+                        "[{ks}]: actual {} != expected {}",
+                        av.format_with_tables(tables),
+                        ev.format_with_tables(tables)
+                    )),
+                    _ => {}
+                }
+            }
+            for (k, av) in a.iter() {
+                if !b.contains_key(k) {
+                    diffs.push(format!(
+                        "[{}]: unexpected extra key = {}",
+                        k.format_with_tables(tables),
+                        av.format_with_tables(tables)
+                    ));
+                }
+            }
+        }
+        (Value::Set(a), Value::Set(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for item in b.iter() {
+                if !a.contains(item) {
+                    diffs.push(format!(
+                        "missing element: {}",
+                        item.format_with_tables(tables)
+                    ));
+                }
+            }
+            for item in a.iter() {
+                if !b.contains(item) {
+                    diffs.push(format!(
+                        "unexpected element: {}",
+                        item.format_with_tables(tables)
+                    ));
+                }
+            }
+        }
+        (Value::Bytes(a), Value::Bytes(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            if a.len() != b.len() {
+                diffs.push(format!(
+                    "bytes length mismatch: actual {} vs expected {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for i in 0..a.len().min(b.len()) {
+                if a[i] != b[i] {
+                    diffs.push(format!(
+                        "byte[{i}]: actual 0x{:02x} ({}) != expected 0x{:02x} ({})",
+                        a[i], a[i], b[i], b[i]
+                    ));
+                    if diffs.len() >= 8 {
+                        diffs.push("...".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut msg = format!(
+        "assertion failed: actual != expected\n  actual:   {}\n  expected: {}",
+        actual.format_with_tables(tables),
+        expected.format_with_tables(tables)
+    );
+    if !diffs.is_empty() {
+        msg.push_str("\n  diff:\n    ");
+        msg.push_str(&diffs.join("\n    "));
+    }
+    msg
+}
+
+#[inline]
+fn intrinsic_allocates(id: u16) -> bool {
+    matches!(
+        id,
+        2 | 16
+            | 17
+            | 22
+            | 23
+            | 25..=37
+            | 41
+            | 42
+            | 44
+            | 45
+            | 54..=56
+            | 59
+            | 60
+            | 64..=66
+            | 69
+            | 71
+            | 74
+            | 75
+            | 79
+            | 80
+            | 93..=99
+            | 102..=104
+            | 106..=112
+            | 116..=118
+    )
+}
+
+/// A single frame in a source-mapped VM runtime stack trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFrame {
+    pub fn_name: String,
+    pub span: Span,
+}
+
+/// Heap container allocation counts recorded by the VM profiler.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocCounts {
+    pub list: u64,
+    pub dict: u64,
+    pub rec: u64,
+    pub bytes: u64,
+    pub str: u64,
+}
+
+impl AllocCounts {
+    pub fn total(&self) -> u64 {
+        self.list + self.dict + self.rec + self.bytes + self.str
+    }
+
+    pub fn add_assign(&mut self, other: &AllocCounts) {
+        self.list += other.list;
+        self.dict += other.dict;
+        self.rec += other.rec;
+        self.bytes += other.bytes;
+        self.str += other.str;
+    }
+}
+
+/// Per-function profiling metrics collected by `VmProfiler`.
+#[derive(Debug, Clone)]
+pub struct FunctionProfile {
+    pub name: String,
+    pub calls: u64,
+    pub self_time_ns: u128,
+    pub total_time_ns: u128,
+    pub opcodes: u64,
+    pub allocs: AllocCounts,
+}
+
+/// Complete profiling report produced by `Vm::profile_report()`.
+#[derive(Debug, Clone)]
+pub struct ProfileReport {
+    pub total_time_ns: u128,
+    pub total_opcodes: u64,
+    pub total_allocs: AllocCounts,
+    pub functions: Vec<FunctionProfile>,
+}
+
+impl ProfileReport {
+    pub fn format_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let total_ms = self.total_time_ns as f64 / 1_000_000.0;
+        let _ = writeln!(
+            out,
+            "VM Profile: {:.3} ms total | {} opcodes | {} allocs (list:{} dict:{} rec:{} bytes:{} str:{})",
+            total_ms,
+            self.total_opcodes,
+            self.total_allocs.total(),
+            self.total_allocs.list,
+            self.total_allocs.dict,
+            self.total_allocs.rec,
+            self.total_allocs.bytes,
+            self.total_allocs.str
+        );
+        let _ = writeln!(
+            out,
+            "{:<28} {:>8} {:>10} {:>10} {:>12} {:>28}",
+            "Function", "Calls", "Self (ms)", "Total (ms)", "Opcodes", "Allocs (L/D/R/B/S)"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(102));
+        for f in &self.functions {
+            let self_ms = f.self_time_ns as f64 / 1_000_000.0;
+            let tot_ms = f.total_time_ns as f64 / 1_000_000.0;
+            let allocs = format!(
+                "{}/{}/{}/{}/{}",
+                f.allocs.list, f.allocs.dict, f.allocs.rec, f.allocs.bytes, f.allocs.str
+            );
+            let _ = writeln!(
+                out,
+                "{:<28} {:>8} {:>10.3} {:>10.3} {:>12} {:>28}",
+                f.name, f.calls, self_ms, tot_ms, f.opcodes, allocs
+            );
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> String {
+        use crate::json_util::{json_f64, json_str};
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"total_time_ms\":{},\"total_opcodes\":{},\"total_allocations\":{{\"list\":{},\"dict\":{},\"rec\":{},\"bytes\":{},\"str\":{}}},\"functions\":[",
+            json_f64(self.total_time_ns as f64 / 1_000_000.0),
+            self.total_opcodes,
+            self.total_allocs.list,
+            self.total_allocs.dict,
+            self.total_allocs.rec,
+            self.total_allocs.bytes,
+            self.total_allocs.str
+        );
+        for (i, f) in self.functions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"name\":{},\"calls\":{},\"self_ms\":{},\"total_ms\":{},\"opcodes\":{},\"allocations\":{{\"list\":{},\"dict\":{},\"rec\":{},\"bytes\":{},\"str\":{}}}}}",
+                json_str(&f.name),
+                f.calls,
+                json_f64(f.self_time_ns as f64 / 1_000_000.0),
+                json_f64(f.total_time_ns as f64 / 1_000_000.0),
+                f.opcodes,
+                f.allocs.list,
+                f.allocs.dict,
+                f.allocs.rec,
+                f.allocs.bytes,
+                f.allocs.str
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FnProfEntry {
+    calls: u64,
+    self_time_ns: u128,
+    total_time_ns: u128,
+    opcodes: u64,
+    allocs: AllocCounts,
+    active_depth: u32,
+}
+
+#[derive(Debug, Clone)]
+struct VmProfiler {
+    stats: Vec<FnProfEntry>,
+    frames: Vec<(usize, Instant, u128)>,
+    wall_start: Option<Instant>,
+}
+
+impl VmProfiler {
+    fn new(num_chunks: usize) -> Self {
+        Self {
+            stats: vec![FnProfEntry::default(); num_chunks],
+            frames: Vec::with_capacity(32),
+            wall_start: None,
+        }
+    }
+
+    #[inline]
+    fn enter(&mut self, cid: usize) {
+        if self.wall_start.is_none() {
+            self.wall_start = Some(Instant::now());
+        }
+        if cid >= self.stats.len() {
+            self.stats.resize_with(cid + 1, FnProfEntry::default);
+        }
+        let e = &mut self.stats[cid];
+        e.calls += 1;
+        e.active_depth += 1;
+        self.frames.push((cid, Instant::now(), 0));
+    }
+
+    #[inline]
+    fn exit(&mut self) {
+        if let Some((cid, start, child_ns)) = self.frames.pop() {
+            let elapsed = start.elapsed().as_nanos();
+            let self_ns = elapsed.saturating_sub(child_ns);
+            if let Some(e) = self.stats.get_mut(cid) {
+                e.self_time_ns += self_ns;
+                e.active_depth = e.active_depth.saturating_sub(1);
+                if e.active_depth == 0 {
+                    e.total_time_ns += elapsed;
+                }
+            }
+            if let Some(parent) = self.frames.last_mut() {
+                parent.2 += elapsed;
+            }
+        }
+    }
+
+    #[inline]
+    fn record_opcode(&mut self, cid: usize) {
+        if let Some(e) = self.stats.get_mut(cid) {
+            e.opcodes += 1;
+        }
+    }
+
+    #[inline]
+    fn record_value_alloc(&mut self, cid: usize, v: &Value) {
+        if let Some(e) = self.stats.get_mut(cid) {
+            match v {
+                Value::List(_) => e.allocs.list += 1,
+                Value::Dict(_) => e.allocs.dict += 1,
+                Value::Rec(_) => e.allocs.rec += 1,
+                Value::Bytes(_) => e.allocs.bytes += 1,
+                Value::Str(_) => e.allocs.str += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VmError {
     UncaughtThrow(String),
@@ -1091,6 +1471,14 @@ pub struct Vm {
     defer_scopes: Vec<usize>,
     empty_rc_vals: Rc<[Value]>,
     call_depth: usize,
+    /// Active call frames `(chunk_id, call_site_ip)` for zero-cost stack trace capture on uncaught errors.
+    call_frames: Vec<(u32, usize)>,
+    /// Source span of the most recent uncaught runtime error / fault (when source map was emitted).
+    pub last_error_span: Option<Span>,
+    /// Call stack (innermost frame first) of the most recent uncaught runtime error / fault.
+    pub last_error_stack: Vec<StackFrame>,
+    /// Optional execution profiler (`prefix-compiler profile`).
+    profiler: Option<VmProfiler>,
     /// Exit code set by `proc.exit(code)` when executed inside the VM.
     pub exit_code: Option<i32>,
     /// Optional in-memory stdin buffer for deterministic testing of `io.stdin` / `io.read_line`.
@@ -1138,6 +1526,10 @@ impl Vm {
             defer_scopes: Vec::with_capacity(16),
             empty_rc_vals: Rc::from(&[][..]),
             call_depth: 0,
+            call_frames: Vec::with_capacity(32),
+            last_error_span: None,
+            last_error_stack: Vec::new(),
+            profiler: None,
             exit_code: None,
             stdin_override: None,
             pending_http_bytes: None,
@@ -1145,6 +1537,122 @@ impl Vm {
             pending_http_query: None,
             extern_fns: HashMap::new(),
         })
+    }
+
+    /// Attach a cooperative cancellation flag (e.g. for test timeouts).
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    /// Enable the VM execution profiler (tracks per-function calls, wall time, opcodes, and container allocs).
+    pub fn enable_profiler(&mut self) {
+        self.profiler = Some(VmProfiler::new(self.program.chunks.len()));
+    }
+
+    /// Extract the collected profile report (if profiling was enabled).
+    pub fn profile_report(&self) -> Option<ProfileReport> {
+        let prof = self.profiler.as_ref()?;
+        let mut total_opcodes = 0u64;
+        let mut total_allocs = AllocCounts::default();
+        let mut functions = Vec::new();
+        for (cid, st) in prof.stats.iter().enumerate() {
+            if st.calls == 0 {
+                continue;
+            }
+            let name = self
+                .program
+                .chunks
+                .get(cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("<chunk:{cid}>"));
+            total_opcodes += st.opcodes;
+            total_allocs.add_assign(&st.allocs);
+            functions.push(FunctionProfile {
+                name,
+                calls: st.calls,
+                self_time_ns: st.self_time_ns,
+                total_time_ns: st.total_time_ns,
+                opcodes: st.opcodes,
+                allocs: st.allocs,
+            });
+        }
+        functions.sort_by(|a, b| {
+            b.self_time_ns
+                .cmp(&a.self_time_ns)
+                .then_with(|| b.opcodes.cmp(&a.opcodes))
+        });
+        let total_time_ns = prof
+            .wall_start
+            .map(|t| t.elapsed().as_nanos())
+            .unwrap_or_else(|| functions.iter().map(|f| f.self_time_ns).sum());
+        Some(ProfileReport {
+            total_time_ns,
+            total_opcodes,
+            total_allocs,
+            functions,
+        })
+    }
+
+    /// Return a `.plang`-specific hint for a runtime error message, if applicable.
+    pub fn error_hint(err: &VmError) -> Option<String> {
+        let msg = match err {
+            VmError::Runtime(m) | VmError::UncaughtThrow(m) => m.as_str(),
+        };
+        if msg.contains("`+` to string") || msg.contains("numeric operands") {
+            Some("`+` is strictly numeric in .plang; use string interpolation `\"$a$b\"` for strings or `concat a b` for lists/bytes".to_string())
+        } else if msg.contains("`+` to list/bytes") {
+            Some("use `concat a b` to concatenate lists or bytes".to_string())
+        } else if msg.contains("attempted to call non-callable") {
+            Some("check for unparenthesized nested calls in method/space calls (e.g. write `xs.push (chr (ord c))`) or local variables shadowing a function name".to_string())
+        } else if msg.contains("expects ") && msg.contains("args, got") {
+            Some("if passing a negative argument like `-1` in a space call (`del ys -1`), parenthesize it (`del ys (-1)`) or use `del(ys, -1)`".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Format a `VmError` with source location (`file:line:col`), source snippet, hint, and stack trace.
+    pub fn format_error_with_source(
+        &self,
+        err: &VmError,
+        file: Option<&str>,
+        source: Option<&str>,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let file_label = file.unwrap_or("<input>");
+        if let Some(sp) = self.last_error_span
+            && sp.line > 0
+        {
+            let _ = writeln!(out, "{file_label}:{}:{}: {err}", sp.line, sp.col);
+            if let Some(src) = source
+                && let Some(line_str) = src.lines().nth(sp.line - 1)
+            {
+                let _ = writeln!(out, "  {:>4} | {line_str}", sp.line);
+                let pad = sp.col.saturating_sub(1);
+                let _ = writeln!(out, "       | {}^", " ".repeat(pad));
+            }
+        } else {
+            let _ = writeln!(out, "{err}");
+        }
+        if let Some(hint) = Self::error_hint(err) {
+            let _ = writeln!(out, "hint: {hint}");
+        }
+        if !self.last_error_stack.is_empty() {
+            out.push_str("stack trace:\n");
+            for frame in &self.last_error_stack {
+                if frame.span.line > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  at {} ({file_label}:{}:{})",
+                        frame.fn_name, frame.span.line, frame.span.col
+                    );
+                } else {
+                    let _ = writeln!(out, "  at {}", frame.fn_name);
+                }
+            }
+        }
+        out.trim_end().to_string()
     }
 
     /// Register a host-provided Rust callback for an `extern fn` name (e.g. `"my_math.hypotenuse"`).
@@ -1193,6 +1701,10 @@ impl Vm {
             defer_scopes: Vec::with_capacity(8),
             empty_rc_vals: Rc::from(&[][..]),
             call_depth: 0,
+            call_frames: Vec::with_capacity(16),
+            last_error_span: None,
+            last_error_stack: Vec::new(),
+            profiler: None,
             exit_code: None,
             stdin_override: None,
             pending_http_bytes: None,
@@ -1220,6 +1732,8 @@ impl Vm {
 
     /// Run `#main` if defined, or execute the module as a bare expression.
     pub fn run_main(&mut self) -> Result<Value, VmError> {
+        self.last_error_span = None;
+        self.last_error_stack.clear();
         if let Some(main_id) = self.module.tables.lookup_user_fn("main")
             && self.program.fn_chunks.contains_key(&main_id)
         {
@@ -1236,6 +1750,8 @@ impl Vm {
 
     /// Call a named user function in the compiled module.
     pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+        self.last_error_span = None;
+        self.last_error_stack.clear();
         let id = self
             .module
             .tables
@@ -1246,6 +1762,8 @@ impl Vm {
 
     /// Call a function or stdlib intrinsic by numeric ID.
     pub fn call_by_id(&mut self, id: u16, args: Vec<Value>) -> Result<Value, VmError> {
+        self.last_error_span = None;
+        self.last_error_stack.clear();
         let res = self.call_value(Value::FnRef(id), args);
         self.finish_signal(res)
     }
@@ -1763,6 +2281,68 @@ impl Vm {
     }
 
     fn call_ext_intrinsic(&mut self, name: &str, args: &[Value]) -> EvalResult {
+        match name {
+            "assert" => {
+                let cond = args.first().ok_or_else(|| {
+                    Signal::Throw(Value::str_val("assert expects (cond, [msg])"))
+                })?;
+                if cond.is_truthy() {
+                    return Ok(Value::None);
+                }
+                let detail = match args.get(1) {
+                    Some(m) => format!(
+                        "assertion failed: {}",
+                        m.format_with_tables(&self.module.tables)
+                    ),
+                    None => format!(
+                        "assertion failed: expected truthy value, got {}",
+                        cond.format_with_tables(&self.module.tables)
+                    ),
+                };
+                return Err(Signal::Throw(Value::str_val(&detail)));
+            }
+            "assert_eq" => {
+                let (Some(actual), Some(expected)) = (args.first(), args.get(1)) else {
+                    return Err(Signal::Throw(Value::str_val(
+                        "assert_eq expects (actual, expected, [msg])",
+                    )));
+                };
+                if actual.structural_eq(expected) {
+                    return Ok(Value::None);
+                }
+                let mut detail = format_value_diff(&self.module.tables, actual, expected);
+                if let Some(m) = args.get(2) {
+                    detail = format!(
+                        "{}: {detail}",
+                        m.format_with_tables(&self.module.tables)
+                    );
+                }
+                return Err(Signal::Throw(Value::str_val(&detail)));
+            }
+            "assert_neq" => {
+                let (Some(actual), Some(unexpected)) = (args.first(), args.get(1)) else {
+                    return Err(Signal::Throw(Value::str_val(
+                        "assert_neq expects (actual, unexpected, [msg])",
+                    )));
+                };
+                if !actual.structural_eq(unexpected) {
+                    return Ok(Value::None);
+                }
+                let mut detail = format!(
+                    "assertion failed: values should not be equal\n  value: {}",
+                    actual.format_with_tables(&self.module.tables)
+                );
+                if let Some(m) = args.get(2) {
+                    detail = format!(
+                        "{}: {detail}",
+                        m.format_with_tables(&self.module.tables)
+                    );
+                }
+                return Err(Signal::Throw(Value::str_val(&detail)));
+            }
+            _ => {}
+        }
+
         #[cfg(feature = "sqlite")]
         {
             return self.call_db_intrinsic(name, args);
@@ -1990,6 +2570,10 @@ impl Vm {
             return Err(Signal::Error("maximum recursion depth exceeded".to_string()));
         }
         self.call_depth += 1;
+        self.call_frames.push((chunk_id, 0));
+        if let Some(ref mut prof) = self.profiler {
+            prof.enter(chunk_id as usize);
+        }
         let res = self.exec_chunk_inner(
             prog,
             chunk_id,
@@ -1999,8 +2583,44 @@ impl Vm {
             local_restore,
             restore_params,
         );
+        if let Some(ref mut prof) = self.profiler {
+            prof.exit();
+        }
+        self.call_frames.pop();
         self.call_depth -= 1;
         res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_error_trace(
+        &mut self,
+        prog: &BytecodeProgram,
+        chunk: &crate::bytecode::Chunk,
+        ip: usize,
+    ) {
+        if !self.last_error_stack.is_empty() {
+            return;
+        }
+        let cur_ip = ip.saturating_sub(1);
+        let top_span = chunk.spans.get(cur_ip).copied().unwrap_or_default();
+        if top_span.line > 0 {
+            self.last_error_span = Some(top_span);
+        }
+        if let Some(top) = self.call_frames.last_mut() {
+            top.1 = cur_ip;
+        }
+        let mut frames = Vec::with_capacity(self.call_frames.len());
+        for &(fcid, fip) in self.call_frames.iter().rev() {
+            if let Some(fc) = prog.chunks.get(fcid as usize) {
+                let sp = fc.spans.get(fip).copied().unwrap_or_default();
+                frames.push(StackFrame {
+                    fn_name: fc.name.clone(),
+                    span: sp,
+                });
+            }
+        }
+        self.last_error_stack = frames;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2036,6 +2656,8 @@ impl Vm {
                         Signal::Error(msg) => Value::Str(Rc::from(msg)),
                         Signal::Cancelled | Signal::Exit(_) => unreachable!(),
                     };
+                    self.last_error_span = None;
+                    self.last_error_stack.clear();
                     self.val_stack.truncate(s_len);
                     self.local_stack.truncate(l_len);
                     self.iter_stack.truncate(i_len);
@@ -2049,6 +2671,9 @@ impl Vm {
                     ip = handler_ip;
                     continue;
                 } else {
+                    if !matches!(sig, Signal::Exit(_)) {
+                        self.record_error_trace(prog, chunk, ip);
+                    }
                     self.val_stack.truncate(stack_base);
                     if restore_params {
                         self.param_stack.truncate(param_base);
@@ -2068,6 +2693,9 @@ impl Vm {
         loop {
             let inst = &code[ip];
             ip += 1;
+            if let Some(ref mut prof) = self.profiler {
+                prof.record_opcode(chunk_id as usize);
+            }
             match inst {
                 Inst::PushNone => self.val_stack.push(Value::None),
                 Inst::PushBool(b) => self.val_stack.push(Value::Bool(*b)),
@@ -2149,19 +2777,33 @@ impl Vm {
                     })));
                 }
                 Inst::CallIntrinsic(id, n) => {
+                    if let Some(top) = self.call_frames.last_mut() {
+                        top.1 = ip - 1;
+                    }
                     let arg_len = *n as usize;
                     let arg_base = self.val_stack.len() - arg_len;
                     match self.call_intrinsic_stack(*id, arg_base, arg_len) {
-                        Ok(v) => self.val_stack.push(v),
+                        Ok(v) => {
+                            if let Some(ref mut prof) = self.profiler
+                                && intrinsic_allocates(*id)
+                            {
+                                prof.record_value_alloc(chunk_id as usize, &v);
+                            }
+                            self.val_stack.push(v);
+                        }
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
                 Inst::CallUserFn(cid, n) => {
+                    if let Some(top) = self.call_frames.last_mut() {
+                        top.1 = ip - 1;
+                    }
                     let n = *n as usize;
                     let expected_arity = prog.chunks[*cid as usize].arity as usize;
                     if n != expected_arity {
                         unwind_or_err!(Signal::Error(format!(
-                            "function expects {expected_arity} args, got {n}"
+                            "function `{}` expects {expected_arity} args, got {n}",
+                            prog.chunks[*cid as usize].name
                         )));
                     }
                     let start = self.val_stack.len() - n;
@@ -2182,15 +2824,26 @@ impl Vm {
                     }
                 }
                 Inst::CallExtFn(fid, n) => {
+                    if let Some(top) = self.call_frames.last_mut() {
+                        top.1 = ip - 1;
+                    }
                     let n = *n as usize;
                     let start = self.val_stack.len() - n;
                     let args: Vec<Value> = self.val_stack.drain(start..).collect();
                     match self.call_ext_fn(*fid, &args) {
-                        Ok(v) => self.val_stack.push(v),
+                        Ok(v) => {
+                            if let Some(ref mut prof) = self.profiler {
+                                prof.record_value_alloc(chunk_id as usize, &v);
+                            }
+                            self.val_stack.push(v);
+                        }
                         Err(sig) => unwind_or_err!(sig),
                     }
                 }
                 Inst::Call(n) => {
+                    if let Some(top) = self.call_frames.last_mut() {
+                        top.1 = ip - 1;
+                    }
                     let n = *n as usize;
                     let start = self.val_stack.len() - n;
                     let target = self.val_stack[start - 1].clone();
@@ -2198,6 +2851,12 @@ impl Vm {
                         Value::FnRef(id) if id < 128 => {
                             let r = self.call_intrinsic_stack(id, start, n);
                             self.val_stack.pop(); // pop target
+                            if let Ok(ref v) = r
+                                && let Some(ref mut prof) = self.profiler
+                                && intrinsic_allocates(id)
+                            {
+                                prof.record_value_alloc(chunk_id as usize, v);
+                            }
                             r
                         }
                         Value::FnRef(id) => {
@@ -2206,7 +2865,8 @@ impl Vm {
                                 if n != expected {
                                     self.val_stack.truncate(start - 1);
                                     Err(Signal::Error(format!(
-                                        "function expects {expected} args, got {n}"
+                                        "function `{}` expects {expected} args, got {n}",
+                                        prog.chunks[cid as usize].name
                                     )))
                                 } else {
                                     let pbase = self.param_stack.len();
@@ -2460,6 +3120,19 @@ impl Vm {
                 Inst::Add => {
                     let b = self.val_stack.pop().unwrap();
                     let a = self.val_stack.pop().unwrap();
+                    if matches!(&a, Value::Str(_)) || matches!(&b, Value::Str(_)) {
+                        unwind_or_err!(Signal::Error(
+                            "cannot apply `+` to string operand (use string interpolation `\"$a$b\"`)"
+                                .to_string()
+                        ));
+                    }
+                    if matches!(&a, Value::List(_) | Value::Bytes(_))
+                        || matches!(&b, Value::List(_) | Value::Bytes(_))
+                    {
+                        unwind_or_err!(Signal::Error(
+                            "cannot apply `+` to list/bytes operand (use `concat a b`)".to_string()
+                        ));
+                    }
                     match num_binop(
                         a,
                         b,
@@ -2676,6 +3349,11 @@ impl Vm {
                 Inst::MakeList(n) => {
                     let start = self.val_stack.len() - *n as usize;
                     let items: Vec<Value> = self.val_stack.drain(start..).collect();
+                    if let Some(ref mut prof) = self.profiler
+                        && let Some(e) = prof.stats.get_mut(chunk_id as usize)
+                    {
+                        e.allocs.list += 1;
+                    }
                     self.val_stack.push(Value::List(Rc::new(RefCell::new(items))));
                 }
                 Inst::MakeRec(rec_id) => {
@@ -2684,6 +3362,11 @@ impl Vm {
                     let mut fields = Vec::with_capacity(keys.len());
                     for (&k, v) in keys.iter().zip(self.val_stack.drain(start..)) {
                         fields.push((k, v));
+                    }
+                    if let Some(ref mut prof) = self.profiler
+                        && let Some(e) = prof.stats.get_mut(chunk_id as usize)
+                    {
+                        e.allocs.rec += 1;
                     }
                     self.val_stack.push(Value::Rec(Rc::new(RefCell::new(fields))));
                 }
@@ -2696,6 +3379,11 @@ impl Vm {
                         while let (Some(k), Some(v)) = (drain.next(), drain.next()) {
                             dict.set(k, v);
                         }
+                    }
+                    if let Some(ref mut prof) = self.profiler
+                        && let Some(e) = prof.stats.get_mut(chunk_id as usize)
+                    {
+                        e.allocs.dict += 1;
                     }
                     self.val_stack.push(Value::Dict(Rc::new(RefCell::new(dict))));
                 }
@@ -3014,6 +3702,11 @@ impl Vm {
                             let len = items.len() as i64;
                             let s = clamp_slice_idx(start, len);
                             let e = clamp_slice_idx(end, len).max(s);
+                            if let Some(ref mut prof) = self.profiler
+                                && let Some(st) = prof.stats.get_mut(chunk_id as usize)
+                            {
+                                st.allocs.list += 1;
+                            }
                             self.val_stack
                                 .push(Value::List(Rc::new(RefCell::new(items[s..e].to_vec()))));
                         }
@@ -3022,6 +3715,11 @@ impl Vm {
                             let len = items.len() as i64;
                             let s = clamp_slice_idx(start, len);
                             let e = clamp_slice_idx(end, len).max(s);
+                            if let Some(ref mut prof) = self.profiler
+                                && let Some(st) = prof.stats.get_mut(chunk_id as usize)
+                            {
+                                st.allocs.bytes += 1;
+                            }
                             self.val_stack
                                 .push(Value::Bytes(Rc::new(RefCell::new(items[s..e].to_vec()))));
                         }
@@ -3031,6 +3729,11 @@ impl Vm {
                             let s = clamp_slice_idx(start, len);
                             let e = clamp_slice_idx(end, len).max(s);
                             let sliced: String = chars[s..e].iter().collect();
+                            if let Some(ref mut prof) = self.profiler
+                                && let Some(entry) = prof.stats.get_mut(chunk_id as usize)
+                            {
+                                entry.allocs.str += 1;
+                            }
                             self.val_stack.push(Value::Str(Rc::from(sliced)));
                         }
                         _ => unwind_or_err!(Signal::Error(
@@ -3046,6 +3749,11 @@ impl Vm {
                             Value::Str(s) => out.push_str(s),
                             _ => out.push_str(&v.format_with_tables(&self.module.tables)),
                         }
+                    }
+                    if let Some(ref mut prof) = self.profiler
+                        && let Some(e) = prof.stats.get_mut(chunk_id as usize)
+                    {
+                        e.allocs.str += 1;
                     }
                     self.val_stack.push(Value::Str(Rc::from(out)));
                 }

@@ -144,7 +144,15 @@ pub const STD_INTRINSICS: &[(u16, &str)] = &[
 /// Named extended standard library intrinsics resolved via the sidecar `fn` table (`#128+`)
 /// so optional capabilities (embedded SQLite `db.*`) keep `VOCAB_SIZE = 4,120` unchanged
 /// without exhausting fixed `#0..=#127` slots.
-pub const EXT_STD_INTRINSICS: &[&str] = &["db.open", "db.exec", "db.query", "db.close"];
+pub const EXT_STD_INTRINSICS: &[&str] = &[
+    "db.open",
+    "db.exec",
+    "db.query",
+    "db.close",
+    "assert",
+    "assert_eq",
+    "assert_neq",
+];
 
 pub fn is_ext_intrinsic(name: &str) -> bool {
     EXT_STD_INTRINSICS.contains(&name)

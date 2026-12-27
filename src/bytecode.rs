@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    CompiledModule, NumValue, Token, decode_num_payload, peek_resolved_token, read_resolved_token,
+    CompiledModule, NumValue, SourceMap, Span, Token, decode_num_payload, peek_resolved_token,
+    read_resolved_token,
 };
 use crate::opcode::Opcode;
 
@@ -121,17 +122,22 @@ pub enum Inst {
 
 #[derive(Debug, Clone)]
 pub struct Chunk {
+    pub name: String,
     pub arity: u8,
     pub code: Vec<Inst>,
+    /// Source span aligned 1:1 with `code` instructions (default span when source map absent).
+    pub spans: Vec<Span>,
     pub rec_keys: Vec<Vec<u16>>,
     pub patterns: Vec<Pat>,
 }
 
 impl Chunk {
-    fn new(arity: u8) -> Self {
+    fn new(name: impl Into<String>, arity: u8) -> Self {
         Self {
+            name: name.into(),
             arity,
             code: Vec::new(),
+            spans: Vec::new(),
             rec_keys: Vec::new(),
             patterns: Vec::new(),
         }
@@ -151,6 +157,7 @@ pub struct BytecodeProgram {
 pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> {
     let mut lowerer = Lowerer {
         tokens: &module.tokens,
+        source_map: module.source_map.as_ref(),
         chunks: Vec::new(),
         fn_chunks: HashMap::new(),
         exports: HashSet::new(),
@@ -160,7 +167,7 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
     // Pass 1: Pre-scan top-level `<DEF>`s to assign static `chunk_id`s so forward/recursive
     // calls lower directly to `Inst::CallUserFn(chunk_id, arity)`!
     let mut pos = 0;
-    let mut def_positions: Vec<(u16, u8, usize, u32)> = Vec::new();
+    let mut def_positions: Vec<(u16, String, u8, usize, u32)> = Vec::new();
     let mut is_bare = false;
 
     while pos < module.tokens.len() {
@@ -206,10 +213,15 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
                     other => return Err(format!("expected <ARITY:n> in <DEF>, got {other:?}")),
                 };
                 let body_offset = pos;
+                let fn_name = module
+                    .tables
+                    .fn_name(fn_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("#{fn_id}"));
                 let chunk_id = lowerer.chunks.len() as u32;
-                lowerer.chunks.push(Chunk::new(arity));
+                lowerer.chunks.push(Chunk::new(fn_name.clone(), arity));
                 lowerer.fn_chunks.insert(fn_id, chunk_id);
-                def_positions.push((fn_id, arity, body_offset, chunk_id));
+                def_positions.push((fn_id, fn_name, arity, body_offset, chunk_id));
                 crate::vm::skip_node(&module.tokens, &mut pos)?;
             }
             _ => {
@@ -220,20 +232,20 @@ pub fn lower_module(module: &CompiledModule) -> Result<BytecodeProgram, String> 
     }
 
     // Pass 2: Lower each `<DEF>` body into its pre-allocated `Chunk`
-    for (_, arity, body_offset, chunk_id) in def_positions {
+    for (_, fn_name, arity, body_offset, chunk_id) in def_positions {
         let mut cur = body_offset;
-        let mut fctx = FnLower::new(arity);
+        let mut fctx = FnLower::new(fn_name, arity);
         lowerer.lower_expr(&mut cur, &mut fctx)?;
-        fctx.chunk.code.push(Inst::Ret);
+        fctx.emit(Inst::Ret);
         lowerer.chunks[chunk_id as usize] = fctx.chunk;
     }
 
     // Optional bare expression module (e.g., `<SAY> S:1`)
     let bare_chunk = if is_bare && !module.tokens.is_empty() {
         let mut cur = 0;
-        let mut fctx = FnLower::new(0);
+        let mut fctx = FnLower::new("<main>", 0);
         lowerer.lower_expr(&mut cur, &mut fctx)?;
-        fctx.chunk.code.push(Inst::Ret);
+        fctx.emit(Inst::Ret);
         let id = lowerer.chunks.len() as u32;
         lowerer.chunks.push(fctx.chunk);
         Some(id)
@@ -271,22 +283,25 @@ struct FnLower {
     defer_depth: usize,
     try_depth: usize,
     loops: Vec<LoopCtx>,
+    current_span: Span,
 }
 
 impl FnLower {
-    fn new(arity: u8) -> Self {
+    fn new(name: impl Into<String>, arity: u8) -> Self {
         Self {
-            chunk: Chunk::new(arity),
+            chunk: Chunk::new(name, arity),
             local_depth: 0,
             defer_depth: 0,
             try_depth: 0,
             loops: Vec::new(),
+            current_span: Span::default(),
         }
     }
 
     fn emit(&mut self, inst: Inst) -> usize {
         let ip = self.chunk.code.len();
         self.chunk.code.push(inst);
+        self.chunk.spans.push(self.current_span);
         ip
     }
 
@@ -311,6 +326,7 @@ impl FnLower {
 
 struct Lowerer<'a> {
     tokens: &'a [Token],
+    source_map: Option<&'a SourceMap>,
     chunks: Vec<Chunk>,
     fn_chunks: HashMap<u16, u32>,
     exports: HashSet<u16>,
@@ -318,6 +334,12 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
+    fn span_at(&self, tok_idx: usize) -> Span {
+        self.source_map
+            .and_then(|sm| sm.token_spans.get(tok_idx).copied())
+            .unwrap_or_default()
+    }
+
     fn next_tok(&self, pos: &mut usize) -> Result<Token, String> {
         read_resolved_token(self.tokens, pos)
     }
@@ -337,8 +359,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, pos: &mut usize, f: &mut FnLower) -> Result<(), String> {
+        let tok_idx = *pos;
+        let prev_span = f.current_span;
+        let sp = self.span_at(tok_idx);
+        if sp.line > 0 {
+            f.current_span = sp;
+        }
         let tok = self.next_tok(pos)?;
-        match tok {
+        let res = match tok {
             Token::SmallInt(v) => {
                 f.emit(Inst::PushInt(v as i64));
                 Ok(())
@@ -365,7 +393,9 @@ impl<'a> Lowerer<'a> {
             }
             Token::Op(op) => self.lower_op(op, pos, f),
             other => Err(format!("unexpected token {other} in expression")),
-        }
+        };
+        f.current_span = prev_span;
+        res
     }
 
     fn lower_op(&mut self, op: Opcode, pos: &mut usize, f: &mut FnLower) -> Result<(), String> {
@@ -393,9 +423,10 @@ impl<'a> Lowerer<'a> {
             }
             Opcode::Fn => {
                 let arity = self.expect_arity(pos)?;
-                let mut child = FnLower::new(arity);
+                let mut child = FnLower::new(format!("<closure in {}>", f.chunk.name), arity);
+                child.current_span = f.current_span;
                 self.lower_expr(pos, &mut child)?;
-                child.chunk.code.push(Inst::Ret);
+                child.emit(Inst::Ret);
                 let chunk_id = self.chunks.len() as u32;
                 self.chunks.push(child.chunk);
                 f.emit(Inst::MakeClosure(chunk_id, arity));
@@ -651,9 +682,10 @@ impl<'a> Lowerer<'a> {
                 f.emit(Inst::Throw);
             }
             Opcode::Defer => {
-                let mut dchunk = FnLower::new(0);
+                let mut dchunk = FnLower::new(format!("<defer in {}>", f.chunk.name), 0);
+                dchunk.current_span = f.current_span;
                 self.lower_expr(pos, &mut dchunk)?;
-                dchunk.chunk.code.push(Inst::Ret);
+                dchunk.emit(Inst::Ret);
                 let chunk_id = self.chunks.len() as u32;
                 self.chunks.push(dchunk.chunk);
                 f.emit(Inst::PushDefer(chunk_id));

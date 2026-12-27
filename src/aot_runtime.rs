@@ -5844,7 +5844,167 @@ fn parse_db_params(rt: &Rt, val: Option<&Val>) -> Result<DbParams, Sig> {
     }
 }
 
+fn format_val_diff(rt: &Rt, actual: &Val, expected: &Val) -> String {
+    let mut diffs: Vec<String> = Vec::new();
+    match (actual, expected) {
+        (Val::List(a), Val::List(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            if a.len() != b.len() {
+                diffs.push(format!("length mismatch: actual {} vs expected {}", a.len(), b.len()));
+            }
+            for i in 0..a.len().min(b.len()) {
+                if !a[i].structural_eq(&b[i]) {
+                    diffs.push(format!(
+                        "[{i}]: actual {} != expected {}",
+                        a[i].format_rt(rt),
+                        b[i].format_rt(rt)
+                    ));
+                    if diffs.len() >= 8 {
+                        diffs.push("...".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        (Val::Rec(a), Val::Rec(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for (k, ev) in b.iter() {
+                let kname = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                match a.iter().find(|(ak, _)| ak == k) {
+                    None => diffs.push(format!(".{kname}: missing in actual (expected {})", ev.format_rt(rt))),
+                    Some((_, av)) if !av.structural_eq(ev) => diffs.push(format!(
+                        ".{kname}: actual {} != expected {}",
+                        av.format_rt(rt),
+                        ev.format_rt(rt)
+                    )),
+                    _ => {}
+                }
+            }
+            for (k, av) in a.iter() {
+                if !b.iter().any(|(bk, _)| bk == k) {
+                    let kname = rt.keys.get(*k as usize).map(String::as_str).unwrap_or("?");
+                    diffs.push(format!(".{kname}: unexpected extra field = {}", av.format_rt(rt)));
+                }
+            }
+        }
+        (Val::Dict(a), Val::Dict(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for (k, ev) in b.iter() {
+                let ks = k.format_rt(rt);
+                match a.get(k) {
+                    None => diffs.push(format!("[{ks}]: missing in actual (expected {})", ev.format_rt(rt))),
+                    Some(av) if !av.structural_eq(ev) => diffs.push(format!(
+                        "[{ks}]: actual {} != expected {}",
+                        av.format_rt(rt),
+                        ev.format_rt(rt)
+                    )),
+                    _ => {}
+                }
+            }
+            for (k, av) in a.iter() {
+                if !b.contains_key(k) {
+                    diffs.push(format!("[{}]: unexpected extra key = {}", k.format_rt(rt), av.format_rt(rt)));
+                }
+            }
+        }
+        (Val::Set(a), Val::Set(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            for item in b.iter() {
+                if !a.contains(item) {
+                    diffs.push(format!("missing element: {}", item.format_rt(rt)));
+                }
+            }
+            for item in a.iter() {
+                if !b.contains(item) {
+                    diffs.push(format!("unexpected element: {}", item.format_rt(rt)));
+                }
+            }
+        }
+        (Val::Bytes(a), Val::Bytes(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            if a.len() != b.len() {
+                diffs.push(format!("bytes length mismatch: actual {} vs expected {}", a.len(), b.len()));
+            }
+            for i in 0..a.len().min(b.len()) {
+                if a[i] != b[i] {
+                    diffs.push(format!("byte[{i}]: actual 0x{:02x} ({}) != expected 0x{:02x} ({})", a[i], a[i], b[i], b[i]));
+                    if diffs.len() >= 8 {
+                        diffs.push("...".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut msg = format!(
+        "assertion failed: actual != expected\n  actual:   {}\n  expected: {}",
+        actual.format_rt(rt),
+        expected.format_rt(rt)
+    );
+    if !diffs.is_empty() {
+        msg.push_str("\n  diff:\n    ");
+        msg.push_str(&diffs.join("\n    "));
+    }
+    msg
+}
+
 fn rt_ext_intrinsic(rt: &mut Rt, name: &str, args: &[Val]) -> Res {
+    match name {
+        "assert" => {
+            let cond = args.first().ok_or_else(|| {
+                Sig::Throw(Val::Str(Rc::from("assert expects (cond, [msg])")))
+            })?;
+            if cond.is_truthy() {
+                return Ok(Val::None);
+            }
+            let detail = match args.get(1) {
+                Some(m) => format!("assertion failed: {}", m.format_rt(rt)),
+                None => format!("assertion failed: expected truthy value, got {}", cond.format_rt(rt)),
+            };
+            return Err(Sig::Throw(Val::Str(Rc::from(detail))));
+        }
+        "assert_eq" => {
+            let (Some(actual), Some(expected)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "assert_eq expects (actual, expected, [msg])",
+                ))));
+            };
+            if actual.structural_eq(expected) {
+                return Ok(Val::None);
+            }
+            let mut detail = format_val_diff(rt, actual, expected);
+            if let Some(m) = args.get(2) {
+                detail = format!("{}: {detail}", m.format_rt(rt));
+            }
+            return Err(Sig::Throw(Val::Str(Rc::from(detail))));
+        }
+        "assert_neq" => {
+            let (Some(actual), Some(unexpected)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "assert_neq expects (actual, unexpected, [msg])",
+                ))));
+            };
+            if !actual.structural_eq(unexpected) {
+                return Ok(Val::None);
+            }
+            let mut detail = format!(
+                "assertion failed: values should not be equal\n  value: {}",
+                actual.format_rt(rt)
+            );
+            if let Some(m) = args.get(2) {
+                detail = format!("{}: {detail}", m.format_rt(rt));
+            }
+            return Err(Sig::Throw(Val::Str(Rc::from(detail))));
+        }
+        _ => {}
+    }
+
     #[cfg(any(plang_sqlite, feature = "plang_sqlite"))]
     {
         match name {
