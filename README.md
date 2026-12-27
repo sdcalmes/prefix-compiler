@@ -5,8 +5,9 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 ## Architecture
 
 - **64 Core Opcodes (`0x00`–`0x3F`)** ([`src/opcode.rs`](src/opcode.rs)): Fits cleanly in 6 bits across structure/bindings, control flow/errors, literals/output, strictly numeric arithmetic, comparisons, logic/bitwise, and collections/records/optionals.
-- **4,120-Token Vocabulary & 520-Byte L1-Cache Grammar Mask** ([`src/vocab.rs`](src/vocab.rs), [`src/decoder.rs`](src/decoder.rs)): Live `(arity, depth, loop_depth, in_fn)` constrained-decoding `VocabMask` runs in **~247 ns/token** and is exported over C-ABI (`cdylib`) in [`src/ffi.rs`](src/ffi.rs) for Python/MLX logit masking ([`training/prefix_mask.py`](training/prefix_mask.py)).
-- **Lossless Bidirectional Decompiler** ([`src/decompiler.rs`](src/decompiler.rs)): Converts Prefix IR / `.plbc` back into idiomatic re-sugared English DSL (`|`, `it`, `?.`, `+=`, `.push`) with exact token-for-token round-trip invariance.
+- **4,120-Token Vocabulary & 520-Byte L1-Cache Grammar + Arity Mask** ([`src/vocab.rs`](src/vocab.rs), [`src/decoder.rs`](src/decoder.rs)): Live `(arity, depth, loop_depth, in_fn)` + arity-aware `<CALL> #id <ARITY:n>` constrained-decoding `VocabMask` runs in **~247 ns/token** and is exported over C-ABI (`cdylib`) in [`src/ffi.rs`](src/ffi.rs) for Python/MLX logit masking ([`training/prefix_mask.py`](training/prefix_mask.py)).
+- **Lossless Bidirectional Decompiler & Canonical Formatter** ([`src/decompiler.rs`](src/decompiler.rs), [`src/fmt_stats.rs`](src/fmt_stats.rs)): Converts Prefix IR / `.plbc` back into idiomatic re-sugared English DSL (`|`, `it`, `?.`, `+=`, `.push`, `.pop()`), normalizes repositories via `fmt`, and reports Prefix IR token density + reduction hints via `stats`.
+- **Agent Tooling & Zero-Dep Stdio MCP Server** ([`src/mcp.rs`](src/mcp.rs), [`AGENTS.md`](AGENTS.md), [`docs/skills/plang/SKILL.md`](docs/skills/plang/SKILL.md)): Built-in `check --json`, `doc --cheatsheet`, `outline`, `test`, `profile`, `bench`, `fmt`, `stats`, and `prefix-compiler mcp` JSON-RPC 2.0 server for frontier coding agents.
 - **Multi-File Static Module Linker** ([`src/modules.rs`](src/modules.rs)): Resolves `use mod` / `use sub.mod` relative to `.plang` files, enforces `pub fn` / `pub type` visibility, deduplicates diamond imports, and detects circular dependencies.
 - **Tier 2 Flat Linear Bytecode VM** ([`src/bytecode.rs`](src/bytecode.rs), [`src/vm.rs`](src/vm.rs)):
   - Precomputed jump offsets, direct intrinsic/user-function dispatch, persistent reusable VM stacks (`Rc<str>`, `FxHashMap`-backed `OrderedDict`, 4-slot `Rc::ptr_eq` key cache), and hoisted pipe closures.
@@ -19,6 +20,7 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 
 | Document | Contents |
 |---|---|
+| [`AGENTS.md`](AGENTS.md) | Token-budgeted coding-agent onboarding guide, `.plang` workflow, gotchas, and MCP server setup (see also [`docs/skills/plang/SKILL.md`](docs/skills/plang/SKILL.md)) |
 | [`docs/SPEC.md`](docs/SPEC.md) | Complete v0.1 Language & 64-Opcode Prefix AST ISA specification, 4,120-token vocabulary layout, English DSL desugaring rules, `.plbc` binary format, and canonical side-by-side examples |
 | [`docs/STDLIB.md`](docs/STDLIB.md) | Full reference for all `#0`–`#99` standard library intrinsics (including `http.fetch`, `task.all`/`task.race`, `json`/`fs`/`env`/`time`) and `T:0`–`T:9` built-in types |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 3-tier execution pipeline, multi-module linker, 520-byte `VocabMask` C-ABI FFI, Tier 2 VM & Tier 3 AOT optimization passes, and full CLI reference |
@@ -30,17 +32,22 @@ A **zero-dependency Rust** compiler, grammar-constrained prefix decoder, binary 
 # Build release binary + C-ABI mask library + all examples
 cargo build --release --bins --examples --lib
 
-# Run all 28 integration tests & Clippy
+# Run all integration tests & Clippy
 cargo test
 cargo clippy --all-targets -- -D warnings
 
 # Run a single-file or multi-module .plang program on the Tier 2 VM
 cargo run --release -- run examples/multi-module/main.plang
 
-# Compile to compact .plbc binary bytecode, verify grammar, and decompile back to DSL
+# Compile to compact .plbc binary bytecode, verify grammar, format, and inspect token stats
 cargo run --release -- compile examples/web-server/server.plang -o server.plbc
-cargo run --release -- check examples/web-server/server.plang
+cargo run --release -- check examples/web-server/server.plang --json
+cargo run --release -- fmt examples/web-server/server.plang --check
+cargo run --release -- stats examples/web-server/server.plang --json
 cargo run --release -- decompile server.plbc
+
+# Start the zero-dependency stdio MCP server for coding agents
+cargo run --release -- mcp
 
 # Tier 3 AOT: compile .plang or .plbc into a standalone native executable (optional --emit-rs)
 cargo run --release -- build examples/docdb/docdb.plang -o docdb

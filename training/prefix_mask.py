@@ -62,6 +62,13 @@ class PrefixMaskDecoder:
         self._lib.plang_decoder_feed.restype = ctypes.c_int32
         self._lib.plang_decoder_is_complete.argtypes = [ctypes.c_void_p]
         self._lib.plang_decoder_is_complete.restype = ctypes.c_int32
+        self._lib.plang_decoder_register_fn_arity.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+        ]
+        self._lib.plang_decoder_register_fn_arity.restype = ctypes.c_int32
 
         self.vocab_size: int = int(self._lib.plang_vocab_size())
         self.mask_words: int = int(self._lib.plang_mask_words())
@@ -69,6 +76,15 @@ class PrefixMaskDecoder:
         self._ptr = self._lib.plang_decoder_new(
             num_user_fns, num_strs, num_keys, num_user_types
         )
+
+    def register_fn_arity(
+        self, fn_id: int, min_arity: int, max_arity: int | None = None
+    ) -> None:
+        """Pre-register a legal `[min_arity, max_arity]` range for user/sidecar function `#128+`."""
+        hi = min_arity if max_arity is None else max_arity
+        rc = int(self._lib.plang_decoder_register_fn_arity(self._ptr, fn_id, min_arity, hi))
+        if rc != 0:
+            raise RuntimeError("plang_decoder_register_fn_arity failed")
 
     def allowed_mask_words(self) -> tuple[list[int], int]:
         """Returns (65 u64 BitSet words [520 bytes], allowed_token_count)."""
@@ -115,8 +131,8 @@ class PrefixMaskDecoder:
 
 
 if __name__ == "__main__":
-    # Self-test: step through `<DEF> #128 <ARITY:2> <ADD> %0 %1` via C-ABI FFI
-    dec = PrefixMaskDecoder(num_user_fns=2, num_strs=2, num_keys=4, num_user_types=1)
+    # Self-test 1: step through `<DEF> #128 <ARITY:2> <ADD> %0 %1` via C-ABI FFI
+    dec = PrefixMaskDecoder(num_user_fns=3, num_strs=2, num_keys=4, num_user_types=1)
     assert dec.vocab_size == 4120
     assert dec.mask_words == 65  # 65 * 8 = 520 bytes
 
@@ -125,9 +141,9 @@ if __name__ == "__main__":
     assert ids0 == [0, 1, 2, 3], f"unexpected top-level mask: {ids0}"
     dec.feed(3)  # <DEF>
 
-    # Token 1: only user fn IDs #128, #129 (VocabIds 1288, 1289)
+    # Token 1: only user fn IDs #128, #129, #130 (VocabIds 1288..1291)
     ids1 = dec.allowed_ids()
-    assert ids1 == [1288, 1289], f"unexpected fn mask: {ids1}"
+    assert ids1 == [1288, 1289, 1290], f"unexpected fn mask: {ids1}"
     dec.feed(1288)  # #128
 
     # Token 2: arities 0..=31 (VocabIds 128..160)
@@ -141,9 +157,50 @@ if __name__ == "__main__":
     dec.feed(64)    # %0
     dec.feed(65)    # %1
     assert dec.is_complete
+
+    # Self-test 2: Arity-aware semantic masking for declared user fn #128 (arity 2)
+    # and stdlib intrinsics (`keep` #16 -> arity 2, `any` #20 -> arity 1..=2, `rand` #115 -> arity 0)
+    dec.register_fn_arity(130, 3, 3)
+    dec.feed(3)        # <DEF>
+    dec.feed(1289)     # #129
+    dec.feed(128 + 0)  # <ARITY:0>
+    dec.feed(0x0B)     # <CALL>
+    dec.feed(1288)     # #128 (previously declared with arity 2)
+    assert dec.allowed_ids() == [128 + 2], f"expected only <ARITY:2> for #128, got {dec.allowed_ids()}"
+    try:
+        dec.feed(128 + 1)
+        raise AssertionError("illegal arity 1 for #128 should have been rejected")
+    except ValueError:
+        pass
+    dec.feed(128 + 2)  # <ARITY:2>
+    # Arg 0: `<CALL> #115` (`rand`, arity 0 only)
+    dec.feed(0x0B)          # <CALL>
+    dec.feed(1160 + 115)    # #115 (rand)
+    assert dec.allowed_ids() == [128 + 0], f"expected only <ARITY:0> for rand, got {dec.allowed_ids()}"
+    dec.feed(128 + 0)       # <ARITY:0>
+    # Arg 1: `<CALL> #20` (`any`, arity 1..=2)
+    dec.feed(0x0B)          # <CALL>
+    dec.feed(1160 + 20)     # #20 (any)
+    assert dec.allowed_ids() == [128 + 1, 128 + 2], f"expected arity 1..=2 for any, got {dec.allowed_ids()}"
+    dec.feed(128 + 1)       # <ARITY:1>
+    dec.feed(160 + 1)       # 1
+    assert dec.is_complete
+
+    # Verify pre-registered forward/external user fn #130 (arity 3)
+    dec.feed(3)        # <DEF>
+    dec.feed(1290)     # #130
+    dec.feed(128 + 3)  # <ARITY:3>
+    dec.feed(0x0B)     # <CALL>
+    dec.feed(1290)     # recursive call to #130
+    assert dec.allowed_ids() == [128 + 3]
+    dec.feed(128 + 3)
+    dec.feed(64)
+    dec.feed(65)
+    dec.feed(66)
+    assert dec.is_complete
     dec.close()
 
-    # Self-test 2: <EXT> (VocabId 4111) table-overflow constrained decoding
+    # Self-test 3: <EXT> (VocabId 4111) table-overflow constrained decoding + overflow arity tracking
     # 1030 user fns -> direct #128..#1151, overflow #1152..#1157
     ext_dec = PrefixMaskDecoder(num_user_fns=1030, num_strs=1025, num_keys=513, num_user_types=241)
     ext_dec.feed(3)  # <DEF>
@@ -166,5 +223,17 @@ if __name__ == "__main__":
     assert ext_dec.allowed_ids() == [160 + 24]
     ext_dec.feed(160 + 24)   # lo=24 -> S:1024
     assert ext_dec.is_complete
+    # Now call overflow fn #1157 from #128 and verify its arity 0 is strictly enforced!
+    ext_dec.feed(3)          # <DEF>
+    ext_dec.feed(1288)       # #128
+    ext_dec.feed(128 + 0)    # <ARITY:0>
+    ext_dec.feed(0x0B)       # <CALL>
+    ext_dec.feed(4111)       # <EXT>
+    ext_dec.feed(160)        # class 0 (Fn)
+    ext_dec.feed(161)        # hi=1
+    ext_dec.feed(160 + 157)  # lo=157 -> #1157
+    assert ext_dec.allowed_ids() == [128 + 0], f"overflow fn #1157 must mask to <ARITY:0>, got {ext_dec.allowed_ids()}"
+    ext_dec.feed(128 + 0)    # <ARITY:0>
+    assert ext_dec.is_complete
     ext_dec.close()
-    print("prefix_mask.py FFI self-test PASSED (4120 vocab, 520-byte BitSet mask + <EXT> verified)")
+    print("prefix_mask.py FFI self-test PASSED (4120 vocab, 520-byte BitSet mask + arity masking + <EXT> verified)")

@@ -64,10 +64,12 @@ pub mod decompiler;
 pub mod diagnostics;
 pub mod docgen;
 pub mod ffi;
+pub mod fmt_stats;
 pub mod intrinsics;
 pub mod ir;
 pub mod json_util;
 pub mod lexer;
+pub mod mcp;
 pub mod modules;
 pub mod net_native;
 pub mod opcode;
@@ -99,10 +101,16 @@ pub use docgen::{
     format_doc_query_text, format_outline_json, format_outline_text, generate_cheatsheet,
     lookup_intrinsic_doc, outline_path, query_docs, verify_doc_completeness,
 };
+pub use fmt_stats::{
+    FmtFileResult, FmtReport, FnTokenStat, StatsReport, TokenSuggestion, analyze_stats_file,
+    analyze_stats_source, format_path, format_plbc_bytes, format_source,
+};
+pub use intrinsics::std_intrinsic_arity;
 pub use ir::{
     CompiledModule, ExternCrate, ExternFn, ExternTable, ExternType, NumFlag, NumValue,
     SidecarTables, SourceMap, Span, Token, TypeSchema,
 };
+pub use mcp::{handle_json_rpc_message, run_stdio_server, serve_stdio};
 pub use modules::{compile_file, compile_file_with_options};
 pub use opcode::Opcode;
 pub use test_runner::{TestCaseResult, TestOptions, TestSuiteReport, run_tests};

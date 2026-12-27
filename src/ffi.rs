@@ -97,3 +97,24 @@ pub unsafe extern "C" fn plang_decoder_is_complete(ptr: *const PrefixDecoder) ->
     let dec = unsafe { &*ptr };
     i32::from(dec.is_complete())
 }
+
+/// Pre-register a known legal arity range `[min_arity, max_arity]` for user/sidecar function `#128+`
+/// so `<CALL> #id <ARITY:n>` constrains `n` even for forward-declared or external functions.
+/// Returns `0` on success, `-1` if `ptr` is null/unaligned.
+///
+/// # Safety
+/// `ptr` must be a valid mutable `PrefixDecoder` pointer with exclusive (single-threaded) access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plang_decoder_register_fn_arity(
+    ptr: *mut PrefixDecoder,
+    fn_id: u16,
+    min_arity: u8,
+    max_arity: u8,
+) -> i32 {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return -1;
+    }
+    let dec = unsafe { &mut *ptr };
+    dec.register_fn_arity(fn_id, min_arity, max_arity);
+    0
+}

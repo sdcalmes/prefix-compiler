@@ -176,6 +176,150 @@ pub fn is_valid_std_intrinsic(id: u16) -> bool {
     intrinsic_name(id).is_some()
 }
 
+/// Return the exact legal `(min_arity, max_arity)` range for fixed standard library
+/// intrinsic `#0..=#127`, where variadic intrinsics cap at `MAX_ARITY` (31).
+/// Returns `None` for unassigned slots or user function IDs (`>= 128`).
+pub fn std_intrinsic_arity(id: u16) -> Option<(u8, u8)> {
+    const MAX_A: u8 = crate::vocab::MAX_ARITY;
+    let range = match id {
+        // #0–#15: Conversions & Math
+        0 => (1, 1),      // int
+        1 => (1, 1),      // float
+        2 => (1, 1),      // str
+        3 => (1, 1),      // bool
+        4 => (1, 1),      // type
+        5 => (1, 1),      // abs
+        6 => (1, MAX_A),  // min
+        7 => (1, MAX_A),  // max
+        8 => (1, 1),      // round
+        9 => (1, 1),      // floor
+        10 => (1, 1),     // ceil
+        11 => (1, 1),     // sqrt
+        12 => (3, 3),     // clamp
+        13 => (1, 1),     // sin
+        14 => (1, 1),     // cos
+        15 => (2, 2),     // atan2
+        // #16–#31: Collections & Pipes
+        16 => (2, 2),     // keep
+        17 => (2, 2),     // map
+        18 => (2, 2),     // find
+        19 => (3, 3),     // fold
+        20 => (1, 2),     // any
+        21 => (1, 2),     // all
+        22 => (1, 2),     // sort
+        23 => (2, 2),     // group
+        24 => (1, 1),     // sum
+        25 => (1, 1),     // uniq
+        26 => (2, 2),     // take
+        27 => (2, 2),     // drop
+        28 => (1, MAX_A), // concat
+        29 => (1, 1),     // rev
+        30 => (1, 1),     // keys
+        31 => (1, 1),     // vals
+        // #32–#47: Strings & Raw TCP I/O
+        32 => (2, 2),     // split
+        33 => (2, 2),     // join
+        34 => (1, 1),     // trim
+        35 => (1, 1),     // lower
+        36 => (1, 1),     // upper
+        37 => (3, 3),     // replace
+        38 => (2, 2),     // starts
+        39 => (2, 2),     // ends
+        40 => (2, 2),     // index
+        41 => (2, 2),     // repeat
+        42 => (1, 1),     // chr
+        43 => (1, 1),     // ord
+        44 => (1, 1),     // str.lines
+        45 => (2, 3),     // net.read
+        46 => (2, 2),     // net.write
+        47 => (1, 1),     // net.close
+        // #48–#63: http, url & raw TCP sockets
+        48 => (0, 0),     // http.app
+        49 => (2, 4),     // http.get
+        50 => (2, 4),     // http.post
+        51 => (2, 4),     // http.put
+        52 => (2, 4),     // http.del
+        53 => (1, 2),     // http.listen
+        54 => (2, 3),     // http.send
+        55 => (2, 2),     // http.err
+        56 => (1, 2),     // http.fetch
+        57 => (2, 4),     // http.patch
+        58 => (1, 1),     // http.use
+        59 => (1, 1),     // url.encode
+        60 => (1, 1),     // url.decode
+        61 => (2, 3),     // net.tcp_connect
+        62 => (2, 2),     // net.tcp_listen
+        63 => (1, 2),     // net.tcp_accept
+        // #64–#79: json / fs / env / time
+        64 => (1, 1),     // json.parse
+        65 => (1, 1),     // json.dump
+        66 => (1, 1),     // fs.read
+        67 => (2, 2),     // fs.write
+        68 => (1, 1),     // fs.exists
+        69 => (1, 1),     // fs.list
+        70 => (1, 1),     // env.get
+        71 => (0, 0),     // env.args
+        72 => (0, 0),     // time.now
+        73 => (1, 1),     // time.sleep
+        74 => (1, 1),     // time.fmt
+        75 => (1, 1),     // fs.read_bytes
+        76 => (2, 2),     // fs.write_bytes
+        77 => (1, 1),     // fs.remove
+        78 => (1, 1),     // fs.mkdir
+        79 => (1, 1),     // fs.stat
+        // #80–#95: Concurrency, Channels, Atoms & Regex
+        80 => (1, 1),     // task.all
+        81 => (1, 1),     // task.race
+        82 => (2, 2),     // task.timeout
+        83 => (0, 1),     // chan.new
+        84 => (2, 2),     // chan.send
+        85 => (1, 2),     // chan.recv
+        86 => (1, 1),     // chan.close
+        87 => (1, 1),     // atom.new
+        88 => (1, 1),     // atom.get
+        89 => (2, 2),     // atom.set
+        90 => (2, 2),     // atom.swap
+        91 => (1, 1),     // re.compile
+        92 => (2, 2),     // re.match
+        93 => (2, 2),     // re.find
+        94 => (2, 2),     // re.find_all
+        95 => (3, 3),     // re.replace
+        // #96–#125: Extended Stdlib
+        96 => (1, 1),     // copy
+        97 => (2, 2),     // merge
+        98 => (2, 2),     // zip
+        99 => (1, 1),     // enum
+        100 => (1, 1),    // pop
+        101 => (2, 2),    // del
+        102 => (0, 0),    // io.stdin
+        103 => (0, 0),    // io.read_line
+        104 => (2, 3),    // proc.run
+        105 => (1, 1),    // proc.exit
+        106 => (1, 1),    // bytes.new
+        107 => (1, 1),    // bytes.from_str
+        108 => (1, 1),    // bytes.to_str
+        109 => (1, 1),    // bytes.b64_enc
+        110 => (1, 1),    // bytes.b64_dec
+        111 => (1, 1),    // bytes.hex_enc
+        112 => (1, 1),    // bytes.hex_dec
+        113 => (1, 2),    // log
+        114 => (1, 1),    // exp
+        115 => (0, 0),    // rand
+        116 => (1, 1),    // crypto.sha256
+        117 => (2, 2),    // crypto.hmac_sha256
+        118 => (1, 1),    // crypto.random_bytes
+        119 => (2, 2),    // crypto.eq
+        120 => (0, 1),    // set
+        121 => (2, 2),    // set.add
+        122 => (2, 2),    // set.del
+        123 => (2, 2),    // set.union
+        124 => (2, 2),    // set.inter
+        125 => (2, 2),    // set.diff
+        _ => return None,
+    };
+    Some(range)
+}
+
 /// Built-in type / schema IDs (T:0..=T:15). User schemas start at T:16.
 pub const BUILTIN_TYPES: &[(u16, &str)] = &[
     (0, "int"),

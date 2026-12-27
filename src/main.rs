@@ -9,11 +9,12 @@ use prefix_compiler::json_util::{json_f64, json_str, json_str_array};
 use prefix_compiler::{
     AotBuildOptions, BenchOptions, CompileError, CompileOptions, CompiledModule, Diagnostic,
     LintOptions, PrefixDecoder, Severity, SidecarTables, Span, TableBounds, TestOptions,
-    VOCAB_SIZE, VocabMask, Vm, VmError, build_native_binary_with_report, compile, compile_file,
-    compile_file_with_options, compile_with_options, compile_error_hint, decompile,
-    diagnostics_to_json_array, format_doc_query_json, format_doc_query_text, format_outline_json,
-    format_outline_text, generate_cheatsheet, lint_file, lint_source, outline_path, query_docs,
-    run_benchmarks, run_tests, verify_expr, verify_module,
+    VOCAB_SIZE, VocabMask, Vm, VmError, analyze_stats_file, analyze_stats_source,
+    build_native_binary_with_report, compile, compile_error_hint, compile_file,
+    compile_file_with_options, compile_with_options, decompile, diagnostics_to_json_array,
+    format_doc_query_json, format_doc_query_text, format_outline_json, format_outline_text,
+    format_path, format_source, generate_cheatsheet, lint_file, lint_source, outline_path,
+    query_docs, run_benchmarks, run_stdio_server, run_tests, verify_expr, verify_module,
 };
 
 fn print_usage() {
@@ -27,6 +28,8 @@ fn print_usage() {
                                       [--report] [--json]\n\
            prefix-compiler disasm     <file.plbc>\n\
            prefix-compiler decompile  <file.plbc | file.plang | ->\n\
+           prefix-compiler fmt        <file|dir|-> [--check] [--write] [--json]\n\
+           prefix-compiler stats      <file|-> [--json]\n\
            prefix-compiler check      <file|-> [--json] [--perf]\n\
            prefix-compiler lint       <file|-> [--json] [--perf]\n\
            prefix-compiler run        <file.plang | file.plbc | -> [--json]\n\
@@ -35,6 +38,7 @@ fn print_usage() {
            prefix-compiler test       <path> [--json] [--filter <pat>] [--timeout-ms <ms>] [--aot]\n\
            prefix-compiler profile    <file|-> [--json]\n\
            prefix-compiler bench      <path> [--aot] [--compare] [--json] [--warmup <n>] [--iters <n>] [--filter <pat>]\n\
+           prefix-compiler mcp\n\
            prefix-compiler trace-mask <file|->\n\
            prefix-compiler info\n"
     );
@@ -335,6 +339,127 @@ fn main() {
                 process::exit(1);
             });
             print!("{dsl}");
+        }
+        "fmt" => {
+            let Some(input) = first_positional(&args, &[]) else {
+                print_usage();
+                process::exit(1);
+            };
+            let check_mode = has_flag(&args, "--check");
+            let write_mode = has_flag(&args, "--write");
+            let json_mode = has_flag(&args, "--json");
+
+            if input == "-" {
+                let src = read_stdin().unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+                let formatted = format_source(&src).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+                let changed = formatted != src;
+                if json_mode {
+                    println!(
+                        "{{\"changed\":{},\"original_bytes\":{},\"formatted_bytes\":{},\"formatted\":{}}}",
+                        changed,
+                        src.len(),
+                        formatted.len(),
+                        json_str(&formatted)
+                    );
+                } else if check_mode {
+                    if changed {
+                        eprintln!("<stdin> is not canonically formatted");
+                        process::exit(1);
+                    }
+                } else {
+                    print!("{formatted}");
+                }
+                if check_mode && changed {
+                    process::exit(1);
+                }
+            } else {
+                let path = Path::new(input);
+                let report = format_path(path, write_mode && !check_mode).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+                if json_mode {
+                    let include_content = !write_mode && !check_mode && report.files.len() == 1;
+                    println!("{}", report.to_json(include_content));
+                    if check_mode && report.changed_count > 0 {
+                        process::exit(1);
+                    }
+                } else if check_mode {
+                    for f in &report.files {
+                        if f.changed {
+                            eprintln!("would reformat: {}", f.path);
+                        }
+                    }
+                    if report.changed_count > 0 {
+                        eprintln!(
+                            "{} of {} file(s) need formatting (run with --write)",
+                            report.changed_count,
+                            report.files.len()
+                        );
+                        process::exit(1);
+                    } else {
+                        println!(
+                            "All {} file(s) are canonically formatted.",
+                            report.files.len()
+                        );
+                    }
+                } else if write_mode {
+                    for f in &report.files {
+                        if f.changed {
+                            println!("formatted: {}", f.path);
+                        }
+                    }
+                    println!(
+                        "Formatted {} of {} file(s).",
+                        report.changed_count,
+                        report.files.len()
+                    );
+                } else if report.files.len() == 1 {
+                    print!("{}", report.files[0].formatted);
+                } else {
+                    for f in &report.files {
+                        let status = if f.changed { "needs fmt" } else { "ok" };
+                        println!("[{status}] {}", f.path);
+                    }
+                }
+            }
+        }
+        "stats" => {
+            let Some(input) = first_positional(&args, &[]) else {
+                print_usage();
+                process::exit(1);
+            };
+            let json_mode = has_flag(&args, "--json");
+            let report = if input == "-" {
+                let src = read_stdin().unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+                analyze_stats_source(&src, Some("<stdin>"))
+            } else {
+                analyze_stats_file(Path::new(input))
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(1);
+            });
+            if json_mode {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.format_text());
+            }
+        }
+        "mcp" => {
+            if let Err(e) = run_stdio_server() {
+                eprintln!("mcp server error: {e}");
+                process::exit(1);
+            }
         }
         "check" | "lint" => {
             let is_lint_only = args[1] == "lint";
