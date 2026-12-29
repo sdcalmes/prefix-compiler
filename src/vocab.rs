@@ -19,6 +19,7 @@ pub const VOCAB_SIZE: usize = 4120;
 
 pub const MAX_PARAMS: u8 = 32;
 pub const MAX_LOCALS: u8 = 32;
+pub const MAX_EXT_LOCALS: u8 = 255;
 pub const MAX_ARITY: u8 = 31;
 pub const MAX_SMALL_INT: u16 = 999;
 pub const MAX_USER_FNS: u16 = 1024;
@@ -32,6 +33,7 @@ pub const EXT_CLASS_FN: u16 = 0;
 pub const EXT_CLASS_STR: u16 = 1;
 pub const EXT_CLASS_KEY: u16 = 2;
 pub const EXT_CLASS_TYPE: u16 = 3;
+pub const EXT_CLASS_LOCAL: u16 = 4;
 
 pub const META_WILDCARD: u16 = BASE_META;
 pub const META_INT_POS: u16 = BASE_META + 1;
@@ -83,6 +85,7 @@ impl VocabId {
             Token::Str(id) if id >= MAX_STRS => (EXT_CLASS_STR, id),
             Token::Key(id) if id >= MAX_KEYS => (EXT_CLASS_KEY, id),
             Token::Type(id) if id >= MAX_TYPES => (EXT_CLASS_TYPE, id),
+            Token::Local(d) if d >= MAX_LOCALS => (EXT_CLASS_LOCAL, d as u16),
             _ => return None,
         };
         let hi = raw_id / 1000;

@@ -165,13 +165,28 @@ pub fn encode_type_id(id: u16) -> Vec<Token> {
     }
 }
 
+/// Encode a De Bruijn local index (`@0..=@31` direct single token; `@32..=@254` 4-token `<EXT>` escape).
+pub fn encode_local_id(d: u8) -> Vec<Token> {
+    use crate::vocab::{EXT_CLASS_LOCAL, MAX_LOCALS};
+    if d < MAX_LOCALS {
+        vec![Token::Local(d)]
+    } else {
+        vec![
+            Token::Ext(0),
+            Token::SmallInt(EXT_CLASS_LOCAL),
+            Token::SmallInt(0),
+            Token::SmallInt(d as u16),
+        ]
+    }
+}
+
 /// Decode a 3-token `<EXT>` payload starting *immediately after* `Token::Ext(_)`.
-/// Format: `<EXT> <class:0..=3> <hi:0..=65> <lo:0..=999>`.
+/// Format: `<EXT> <class:0..=4> <hi:0..=65> <lo:0..=999>`.
 /// Returns `(resolved_token, 3)`.
 pub fn decode_ext_payload(tokens: &[Token]) -> Result<(Token, usize), String> {
     use crate::vocab::{
-        EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_STR, EXT_CLASS_TYPE, MAX_KEYS, MAX_STRS, MAX_TYPES,
-        MAX_USER_FNS,
+        EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_LOCAL, EXT_CLASS_STR, EXT_CLASS_TYPE,
+        MAX_EXT_LOCALS, MAX_KEYS, MAX_LOCALS, MAX_STRS, MAX_TYPES, MAX_USER_FNS,
     };
     if tokens.len() < 3 {
         return Err("truncated <EXT> payload (expected class, hi, lo)".to_string());
@@ -214,6 +229,12 @@ pub fn decode_ext_payload(tokens: &[Token]) -> Result<(Token, usize), String> {
                 return Err(format!("<EXT> Type ID T:{id} is within direct range"));
             }
             Token::Type(id)
+        }
+        EXT_CLASS_LOCAL => {
+            if id < MAX_LOCALS as u16 || id > MAX_EXT_LOCALS as u16 {
+                return Err(format!("<EXT> Local index @{id} is out of overflow range"));
+            }
+            Token::Local(id as u8)
         }
         _ => return Err(format!("invalid <EXT> table class {class}")),
     };
@@ -1253,12 +1274,12 @@ fn format_inline(tokens: &[Token], pos: &mut usize, out: &mut String) {
     }
     let tok = tokens[*pos];
     *pos += 1;
-    if matches!(tok, Token::Ext(_)) {
-        if let Ok((resolved, consumed)) = decode_ext_payload(&tokens[*pos..]) {
-            *pos += consumed;
-            out.push_str(&resolved.to_string());
-            return;
-        }
+    if matches!(tok, Token::Ext(_))
+        && let Ok((resolved, consumed)) = decode_ext_payload(&tokens[*pos..])
+    {
+        *pos += consumed;
+        out.push_str(&resolved.to_string());
+        return;
     }
     out.push_str(&tok.to_string());
 

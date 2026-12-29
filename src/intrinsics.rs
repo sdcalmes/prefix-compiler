@@ -166,6 +166,18 @@ pub const EXT_STD_INTRINSICS: &[&str] = &[
     "bytes.push_u32_le",
     "list.fill",
     "ushr",
+    "zlib.compress",
+    "zlib.decompress",
+    "zlib.deflate",
+    "zlib.inflate",
+    "zlib.gzip",
+    "zlib.gunzip",
+    "crypto.crc32",
+    "crypto.adler32",
+    "http.parse_multipart",
+    "url.parse_query",
+    "http.start",
+    "http.close",
 ];
 
 pub fn is_ext_intrinsic(name: &str) -> bool {
@@ -391,7 +403,7 @@ pub fn builtin_type_name(id: u16) -> Option<&'static str> {
 /// Namespaces recognized for dotted intrinsic calls (e.g., `http.send`, `json.parse`).
 pub const INTRINSIC_NAMESPACES: &[&str] = &[
     "http", "url", "net", "json", "fs", "env", "time", "task", "chan", "atom", "re", "str", "io",
-    "proc", "bytes", "crypto", "set", "db", "list",
+    "proc", "bytes", "crypto", "set", "db", "list", "zlib",
 ];
 
 pub fn is_intrinsic_namespace(name: &str) -> bool {

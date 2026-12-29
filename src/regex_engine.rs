@@ -185,10 +185,9 @@ impl CompiledRegex {
         let mut vis_curr = vec![0u64; num_insts];
         let mut vis_next = vec![0u64; num_insts];
         let mut curr_gen = 1u64;
-        let mut next_gen = 2u64;
         let mut best: Option<Vec<Option<usize>>> = None;
 
-        for i in start_pos..=chars.len() {
+        for (next_gen, i) in (2u64..).zip(start_pos..=chars.len()) {
             if best.is_none() {
                 self.add_thread(
                     &mut curr,
@@ -265,7 +264,6 @@ impl CompiledRegex {
             std::mem::swap(&mut curr, &mut next);
             std::mem::swap(&mut vis_curr, &mut vis_next);
             curr_gen = next_gen;
-            next_gen += 1;
         }
 
         let slots = best?;

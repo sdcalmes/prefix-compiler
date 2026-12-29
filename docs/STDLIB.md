@@ -119,7 +119,8 @@ All collection intrinsics work seamlessly in pipe chains (`xs | keep it > 0 | ma
 | `#58` | `http.use` | `http.use fn req next -> ...` | Register FIFO router middleware wrapping route dispatch (can inspect/mutate `req`, short-circuit with `http.err`/`http.send`, or add/modify `res.headers` after `next req`) |
 
 **Request record passed to route handlers & middleware (`req`):**
-- `req.method` (`str`, e.g. `"GET"`, `"PATCH"`), `req.path` (`str`, path without query string), `req.query` (`str`, raw query string after `?`), `req.headers` (`dict` with lowercase header names), `req.params` (`rec` of typed path params), `req.body` (`str`), `req.bytes` (`bytes` lossless raw body), `req.json` (parsed JSON value or `none`).
+- `req.method` (`str`, e.g. `"GET"`, `"PATCH"`), `req.path` (`str`, path without query string), `req.query` (`str`, raw query string after `?`), `req.query_params` (`dict<str, str>`, pre-parsed URL query params), `req.headers` (`dict` with lowercase header names), `req.params` (`rec` of typed path params), `req.body` (`str`), `req.bytes` (`bytes` lossless raw body), `req.json` (parsed JSON value or `none`), `req.multipart` (parsed `{parts, fields, files}` when `Content-Type` is `multipart/form-data`, else `none`).
+- **Multi-core handler worker pool:** Both `http.listen` and `http.start` automatically execute handlers in parallel across a multi-core worker pool when all routes and middlewares are stateless or capture only thread-safe handles (`atom`, `chan`, `db`, `regex`). If any handler captures a mutable local container (`rec`, `list`, `dict`, `set`, `bytes`), the server automatically falls back to a serialized single-threaded handler loop preserving shared mutable state across routes with zero lost updates.
 
 ### Client, URL Encoding & Raw TCP Sockets (`#56`, `#59`–`#63`)
 | ID | Name | Signature | Behavior |
@@ -273,3 +274,15 @@ Resolved via the sidecar `fn` table (`#128+`) with full Tier 2 VM and Tier 3 AOT
 | `assert` | `assert cond [msg]` | Assert `cond` is truthy; raises catchable assertion fault otherwise |
 | `assert_eq` | `assert_eq actual expected [msg]` | Assert structural equality with structured diff on mismatch |
 | `assert_neq` | `assert_neq actual unexpected [msg]` | Assert structural inequality |
+| `zlib.compress` | `zlib.compress data [level]` | Compress `bytes`/`str` with RFC 1950 zlib framing (`level` 0..=9, default 6; 0 = stored) |
+| `zlib.decompress` | `zlib.decompress data` | Decompress RFC 1950 zlib `bytes` and verify Adler-32 checksum |
+| `zlib.deflate` | `zlib.deflate data [level]` | Compress `bytes`/`str` to raw RFC 1951 DEFLATE bitstream |
+| `zlib.inflate` | `zlib.inflate data` | Decompress raw RFC 1951 DEFLATE bitstream |
+| `zlib.gzip` | `zlib.gzip data [level]` | Compress `bytes`/`str` with RFC 1952 gzip header and CRC-32/ISIZE trailer |
+| `zlib.gunzip` | `zlib.gunzip data` | Decompress RFC 1952 gzip stream (supports concatenated multi-member gzip streams) |
+| `crypto.crc32` | `crypto.crc32 data` | IEEE 802.3 CRC-32 checksum of `bytes`/`str` as unsigned 32-bit `int` (`0..=0xFFFFFFFF`) |
+| `crypto.adler32` | `crypto.adler32 data` | RFC 1950 Adler-32 checksum of `bytes`/`str` as unsigned 32-bit `int` (`0..=0xFFFFFFFF`) |
+| `http.parse_multipart` | `http.parse_multipart content_type body` | Parse RFC 7578 `multipart/form-data` payload preserving binary part bytes (`{parts, fields, files}`) |
+| `url.parse_query` | `url.parse_query query` | Parse URL query string (optional leading `?`) decoding `+` and `%XX` into `dict<str, str>` (last-value-wins) |
+| `http.start` | `http.start [host] port` | Start non-blocking HTTP/1.1 server (`port == 0` binds ephemeral port) returning `{host, port, url, close}` |
+| `http.close` | `http.close srv` | Gracefully shut down an `http.start` server handle (idempotent; equivalent to `srv.close()`) |

@@ -4448,6 +4448,528 @@ test "module consts work in test runner"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn issue30_locals_scoping_and_ext_overflow_vm_and_aot() {
+    assert_eq!(VOCAB_SIZE, 4120);
+    assert_eq!(VocabMask::BYTE_SIZE, 520);
+
+    // Part A: >32 sequential non-overlapping locals reuse slots via dead-local scoping
+    // with ZERO <EXT> local overflow tokens emitted.
+    let mut seq_src = String::from("fn main\n  acc = 0\n");
+    for i in 0..45 {
+        seq_src.push_str(&format!("  a{i} = {i} + 1\n"));
+        seq_src.push_str(&format!("  b{i} = a{i} * 2\n"));
+        seq_src.push_str(&format!("  acc += b{i}\n"));
+    }
+    seq_src.push_str("  out acc\n");
+    let seq_mod = compile(&seq_src).expect("compile issue30 sequential locals");
+    verify_module(&seq_mod).expect("verify issue30 sequential locals");
+    assert!(
+        !seq_mod.tokens.iter().any(|t| matches!(t, Token::Ext(_))),
+        "expected zero <EXT> tokens for non-overlapping sequential locals, got tokens containing <EXT>"
+    );
+    let expected_seq = vec![((1..=45).map(|x| x * 2).sum::<i64>()).to_string()];
+    let mut seq_vm = Vm::new(seq_mod.clone()).expect("vm init seq");
+    seq_vm.run_main().expect("vm run seq");
+    assert_eq!(seq_vm.stdout, expected_seq);
+
+    // Part B: 50 simultaneously live locals (both immutable and mutable, plus closure capture,
+    // loop, try/catch, and defer) exercising <EXT> local overflow up to MAX_EXT_LOCALS.
+    let mut live_src = String::from("fn main\n");
+    for i in 0..50 {
+        live_src.push_str(&format!("  v{i} = {}\n", i + 1));
+    }
+    live_src.push_str("  v0 = v0 + 100\n"); // mutate deepest local (depth >= 49)
+    live_src.push_str("  v49 = v49 + 10\n"); // mutate shallowest local
+    live_src.push_str("  f = fn x -> v0 + v25 + v49 + x\n");
+    live_src.push_str("  sum_all = 0\n");
+    for i in 0..50 {
+        live_src.push_str(&format!("  sum_all += v{i}\n"));
+    }
+    live_src.push_str("  out sum_all\n");
+    live_src.push_str("  out (f 5)\n");
+    live_src.push_str("  caught = try\n    fail \"e${v0}\"\n  catch e\n    \"$e:${v49}\"\n");
+    live_src.push_str("  out caught\n");
+
+    let live_mod = compile(&live_src).expect("compile issue30 50 live locals");
+    verify_module(&live_mod).expect("verify issue30 50 live locals");
+    assert!(
+        live_mod.tokens.iter().any(|t| matches!(t, Token::Ext(_))),
+        "expected <EXT> tokens for 50 simultaneously live locals"
+    );
+
+    // Binary .plbc roundtrip preserves <EXT> locals identically
+    let bc = live_mod.to_bytes();
+    let decoded = prefix_compiler::CompiledModule::from_bytes(&bc).expect("from_bytes issue30");
+    assert_eq!(decoded.tokens, live_mod.tokens, ".plbc roundtrip mismatch");
+    verify_module(&decoded).expect("verify decoded issue30");
+
+    // Decompile -> recompile roundtrip preserves execution semantics
+    let decomp = decompile(&live_mod).expect("decompile issue30");
+    let recompiled = compile(&decomp).expect("recompile decompiled issue30");
+    verify_module(&recompiled).expect("verify recompiled issue30");
+
+    let base_sum: i64 = (1..=50).sum::<i64>() + 100 + 10; // 1275 + 110 = 1385
+    let expected_live = vec![
+        base_sum.to_string(),
+        (101 + 26 + 60 + 5).to_string(),
+        "e101:60".to_string(),
+    ];
+
+    let mut vm = Vm::new(live_mod.clone()).expect("vm init issue30");
+    vm.run_main().expect("vm run issue30");
+    assert_eq!(vm.stdout, expected_live, "VM issue30 mismatch");
+
+    let mut vm2 = Vm::new(recompiled).expect("vm init recompiled issue30");
+    vm2.run_main().expect("vm run recompiled issue30");
+    assert_eq!(vm2.stdout, expected_live, "VM recompiled issue30 mismatch");
+
+    // AOT parity for BOTH sequential scoping and 50-live-local overflow
+    for (tag, module, expected) in [("seq", &seq_mod, &expected_seq), ("live", &live_mod, &expected_live)] {
+        let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue30_{tag}_{}", std::process::id()));
+        prefix_compiler::build_native_binary(module, &out_bin, None).expect("AOT build issue30");
+        let output = std::process::Command::new(&out_bin).output().expect("run AOT issue30");
+        let _ = std::fs::remove_file(&out_bin);
+        assert!(
+            output.status.success(),
+            "AOT issue30 {tag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(&aot_stdout, expected, "AOT issue30 {tag} mismatch");
+    }
+}
+
+#[test]
+fn issue31_aot_unboxing_and_hoisted_slice_parity() {
+    let src = r##"
+fn sum_and_clamp src dst n factor
+  acc = 0
+  for i in 0..n
+    v = src[i]
+    lo = i * 2
+    if v > lo
+      lo = v
+    scaled = lo * factor
+    c = clamp scaled 0 255
+    dst[i] = c
+    acc += c
+  acc
+
+fn read_edge xs idx
+  v = xs[idx]
+  if v == none
+    ret "none"
+  "$v"
+
+fn copy_add a b n
+  for i in 0..n
+    b[i] = a[i] + 1
+  b
+
+fn float_kernel xs n
+  acc = 0.0
+  for i in 0..n
+    acc = acc + xs[i] * 1.5
+  acc / 2.0
+
+fn main
+  # 1. Hoisted bytes + OptIntMut + hoisted int param fast path
+  s = bytes.from_str "ABCDEFGH"
+  d = bytes.new 8
+  out (sum_and_clamp s d 8 2)
+  out "${d[0]}:${d[7]}:${d[-1]}"
+
+  # 2. Mixed-type list fallback & float factor fallback (must match VM, never panic)
+  mixed = [10 20 30 40]
+  d2 = list.fill 4 0
+  out (sum_and_clamp mixed d2 4 2)
+  out d2
+  # Float factor triggers slow fallback on hoisted int param check
+  d3 = list.fill 4 0
+  out (sum_and_clamp mixed d3 4 1.5)
+  out d3
+
+  # 3. Aliased buffers (same Rc<RefCell> for read and write -> try_borrow_mut falls back cleanly)
+  aliased = [10 20 30 40]
+  out (copy_add aliased aliased 4)
+  ab = bytes.new 4
+  ab[0] = 1
+  ab[1] = 2
+  ab[2] = 3
+  ab[3] = 4
+  copy_add ab ab 4
+  out "${ab[0]},${ab[1]},${ab[2]},${ab[3]}"
+
+  # 4. Out-of-bounds reads return none; negative index works; OOB/bad-byte writes error
+  out (read_edge s 0)
+  out (read_edge s (-1))
+  out (read_edge s 99)
+  oob_w = try
+    d[99] = 1
+    "ok"
+  catch e
+    "oob_err"
+  out oob_w
+  bad_b = try
+    d[0] = 300
+    "ok"
+  catch e
+    "byte_err"
+  out bad_b
+
+  # 5. Div-by-zero, mod-by-zero, float arithmetic, NaN comparison error
+  dz = try
+    x = 10
+    y = 0
+    x // y
+  catch e
+    "div0"
+  out dz
+  mz = try
+    x = 10
+    y = 0
+    x % y
+  catch e
+    "mod0"
+  out mz
+  out (float_kernel [1.0 2.0 3.0 4.0] 4)
+  nan_cmp = try
+    f = 0.0 / 1.0
+    n = sqrt (-1.0)
+    n < f
+  catch e
+    "nan_err"
+  out nan_cmp
+"##;
+
+    let m = compile(src).expect("compile issue31");
+    verify_module(&m).expect("verify issue31");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue31");
+    vm.run_main().expect("vm run issue31");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue31_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue31");
+    let output = std::process::Command::new(&out_bin).output().expect("run AOT issue31");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue31 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, vm.stdout, "VM vs AOT issue31 parity mismatch");
+    assert_eq!(vm.stdout[0], "1096");
+    assert_eq!(vm.stdout[1], "130:144:144");
+    assert_eq!(vm.stdout[6], "[11, 21, 31, 41]");
+    assert_eq!(vm.stdout[7], "2,3,4,5");
+    assert_eq!(vm.stdout[10], "none");
+    assert_eq!(vm.stdout[11], "oob_err");
+    assert_eq!(vm.stdout[12], "byte_err");
+    assert_eq!(vm.stdout[13], "div0");
+    assert_eq!(vm.stdout[14], "mod0");
+    assert_eq!(vm.stdout[15], "7.5");
+    assert_eq!(vm.stdout[16], "nan_err");
+}
+
+#[test]
+fn issue32_http_query_params_lifecycle_and_multicore_vm_and_aot() {
+    let src = r##"
+fn main
+  # 1. url.parse_query standalone edge cases
+  q = url.parse_query "?a=1&b=hello+world&c=%2Ffoo%20bar&empty=&flag&dup=1&dup=2&eq=x=y=z"
+  out "${q["a"]}|${q["b"]}|${q["c"]}|${q["empty"]}|${q["flag"]}|${q["dup"]}|${q["eq"]}"
+
+  # 2. Multi-core non-blocking http.start on port 0 + atom counter + req.query_params + req.multipart
+  hits = atom.new 0
+  h_echo = fn req ->
+    http.send 200 "${req.query_params["name"]}:${req.query_params["tag"]}:${req.query}"
+  http.get "/echo" h_echo
+  h_work = fn req ->
+    s = 0
+    for i in 0..20000
+      s += i
+    n = atom.swap hits fn c -> c + 1
+    http.send 200 "$n:$s"
+  http.get "/work" h_work
+  h_up = fn req ->
+    mp = req.multipart
+    f0 = mp.parts[0]
+    f1 = mp.parts[1]
+    http.send 200 "${mp.fields["title"]}|${f1.filename}|${len f1.bytes}|${f0.text}"
+  http.post "/up" h_up
+
+  srv = http.start "127.0.0.1" 0
+  out (srv.port > 0)
+  base = srv.url
+
+  r_echo = http.fetch "$base/echo?name=Alice+Smith&tag=a%2Fb"
+  out "${r_echo.status}:${r_echo.json}"
+
+  # Concurrent burst across 6 tasks -> exercises multi-core HTTP worker pool + shared atom
+  reqs = []
+  for _ in 0..6
+    t = fn ->
+      r = http.fetch "$base/work"
+      r.status
+    reqs.push t
+  statuses = task.all reqs
+  out "${len statuses}:${atom.get hits}:${statuses[0]}"
+
+  # Multipart upload parsed automatically into req.multipart
+  bnd = "----PlangTestBnd"
+  body_str = "--$bnd\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nThumb\r\n--$bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nHELLO!\r\n--$bnd--\r\n"
+  r_up = http.fetch "$base/up" {method: "POST" headers: dict{"content-type": "multipart/form-data; boundary=$bnd"} body: body_str}
+  out "${r_up.status}:${r_up.json}"
+
+  # Close handle (both method and http.close are idempotent)
+  srv.close()
+  http.close srv
+  out "closed_ok"
+"##;
+
+    let expected = vec![
+        "1|hello world|/foo bar|||2|x=y=z",
+        "true",
+        "200:Alice Smith:a/b:name=Alice+Smith&tag=a%2Fb",
+        "6:6:200",
+        "200:Thumb|a.bin|6|Thumb",
+        "closed_ok",
+    ];
+
+    let m = compile(src).expect("compile issue32");
+    verify_module(&m).expect("verify issue32");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue32");
+    vm.run_main().expect("vm run issue32");
+    assert_eq!(vm.stdout, expected, "VM issue32 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue32_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue32");
+    let output = std::process::Command::new(&out_bin).output().expect("run AOT issue32");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue32 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue32 mismatch");
+
+    // Verify stateful mutable Rec capture falls back cleanly to single-threaded loop (zero lost updates)
+    let stateful_src = r##"
+fn main
+  stats = {count: 0}
+  h_inc = fn req ->
+    stats.count += 1
+    http.send 200 stats.count
+  http.get "/inc" h_inc
+  h_cnt = fn req ->
+    http.send 200 stats.count
+  http.get "/count" h_cnt
+  srv = http.start "127.0.0.1" 0
+  base = srv.url
+  reqs = []
+  for _ in 0..6
+    t = fn ->
+      r = http.fetch "$base/inc"
+      r.json
+    reqs.push t
+  vals = task.all reqs | sort
+  final = http.fetch "$base/count"
+  srv.close()
+  out "${vals | join ","}|${final.json}"
+"##;
+    let ms = compile(stateful_src).expect("compile issue32 stateful");
+    verify_module(&ms).expect("verify issue32 stateful");
+    let mut vms = Vm::new(ms.clone()).expect("vm init stateful");
+    vms.run_main().expect("vm run stateful");
+    assert_eq!(vms.stdout, vec!["1,2,3,4,5,6|6"]);
+
+    let out_bin_s = std::env::temp_dir().join(format!("prefix_aot_issue32_s_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&ms, &out_bin_s, None).expect("AOT build stateful");
+    let output_s = std::process::Command::new(&out_bin_s).output().expect("run AOT stateful");
+    let _ = std::fs::remove_file(&out_bin_s);
+    assert!(
+        output_s.status.success(),
+        "AOT issue32 stateful failed: {}",
+        String::from_utf8_lossy(&output_s.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output_s.stdout).trim(), "1,2,3,4,5,6|6");
+}
+
+#[test]
+fn issue33_compression_checksums_and_multipart_vm_and_aot() {
+    // Verify Python stdlib zlib/gzip interop fixtures (generated in Python if available, plus pure Rust check)
+    let py_raw = b"Hello from Python zlib/gzip interop! ".repeat(40);
+    let rust_zlib = prefix_compiler::codec_native::zlib_compress(&py_raw, 6);
+    let rust_gzip = prefix_compiler::codec_native::gzip_compress(&py_raw, 6);
+    assert_eq!(
+        prefix_compiler::codec_native::zlib_decompress(&rust_zlib).expect("rust unzlib"),
+        py_raw
+    );
+    assert_eq!(
+        prefix_compiler::codec_native::gzip_decompress(&rust_gzip).expect("rust ungzip"),
+        py_raw
+    );
+
+    if let Ok(py_out) = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zlib, gzip, binascii\n\
+             z = bytes.fromhex(sys.argv[1])\n\
+             g = bytes.fromhex(sys.argv[2])\n\
+             raw = b'Hello from Python zlib/gzip interop! ' * 40\n\
+             assert zlib.decompress(z) == raw\n\
+             assert gzip.decompress(g) == raw\n\
+             pz = zlib.compress(raw, 9)\n\
+             pg = gzip.compress(b'part1-', compresslevel=6) + gzip.compress(b'part2!', compresslevel=9)\n\
+             print(pz.hex())\n\
+             print(pg.hex())\n",
+        )
+        .arg(rust_zlib.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .arg(rust_gzip.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .output()
+        && py_out.status.success()
+    {
+        let lines: Vec<String> = String::from_utf8_lossy(&py_out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let hex_to_bytes = |h: &str| -> Vec<u8> {
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let py_z = hex_to_bytes(&lines[0]);
+        let py_g = hex_to_bytes(&lines[1]);
+        assert_eq!(
+            prefix_compiler::codec_native::zlib_decompress(&py_z).expect("decompress python zlib"),
+            py_raw
+        );
+        assert_eq!(
+            prefix_compiler::codec_native::gzip_decompress(&py_g).expect("decompress python multi-member gzip"),
+            b"part1-part2!"
+        );
+    }
+
+    let src = r##"
+fn main
+  # 1. Canonical CRC32 & Adler32 vectors
+  out "${crypto.crc32 "123456789"}:${crypto.adler32 "123456789"}"
+  out "${crypto.crc32 ""}:${crypto.adler32 ""}"
+
+  # 2. zlib.compress / decompress across levels 0, 1, 6, 9 + empty + large (>64KB)
+  empty_z = zlib.compress (bytes.new 0)
+  out "${len (zlib.decompress empty_z)}"
+
+  rep = bytes.new 0
+  for _ in 0..200
+    bytes.extend rep "The quick brown fox jumps over the lazy dog. 0123456789!\n"
+  z0 = zlib.compress rep 0
+  z6 = zlib.compress rep 6
+  z9 = zlib.compress rep 9
+  out "${len z6 < len rep}:${len (zlib.decompress z0) == len rep}:${crypto.crc32 (zlib.decompress z6) == crypto.crc32 rep}:${crypto.crc32 (zlib.decompress z9) == crypto.crc32 rep}"
+
+  # Large >64KB repetitive payload (exercises multi-block deflate + distance backrefs)
+  big = bytes.new 0
+  for i in 0..2500
+    bytes.extend big "line-${i % 17}-payload-abcdef0123456789\n"
+  big_z = zlib.compress big
+  big_back = zlib.decompress big_z
+  out "${len big > 65536}:${len big_z < len big // 5}:${crypto.crc32 big_back == crypto.crc32 big}"
+
+  # 3. Raw deflate / inflate + gzip / gunzip (including magic bytes 0x1f 0x8b)
+  raw_d = zlib.deflate rep
+  out "${crypto.crc32 (zlib.inflate raw_d) == crypto.crc32 rep}"
+  gz = zlib.gzip rep 6
+  out "${gz[0]}:${gz[1]}:${crypto.crc32 (zlib.gunzip gz) == crypto.crc32 rep}"
+
+  # 4. Incompressible pseudo-random bytes (stored fallback preserves exact bytes)
+  rnd = bytes.new 512
+  s = 1234567
+  for i in 0..512
+    s = (s * 1103515245 + 12345) band 0x7FFFFFFF
+    rnd[i] = (s shr 16) band 255
+  rnd_z = zlib.compress rnd
+  out "${crypto.crc32 (zlib.decompress rnd_z) == crypto.crc32 rnd}"
+
+  # 5. Corrupt payloads fail cleanly
+  bad_z = try
+    corrupt = copy z6
+    corrupt[len corrupt - 1] = corrupt[len corrupt - 1] bxor 0xFF
+    zlib.decompress corrupt
+    "ok"
+  catch e
+    "bad_zlib"
+  out bad_z
+
+  bad_g = try
+    zlib.gunzip (bytes.from_str "not a gzip stream")
+    "ok"
+  catch e
+    "bad_gzip"
+  out bad_g
+
+  # 6. http.parse_multipart with quoted boundary, text field, and binary non-UTF-8 file
+  raw_mp = bytes.new 0
+  bytes.extend raw_mp "--mybnd\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\nfast\r\n"
+  bytes.extend raw_mp "--mybnd\r\nContent-Disposition: form-data; name=\"img\"; filename=\"pic.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+  bytes.extend raw_mp [0xFF 0xD8 0xFF 0xE0 0x00 0x10]
+  bytes.extend raw_mp "\r\n--mybnd--\r\n"
+  parsed = http.parse_multipart "multipart/form-data; boundary=\"mybnd\"" raw_mp
+  p1 = parsed.parts[1]
+  out "${len parsed.parts}|${parsed.fields["mode"]}|${p1.name}|${p1.filename}|${p1.content_type}|${len p1.bytes}|${p1.text == none}|${p1.bytes[0]}:${p1.bytes[1]}"
+"##;
+
+    let expected = vec![
+        "3421780262:152961502",
+        "0:1",
+        "0",
+        "true:true:true:true",
+        "true:true:true",
+        "true",
+        "31:139:true",
+        "true",
+        "bad_zlib",
+        "bad_gzip",
+        "2|fast|img|pic.jpg|image/jpeg|6|true|255:216",
+    ];
+
+    let m = compile(src).expect("compile issue33");
+    verify_module(&m).expect("verify issue33");
+
+    let mut vm = Vm::new(m.clone()).expect("vm init issue33");
+    vm.run_main().expect("vm run issue33");
+    assert_eq!(vm.stdout, expected, "VM issue33 mismatch");
+
+    let out_bin = std::env::temp_dir().join(format!("prefix_aot_issue33_{}", std::process::id()));
+    prefix_compiler::build_native_binary(&m, &out_bin, None).expect("AOT build issue33");
+    let output = std::process::Command::new(&out_bin).output().expect("run AOT issue33");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(
+        output.status.success(),
+        "AOT issue33 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let aot_stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(aot_stdout, expected, "AOT issue33 mismatch");
+}
+
 
 
 

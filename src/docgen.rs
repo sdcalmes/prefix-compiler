@@ -210,6 +210,18 @@ pub const INTRINSIC_DOCS: &[IntrinsicDoc] = &[
     IntrinsicDoc { id: None, name: "bytes.push_u32_le", category: "bytes", min_arity: 2, max_arity: Some(2), params: "dst: bytes, val: int", returns: "none", summary: "Append 32-bit little-endian integer (low 32 bits of val) to dst in-place", example: "bytes.push_u32_le out 0x12345678" },
     IntrinsicDoc { id: None, name: "list.fill", category: "collections", min_arity: 2, max_arity: Some(2), params: "n: int, val: any", returns: "list", summary: "Construct an n-element mutable list initialized to val", example: "zeros = list.fill 64 0" },
     IntrinsicDoc { id: None, name: "ushr", category: "math", min_arity: 2, max_arity: Some(2), params: "x: int, shift: int", returns: "int", summary: "Logical unsigned 64-bit right shift (zero-filling high bits)", example: "hi = ushr x 32" },
+    IntrinsicDoc { id: None, name: "zlib.compress", category: "zlib", min_arity: 1, max_arity: Some(2), params: "data: bytes | str, [level: int]", returns: "bytes", summary: "Compress bytes/str with RFC 1950 zlib framing (default level 6; 0 = stored)", example: "z = zlib.compress raw 6" },
+    IntrinsicDoc { id: None, name: "zlib.decompress", category: "zlib", min_arity: 1, max_arity: Some(1), params: "data: bytes", returns: "bytes", summary: "Decompress RFC 1950 zlib stream and verify Adler-32 checksum", example: "raw = zlib.decompress z" },
+    IntrinsicDoc { id: None, name: "zlib.deflate", category: "zlib", min_arity: 1, max_arity: Some(2), params: "data: bytes | str, [level: int]", returns: "bytes", summary: "Compress bytes/str to raw RFC 1951 DEFLATE bitstream (default level 6)", example: "d = zlib.deflate raw" },
+    IntrinsicDoc { id: None, name: "zlib.inflate", category: "zlib", min_arity: 1, max_arity: Some(1), params: "data: bytes", returns: "bytes", summary: "Decompress raw RFC 1951 DEFLATE bitstream", example: "raw = zlib.inflate d" },
+    IntrinsicDoc { id: None, name: "zlib.gzip", category: "zlib", min_arity: 1, max_arity: Some(2), params: "data: bytes | str, [level: int]", returns: "bytes", summary: "Compress bytes/str with RFC 1952 gzip header and CRC-32/ISIZE trailer", example: "gz = zlib.gzip raw" },
+    IntrinsicDoc { id: None, name: "zlib.gunzip", category: "zlib", min_arity: 1, max_arity: Some(1), params: "data: bytes", returns: "bytes", summary: "Decompress RFC 1952 gzip stream (supports concatenated multi-member streams)", example: "raw = zlib.gunzip gz" },
+    IntrinsicDoc { id: None, name: "crypto.crc32", category: "crypto", min_arity: 1, max_arity: Some(1), params: "data: bytes | str", returns: "int", summary: "IEEE 802.3 CRC-32 checksum as unsigned 32-bit int (0..=0xFFFFFFFF)", example: "crc = crypto.crc32 \"123456789\"" },
+    IntrinsicDoc { id: None, name: "crypto.adler32", category: "crypto", min_arity: 1, max_arity: Some(1), params: "data: bytes | str", returns: "int", summary: "RFC 1950 Adler-32 checksum as unsigned 32-bit int (0..=0xFFFFFFFF)", example: "a = crypto.adler32 \"Wikipedia\"" },
+    IntrinsicDoc { id: None, name: "http.parse_multipart", category: "http", min_arity: 2, max_arity: Some(2), params: "content_type: str, body: bytes | str", returns: "{parts: list<{name, filename, content_type, headers, bytes, text}>, fields: dict, files: dict}", summary: "Parse RFC 7578 multipart/form-data payload preserving binary part bytes", example: "mp = http.parse_multipart ct req.bytes" },
+    IntrinsicDoc { id: None, name: "url.parse_query", category: "url", min_arity: 1, max_arity: Some(1), params: "query: str", returns: "dict<str, str>", summary: "Parse URL query string (optional leading ?) decoding + and %XX (last-value-wins)", example: "q = url.parse_query \"?a=1&b=hi+there\"" },
+    IntrinsicDoc { id: None, name: "http.start", category: "http", min_arity: 1, max_arity: Some(2), params: "[host: str], port: int", returns: "{host: str, port: int, url: str, close: fn() -> none}", summary: "Start non-blocking HTTP/1.1 server (port 0 binds ephemeral port; multi-core for stateless/atom/chan handlers)", example: "srv = http.start \"127.0.0.1\" 0" },
+    IntrinsicDoc { id: None, name: "http.close", category: "http", min_arity: 1, max_arity: Some(1), params: "srv: rec", returns: "none", summary: "Gracefully shut down a running http.start server handle (idempotent; same as srv.close())", example: "http.close srv" },
 ];
 
 /// Look up intrinsic documentation/arity metadata by canonical `.plang` name.
@@ -249,6 +261,7 @@ pub fn generate_cheatsheet() -> String {
         ("collections", "Collections"),
         ("str", "Strings"),
         ("bytes", "Bytes"),
+        ("zlib", "Zlib"),
         ("set", "Sets"),
         ("json", "JSON"),
         ("fs", "FS"),

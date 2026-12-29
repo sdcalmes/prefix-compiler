@@ -1,12 +1,12 @@
 //! Comprehensive integration and CLI tests for Issues #15–#21 (Agent Tooling):
 //! - #15: Source-mapped runtime errors & stack traces, `check --json`, `lint`, `run --json`,
-//!        `.plang`-specific fix-it hints, and static linter.
+//!   `.plang`-specific fix-it hints, and static linter.
 //! - #16: Self-generating compact docs (`doc --cheatsheet`, `doc <query> [--json]`) and
-//!        multi-file project outlines (`outline <dir|file> [--json]`).
+//!   multi-file project outlines (`outline <dir|file> [--json]`).
 //! - #17: Built-in test runner (`test <path> [--json] [--filter] [--timeout-ms] [--aot]`),
-//!        `test "..."` blocks, and structural diffs (`assert`, `assert_eq`, `assert_neq`).
+//!   `test "..."` blocks, and structural diffs (`assert`, `assert_eq`, `assert_neq`).
 //! - #18: VM profiler (`profile [--json]`), performance linter (`check --perf`),
-//!        micro-benchmarking (`bench [--aot] [--compare] [--json]`), and `build --report`.
+//!   micro-benchmarking (`bench [--aot] [--compare] [--json]`), and `build --report`.
 //! - #19: Canonical formatter (`fmt [--check] [--write]`) and token-density analyzer (`stats [--json]`).
 //! - #20: Arity-aware semantic masking in `PrefixDecoder` (`VocabMask`) + C-ABI FFI.
 //! - #21: Zero-dep stdio MCP server (`prefix-compiler mcp`), `AGENTS.md`, and reusable skill template.
