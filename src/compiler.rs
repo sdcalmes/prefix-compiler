@@ -20,11 +20,11 @@ use crate::ast::{
 use crate::intrinsics::{is_ext_intrinsic, lookup_builtin_type, lookup_intrinsic};
 use crate::ir::{
     CompiledModule, ExternTable, SidecarTables, SourceMap, Span, Token, encode_float, encode_fn_id,
-    encode_int, encode_key_id, encode_str_id, encode_type_id,
+    encode_int, encode_key_id, encode_local_id, encode_str_id, encode_type_id,
 };
 use crate::opcode::Opcode;
 use crate::parser::parse;
-use crate::vocab::{MAX_ARITY, MAX_LOCALS, MAX_PARAMS};
+use crate::vocab::{MAX_ARITY, MAX_EXT_LOCALS, MAX_LOCALS, MAX_PARAMS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileError {
@@ -186,10 +186,16 @@ impl Compiler {
         }
     }
 
+    fn emit_local(&mut self, d: u8, span: Span) {
+        for tok in encode_local_id(d) {
+            self.emit(tok, span);
+        }
+    }
+
     fn push_local(&mut self, name: String, span: Span) -> Result<(), CompileError> {
-        if self.locals.len() >= MAX_LOCALS as usize {
+        if self.locals.len() >= MAX_EXT_LOCALS as usize {
             return Err(CompileError {
-                message: format!("exceeded maximum local scope depth ({MAX_LOCALS})"),
+                message: format!("exceeded maximum local scope depth ({MAX_EXT_LOCALS})"),
                 span,
             });
         }
@@ -520,6 +526,110 @@ impl Compiler {
                         span: stmts[0].span,
                     });
                 }
+
+                // When this block's naive local stack would exceed direct `@0..=@31`, apply
+                // sound dead-local scoping so non-overlapping sequential bindings reuse slots
+                // without emitting `<EXT>` local escapes.
+                let need_scoping =
+                    self.locals.len() + self.estimate_block_local_need(stmts) > MAX_LOCALS as usize;
+                if need_scoping {
+                    // 1. Dead/unused binding: evaluate initializer for side effects without pushing a slot.
+                    if stmts.len() > 1 && !stmts_reference_var(&stmts[1..], name) {
+                        self.emit_op(Opcode::Seq, stmts[0].span);
+                        self.emit(Token::Arity(2), stmts[0].span);
+                        self.compile_expr(value)?;
+                        self.compile_block(&stmts[1..], mutated)?;
+                        return Ok(());
+                    }
+
+                    // 2. Dead-prefix scope closing: close `stmts[0..=end]` inside `<SEQ>` as soon as
+                    // no variable bound in `stmts[0..=end]` is referenced in `stmts[end+1..]` (and no `defer`).
+                    if stmts.len() > 2 && !stmt_contains_defer(&stmts[0]) {
+                        let mut scope_vars: HashSet<&str> = HashSet::new();
+                        scope_vars.insert(name.as_str());
+                        for end in 1..(stmts.len() - 1) {
+                            if stmt_contains_defer(&stmts[end]) {
+                                break;
+                            }
+                            if let StmtKind::Assign {
+                                target: AssignTarget::Var(vname),
+                                ..
+                            } = &stmts[end].kind
+                                && self.resolve_local(vname).is_none()
+                                && self.resolve_param(vname).is_none()
+                            {
+                                scope_vars.insert(vname.as_str());
+                            }
+                            if !stmts_reference_any(&stmts[end + 1..], &scope_vars) {
+                                self.emit_op(Opcode::Seq, stmts[0].span);
+                                self.emit(Token::Arity(2), stmts[0].span);
+                                let op = if mutated.contains(name) {
+                                    Opcode::Box
+                                } else {
+                                    Opcode::Let
+                                };
+                                self.emit_op(op, stmts[0].span);
+                                self.compile_expr(value)?;
+                                self.push_local(name.clone(), stmts[0].span)?;
+                                self.compile_block(&stmts[1..=end], mutated)?;
+                                self.pop_local();
+                                self.compile_block(&stmts[end + 1..], mutated)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+
+                    // 3. Single-use left-nested chain: `v0 = e0; v1 = e1(v0); ...; vk = ek(v_{k-1})`
+                    // lowers to `<LET> (...(<LET> e0 e1)...) tail` using only +1 local depth.
+                    let mut chain: Vec<(&str, &Expr, Span)> = vec![(name.as_str(), value, stmts[0].span)];
+                    let mut idx = 0usize;
+                    while idx + 1 < stmts.len() {
+                        let cur_name = chain[idx].0;
+                        if stmts_reference_var(&stmts[idx + 2..], cur_name) {
+                            break;
+                        }
+                        if let StmtKind::Assign {
+                            target: AssignTarget::Var(next_name),
+                            value: next_val,
+                        } = &stmts[idx + 1].kind
+                            && next_name != cur_name
+                            && !self.consts.contains_key(next_name)
+                            && self.resolve_local(next_name).is_none()
+                            && self.resolve_param(next_name).is_none()
+                        {
+                            chain.push((next_name.as_str(), next_val, stmts[idx + 1].span));
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if chain.len() >= 2 {
+                        let m = chain.len();
+                        for &(cname, _, cspan) in chain.iter().rev() {
+                            let op = if mutated.contains(cname) {
+                                Opcode::Box
+                            } else {
+                                Opcode::Let
+                            };
+                            self.emit_op(op, cspan);
+                        }
+                        self.compile_expr(chain[0].1)?;
+                        for j in 0..(m - 1) {
+                            self.push_local(chain[j].0.to_string(), chain[j].2)?;
+                            self.compile_expr(chain[j + 1].1)?;
+                            self.pop_local();
+                        }
+                        self.push_local(chain[m - 1].0.to_string(), chain[m - 1].2)?;
+                        if m == stmts.len() {
+                            self.emit_op(Opcode::None, chain[m - 1].2);
+                        } else {
+                            self.compile_block(&stmts[m..], mutated)?;
+                        }
+                        self.pop_local();
+                        return Ok(());
+                    }
+                }
+
                 let op = if mutated.contains(name) {
                     Opcode::Box
                 } else {
@@ -565,6 +675,13 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// Estimate the naive additional local stack depth required by `stmts` without live-range scoping.
+    fn estimate_block_local_need(&self, stmts: &[Stmt]) -> usize {
+        let mut bound: HashSet<String> = self.def_params.iter().cloned().collect();
+        bound.extend(self.locals.iter().cloned());
+        estimate_stmts_local_need(stmts, &bound)
     }
 
     /// Emit `<SEQ> <ARITY:n>` (automatically chunking if > 31 items) for non-binding prefix + optional binding tail.
@@ -615,7 +732,7 @@ impl Compiler {
                         });
                     };
                     self.emit_op(Opcode::Set, sp);
-                    self.emit(Token::Local(local_idx), sp);
+                    self.emit_local(local_idx, sp);
                     self.compile_expr(value)?;
                 }
                 AssignTarget::Field(obj, field) => {
@@ -658,9 +775,9 @@ impl Compiler {
                             });
                         };
                         self.emit_op(Opcode::Set, sp);
-                        self.emit(Token::Local(local_idx), sp);
+                        self.emit_local(local_idx, sp);
                         self.emit_op(bin_op, sp);
-                        self.emit(Token::Local(local_idx), sp);
+                        self.emit_local(local_idx, sp);
                         self.compile_expr(value)?;
                     }
                     AssignTarget::Field(obj, field) => {
@@ -976,7 +1093,7 @@ impl Compiler {
             }
             ExprKind::Ident(name) => {
                 if let Some(d) = self.resolve_local(name) {
-                    self.emit(Token::Local(d), sp);
+                    self.emit_local(d, sp);
                 } else if let Some(i) = self.resolve_param(name) {
                     self.emit(Token::Param(i), sp);
                 } else if let Some(&const_fid) = self.consts.get(name) {
@@ -1665,5 +1782,317 @@ fn flatten_dotted_name<'a>(obj: &'a Expr, field: &str) -> Option<(&'a str, Strin
             Some((root, prefix))
         }
         _ => None,
+    }
+}
+
+/// Conservatively estimate the peak additional local depth required by `stmts`
+/// without dead-local live-range scoping.
+fn estimate_stmts_local_need(stmts: &[Stmt], bound: &HashSet<String>) -> usize {
+    let mut visible = bound.clone();
+    let mut seq_bindings = 0usize;
+    let mut max_depth = 0usize;
+    for stmt in stmts {
+        let nested = match &stmt.kind {
+            StmtKind::Assign {
+                target: AssignTarget::Var(name),
+                value,
+            } => {
+                let e_need = estimate_expr_local_need(value, &visible);
+                let before = seq_bindings + e_need;
+                if visible.insert(name.clone()) {
+                    seq_bindings += 1;
+                }
+                before.max(seq_bindings)
+            }
+            StmtKind::Assign { value, .. } | StmtKind::CompoundAssign { value, .. } => {
+                seq_bindings + estimate_expr_local_need(value, &visible)
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                let mut m = estimate_expr_local_need(cond, &visible);
+                m = m.max(estimate_stmts_local_need(then_body, &visible));
+                for (c, b) in elifs {
+                    m = m.max(estimate_expr_local_need(c, &visible));
+                    m = m.max(estimate_stmts_local_need(b, &visible));
+                }
+                if let Some(eb) = else_body {
+                    m = m.max(estimate_stmts_local_need(eb, &visible));
+                }
+                seq_bindings + m
+            }
+            StmtKind::Match { value, arms } => {
+                let mut m = estimate_expr_local_need(value, &visible);
+                for (_, b) in arms {
+                    m = m.max(estimate_stmts_local_need(b, &visible));
+                }
+                seq_bindings + m
+            }
+            StmtKind::For { var, iter, body } => {
+                let m1 = estimate_expr_local_need(iter, &visible);
+                let mut v = visible.clone();
+                v.insert(var.clone());
+                let m2 = 1 + estimate_stmts_local_need(body, &v);
+                seq_bindings + m1.max(m2)
+            }
+            StmtKind::While { cond, body } => {
+                let m1 = estimate_expr_local_need(cond, &visible);
+                let m2 = estimate_stmts_local_need(body, &visible);
+                seq_bindings + m1.max(m2)
+            }
+            StmtKind::Try {
+                body,
+                catch_var,
+                handler,
+            } => {
+                let m1 = estimate_stmts_local_need(body, &visible);
+                let mut v = visible.clone();
+                v.insert(catch_var.clone());
+                let m2 = 1 + estimate_stmts_local_need(handler, &v);
+                seq_bindings + m1.max(m2)
+            }
+            StmtKind::Defer(body) => seq_bindings + estimate_stmts_local_need(body, &visible),
+            StmtKind::Route(r) => {
+                let mut v = visible.clone();
+                v.insert(r.req_param.clone());
+                seq_bindings + 1 + estimate_stmts_local_need(&r.body, &v)
+            }
+            StmtKind::Return(Some(e))
+            | StmtKind::Fail(e)
+            | StmtKind::Say(e)
+            | StmtKind::Out(e)
+            | StmtKind::Expr(e) => seq_bindings + estimate_expr_local_need(e, &visible),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => seq_bindings,
+        };
+        if nested > max_depth {
+            max_depth = nested;
+        }
+    }
+    max_depth.max(seq_bindings)
+}
+
+fn estimate_expr_local_need(expr: &Expr, visible: &HashSet<String>) -> usize {
+    match &expr.kind {
+        ExprKind::Closure { params, body } => {
+            let mut v = visible.clone();
+            for p in params {
+                v.insert(p.clone());
+            }
+            params.len() + estimate_stmts_local_need(body, &v)
+        }
+        ExprKind::Try {
+            body,
+            catch_var,
+            handler,
+        } => {
+            let m1 = estimate_stmts_local_need(body, visible);
+            let mut v = visible.clone();
+            v.insert(catch_var.clone());
+            let m2 = 1 + estimate_stmts_local_need(handler, &v);
+            m1.max(m2)
+        }
+        ExprKind::Match { value, arms } => {
+            let mut m = estimate_expr_local_need(value, visible);
+            for (_, b) in arms {
+                m = m.max(estimate_stmts_local_need(b, visible));
+            }
+            m
+        }
+        ExprKind::Interp(parts) | ExprKind::List(parts) => parts
+            .iter()
+            .map(|e| estimate_expr_local_need(e, visible))
+            .max()
+            .unwrap_or(0),
+        ExprKind::Rec(fields) => fields
+            .iter()
+            .map(|(_, e)| estimate_expr_local_need(e, visible))
+            .max()
+            .unwrap_or(0),
+        ExprKind::Dict(entries) => entries
+            .iter()
+            .map(|(k, v)| {
+                estimate_expr_local_need(k, visible).max(estimate_expr_local_need(v, visible))
+            })
+            .max()
+            .unwrap_or(0),
+        ExprKind::GetField(o, _) | ExprKind::OptGetField(o, _) | ExprKind::Unary(_, o) => {
+            estimate_expr_local_need(o, visible)
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            estimate_expr_local_need(a, visible).max(estimate_expr_local_need(b, visible))
+        }
+        ExprKind::Slice(a, b, c)
+        | ExprKind::IfExpr {
+            cond: a,
+            then_expr: b,
+            else_expr: c,
+        } => estimate_expr_local_need(a, visible)
+            .max(estimate_expr_local_need(b, visible))
+            .max(estimate_expr_local_need(c, visible)),
+        ExprKind::Call { callee, args } => {
+            let mut m = estimate_expr_local_need(callee, visible);
+            for a in args {
+                m = m.max(estimate_expr_local_need(a, visible));
+            }
+            m
+        }
+        ExprKind::Pipe {
+            lhs,
+            rhs_callee,
+            rhs_args,
+        } => {
+            let mut m = estimate_expr_local_need(lhs, visible);
+            if let Some(c) = rhs_callee {
+                m = m.max(estimate_expr_local_need(c, visible));
+            }
+            for a in rhs_args {
+                m = m.max(1 + estimate_expr_local_need(a, visible));
+            }
+            m
+        }
+        _ => 0,
+    }
+}
+
+fn stmt_contains_defer(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Defer(_) => true,
+        StmtKind::If {
+            then_body,
+            elifs,
+            else_body,
+            ..
+        } => {
+            then_body.iter().any(stmt_contains_defer)
+                || elifs.iter().any(|(_, b)| b.iter().any(stmt_contains_defer))
+                || else_body
+                    .as_deref()
+                    .is_some_and(|b| b.iter().any(stmt_contains_defer))
+        }
+        StmtKind::Match { arms, .. } => arms.iter().any(|(_, b)| b.iter().any(stmt_contains_defer)),
+        StmtKind::For { body, .. } | StmtKind::While { body, .. } => {
+            body.iter().any(stmt_contains_defer)
+        }
+        StmtKind::Try { body, handler, .. } => {
+            body.iter().any(stmt_contains_defer) || handler.iter().any(stmt_contains_defer)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_reference_var(stmts: &[Stmt], name: &str) -> bool {
+    let mut set = HashSet::with_capacity(1);
+    set.insert(name);
+    stmts_reference_any(stmts, &set)
+}
+
+fn stmts_reference_any(stmts: &[Stmt], names: &HashSet<&str>) -> bool {
+    stmts.iter().any(|s| stmt_references_any(s, names))
+}
+
+fn stmt_references_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
+    match &stmt.kind {
+        StmtKind::Assign { target, value } | StmtKind::CompoundAssign { target, value, .. } => {
+            let t = match target {
+                AssignTarget::Var(n) => names.contains(n.as_str()),
+                AssignTarget::Field(o, _) => expr_references_any(o, names),
+                AssignTarget::Index(c, i) => {
+                    expr_references_any(c, names) || expr_references_any(i, names)
+                }
+            };
+            t || expr_references_any(value, names)
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            elifs,
+            else_body,
+        } => {
+            expr_references_any(cond, names)
+                || stmts_reference_any(then_body, names)
+                || elifs
+                    .iter()
+                    .any(|(c, b)| expr_references_any(c, names) || stmts_reference_any(b, names))
+                || else_body
+                    .as_deref()
+                    .is_some_and(|b| stmts_reference_any(b, names))
+        }
+        StmtKind::Match { value, arms } => {
+            expr_references_any(value, names)
+                || arms.iter().any(|(_, b)| stmts_reference_any(b, names))
+        }
+        StmtKind::For { iter, body, .. } => {
+            expr_references_any(iter, names) || stmts_reference_any(body, names)
+        }
+        StmtKind::While { cond, body } => {
+            expr_references_any(cond, names) || stmts_reference_any(body, names)
+        }
+        StmtKind::Try { body, handler, .. } => {
+            stmts_reference_any(body, names) || stmts_reference_any(handler, names)
+        }
+        StmtKind::Defer(body) => stmts_reference_any(body, names),
+        StmtKind::Route(r) => stmts_reference_any(&r.body, names),
+        StmtKind::Return(Some(e))
+        | StmtKind::Fail(e)
+        | StmtKind::Say(e)
+        | StmtKind::Out(e)
+        | StmtKind::Expr(e) => expr_references_any(e, names),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_references_any(expr: &Expr, names: &HashSet<&str>) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(n) => names.contains(n.as_str()),
+        ExprKind::Closure { body, .. } => stmts_reference_any(body, names),
+        ExprKind::Interp(parts) | ExprKind::List(parts) => {
+            parts.iter().any(|e| expr_references_any(e, names))
+        }
+        ExprKind::Rec(fields) => fields.iter().any(|(_, e)| expr_references_any(e, names)),
+        ExprKind::Dict(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_references_any(k, names) || expr_references_any(v, names)),
+        ExprKind::GetField(o, _) | ExprKind::OptGetField(o, _) | ExprKind::Unary(_, o) => {
+            expr_references_any(o, names)
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            expr_references_any(a, names) || expr_references_any(b, names)
+        }
+        ExprKind::Slice(a, b, c)
+        | ExprKind::IfExpr {
+            cond: a,
+            then_expr: b,
+            else_expr: c,
+        } => {
+            expr_references_any(a, names)
+                || expr_references_any(b, names)
+                || expr_references_any(c, names)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_references_any(callee, names)
+                || args.iter().any(|a| expr_references_any(a, names))
+        }
+        ExprKind::Pipe {
+            lhs,
+            rhs_callee,
+            rhs_args,
+        } => {
+            expr_references_any(lhs, names)
+                || rhs_callee
+                    .as_deref()
+                    .is_some_and(|c| expr_references_any(c, names))
+                || rhs_args.iter().any(|a| expr_references_any(a, names))
+        }
+        ExprKind::Try { body, handler, .. } => {
+            stmts_reference_any(body, names) || stmts_reference_any(handler, names)
+        }
+        ExprKind::Match { value, arms } => {
+            expr_references_any(value, names)
+                || arms.iter().any(|(_, b)| stmts_reference_any(b, names))
+        }
+        _ => false,
     }
 }

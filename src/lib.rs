@@ -58,6 +58,7 @@ pub mod aot;
 pub mod ast;
 pub mod bench;
 pub mod bytecode;
+pub mod codec_native;
 pub mod compiler;
 pub mod decoder;
 pub mod decompiler;

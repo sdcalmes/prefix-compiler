@@ -40,11 +40,12 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "lists `[a b]` (comma-separate closure elements `[fn -> e1, fn -> e2]`, `list.fill n val`), records `{a: 1 b}` (and `{buf: bytes.new 0}`), dicts `dict{\"k\": v}`, sets `set()` / `set xs` (`set` type: `set.add`, `set.del`, `set.union`, `set.inter`, `set.diff`), ranges `0..n`, slices `xs[a..b]`, `len xs`, `x in xs`, `xs.push v`, `pop xs` / `xs.pop()`, `del col k`, `obj?.k`, `a ?? b`; ",
     "pipes `xs | keep it > 0 | map it * 2 | find it.id == id | fold 0 fn a b -> a + b | any it > 0 | all it > 0 | sort | group it.k | uniq | take n | drop n | concat ys | rev | zip ys | enum | sum`; ",
     "records/dicts `keys`, `vals`, `copy`, `merge`; ",
-    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`, `url.encode`, `url.decode`; ",
+    "strings `split`, `join`, `trim`, `lower`, `upper`, `replace`, `starts`, `ends`, `index`, `repeat`, `chr`, `ord`, `str.lines`, `url.encode`, `url.decode`, `url.parse_query`; ",
     "bytes (`bytes` type): `bytes.new`, `bytes.from_str`, `bytes.to_str`, `bytes.b64_enc`, `bytes.b64_dec`, `bytes.hex_enc`, `bytes.hex_dec`, `bytes.extend`, `bytes.index_from`, `bytes.fill`, `bytes.copy_into`, `bytes.u16_be`, `bytes.u32_be`, `bytes.u16_le`, `bytes.u32_le`, `bytes.push_u16_be`, `bytes.push_u32_be`, `bytes.push_u16_le`, `bytes.push_u32_le`; ",
-    "crypto: `crypto.sha256`, `crypto.hmac_sha256`, `crypto.random_bytes`, `crypto.eq`; ",
+    "compression: `zlib.compress`, `zlib.decompress`, `zlib.deflate`, `zlib.inflate`, `zlib.gzip`, `zlib.gunzip`; ",
+    "crypto: `crypto.sha256`, `crypto.hmac_sha256`, `crypto.random_bytes`, `crypto.eq`, `crypto.crc32`, `crypto.adler32`; ",
     "fs/cli/proc: `fs.read`, `fs.write`, `fs.read_bytes`, `fs.write_bytes`, `fs.exists`, `fs.list`, `fs.remove`, `fs.mkdir`, `fs.stat`, `io.stdin`, `io.read_line`, `proc.run`, `proc.exit`; ",
-    "http routes `get \"/path/:id:int\" req`, `post`/`put`/`patch`/`del`, `http.use fn req next -> ...`, `http.send 200 body [headers]`, `http.err 400 \"msg\"` (`req.method`, `req.headers`, `req.query`, `req.bytes`); ",
+    "http routes `get \"/path/:id:int\" req`, `post`/`put`/`patch`/`del`, `http.use fn req next -> ...`, `http.start [host] port` (`{host port url close}`), `http.close srv`, `http.send 200 body [headers]`, `http.err 400 \"msg\"`, `http.parse_multipart ct body` (`req.method`, `req.headers`, `req.query`, `req.query_params`, `req.bytes`, `req.multipart`); ",
     "http client `http.fetch url` / `http.fetch url {method: \"POST\" headers: dict{\"X-Token\": tok} json: body timeout_ms: 2000}` returning `{status ok headers body bytes json}`; ",
     "raw tcp: `net.tcp_listen host port`, `net.tcp_accept srv [timeout_ms]`, `net.tcp_connect host port [timeout_ms]`, `net.read sock max_bytes [timeout_ms]`, `net.write sock data`, `net.close handle`; ",
     "regex (`regex` type): `re.compile pat`, `re.match pat_or_re text`, `re.find pat_or_re text` (`{text start end groups}`), `re.find_all pat_or_re text`, `re.replace pat_or_re text repl`; ",
@@ -103,7 +104,7 @@ impl Rng {
     }
 }
 
-const NUM_FAMILIES: usize = 41;
+const NUM_FAMILIES: usize = 43;
 
 fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
     match family % NUM_FAMILIES {
@@ -147,7 +148,9 @@ fn gen_sample(rng: &mut Rng, family: usize) -> FullSample {
         37 => gen_net_tcp(rng).into(),
         38 => gen_regex_nfa(rng).into(),
         39 => gen_bytes_buffers_endian(rng).into(),
-        _ => gen_module_consts(rng),
+        40 => gen_module_consts(rng),
+        41 => gen_zlib_checksums_multipart(rng).into(),
+        _ => gen_http_server_query_lifecycle(rng).into(),
     }
 }
 
@@ -5094,6 +5097,318 @@ fn gen_module_consts(rng: &mut Rng) -> FullSample {
     }
 }
 
+fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
+    match rng.range(0, 3) {
+        0 => {
+            // Variant 0: zlib/deflate/gzip round-trip compression ratio & verification
+            let fname = *rng.pick(&[
+                "compress_check",
+                "zlib_roundtrip",
+                "pack_verify",
+                "codec_probe",
+                "deflate_audit",
+            ]);
+            let level = rng.range(1, 10);
+            let reps = rng.range(16, 48);
+            let word = *rng.pick(&[
+                "alpha", "beacon", "cipher", "delta", "epoch", "frame", "glyph", "helix",
+                "index", "kernel", "ledger", "matrix", "nexus", "orbit", "pixel", "quanta",
+            ]);
+            let sep = *rng.pick(&["-", ":", "_", "/"]);
+            let suffix = rng.range(10, 99);
+            let text = format!("{word}{sep}{suffix} ").repeat(reps);
+            let z_len = prefix_compiler::codec_native::zlib_compress(text.as_bytes(), level as u8).len();
+            let g_len = prefix_compiler::codec_native::gzip_compress(text.as_bytes(), level as u8).len();
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} text` that compresses `text` with `zlib.compress text {level}`, `zlib.gzip text {level}`, and `zlib.deflate text {level}`, verifies all three round-trip back to `text` via `zlib.decompress`, `zlib.gunzip`, and `zlib.inflate` + `bytes.to_str`, and returns `{{ok: bool, shrunk: len z < len text and len g < len text, zlen: len z, glen: len g}}`."
+            );
+            let dsl = format!(
+                "fn {fname} text\n\
+                 \x20\x20z = zlib.compress text {level}\n\
+                 \x20\x20g = zlib.gzip text {level}\n\
+                 \x20\x20d = zlib.deflate text {level}\n\
+                 \x20\x20ok = bytes.to_str (zlib.decompress z) == text and bytes.to_str (zlib.gunzip g) == text and bytes.to_str (zlib.inflate d) == text\n\
+                 \x20\x20shrunk = len z < len text and len g < len text\n\
+                 \x20\x20{{ok shrunk zlen: len z glen: len g}}\n"
+            );
+            let shrunk = z_len < text.len() && g_len < text.len();
+            let driver = format!(
+                "r = {fname} \"{}\"\nout \"${{r.ok}}|${{r.shrunk}}|${{r.zlen}}|${{r.glen}}\"\n",
+                text
+            );
+            Sample {
+                category: "zlib_checksums_multipart",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("true|{shrunk}|{z_len}|{g_len}")],
+            }
+        }
+        1 => {
+            // Variant 1: CRC-32 + Adler-32 checksum packet with big-endian binary framing
+            let fname = *rng.pick(&[
+                "frame_checksums",
+                "packet_digest",
+                "verify_sums",
+                "crc_adler_pack",
+                "chunk_integrity",
+            ]);
+            let tag = *rng.pick(&["IHDR", "IDAT", "DATA", "BLOB", "SYNC", "META", "AUTH", "BODY"]);
+            let payload_word = *rng.pick(&[
+                "telemetry", "snapshot", "payload", "manifest", "journal", "archive", "vector",
+                "stream", "segment", "catalog", "fixture", "summary",
+            ]);
+            let num = rng.range(100, 9999);
+            let reps = rng.range(3, 12);
+            let payload = format!("{tag}:{payload_word}:{num};").repeat(reps);
+            let crc = prefix_compiler::codec_native::crc32(payload.as_bytes()) as i64;
+            let adler = prefix_compiler::codec_native::adler32(payload.as_bytes()) as i64;
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} payload` that computes `crc = crypto.crc32 payload` and `adler = crypto.adler32 payload`, packs both into an 8-byte buffer using `bytes.new 0`, `bytes.push_u32_be`, and returns `{{crc, adler, round_ok: bytes.u32_be buf 0 == crc and bytes.u32_be buf 4 == adler}}`."
+            );
+            let dsl = format!(
+                "fn {fname} payload\n\
+                 \x20\x20crc = crypto.crc32 payload\n\
+                 \x20\x20adler = crypto.adler32 payload\n\
+                 \x20\x20buf = bytes.new 0\n\
+                 \x20\x20bytes.push_u32_be buf crc\n\
+                 \x20\x20bytes.push_u32_be buf adler\n\
+                 \x20\x20round_ok = bytes.u32_be buf 0 == crc and bytes.u32_be buf 4 == adler\n\
+                 \x20\x20{{crc adler round_ok}}\n"
+            );
+            let driver = format!(
+                "r = {fname} \"{payload}\"\nout \"${{r.crc}}|${{r.adler}}|${{r.round_ok}}\"\n"
+            );
+            Sample {
+                category: "zlib_checksums_multipart",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{crc}|{adler}|true")],
+            }
+        }
+        _ => {
+            // Variant 2: http.parse_multipart form + binary upload parser with CRC-32 check
+            let fname = *rng.pick(&[
+                "extract_upload",
+                "parse_form_upload",
+                "inspect_multipart",
+                "read_upload_part",
+                "decode_form_data",
+            ]);
+            let field_key = *rng.pick(&["title", "label", "tag", "author", "category"]);
+            let file_key = *rng.pick(&["file", "image", "asset", "blob", "doc"]);
+            let field_val = format!(
+                "{}_{}",
+                rng.pick(&["thumb", "avatar", "banner", "clip", "draft", "report"]),
+                rng.range(10, 999)
+            );
+            let file_name = format!(
+                "{}_{}.bin",
+                rng.pick(&["img", "raw", "data", "scan", "shot"]),
+                rng.range(1, 99)
+            );
+            let file_body = format!(
+                "BIN_{}_{}",
+                rng.pick(&["CAFE", "BEEF", "DATA", "FEED", "ABCD", "9876"]),
+                rng.range(100, 9999)
+            );
+            let bnd = format!("PlangBnd{}", rng.range(1000, 9999));
+            let fcrc = prefix_compiler::codec_native::crc32(file_body.as_bytes()) as i64;
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} ct body` that parses a `multipart/form-data` payload with `http.parse_multipart ct body` and returns `{{field: mp.fields[\"{field_key}\"], fname: f.filename, fsize: len f.bytes, fcrc: crypto.crc32 f.bytes, count: len mp.parts}}` where `f = mp.files[\"{file_key}\"]`."
+            );
+            let dsl = format!(
+                "fn {fname} ct body\n\
+                 \x20\x20mp = http.parse_multipart ct body\n\
+                 \x20\x20f = mp.files[\"{file_key}\"]\n\
+                 \x20\x20field = mp.fields[\"{field_key}\"]\n\
+                 \x20\x20fname = f.filename\n\
+                 \x20\x20fsize = len f.bytes\n\
+                 \x20\x20fcrc = crypto.crc32 f.bytes\n\
+                 \x20\x20count = len mp.parts\n\
+                 \x20\x20{{field fname fsize fcrc count}}\n"
+            );
+            let driver = format!(
+                "ct = \"multipart/form-data; boundary={bnd}\"\n\
+                 body = \"--{bnd}\\r\\nContent-Disposition: form-data; name=\\\"{field_key}\\\"\\r\\n\\r\\n{field_val}\\r\\n--{bnd}\\r\\nContent-Disposition: form-data; name=\\\"{file_key}\\\"; filename=\\\"{file_name}\\\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n{file_body}\\r\\n--{bnd}--\\r\\n\"\n\
+                 r = {fname} ct body\n\
+                 out \"${{r.field}}|${{r.fname}}|${{r.fsize}}|${{r.fcrc}}|${{r.count}}\"\n"
+            );
+            Sample {
+                category: "zlib_checksums_multipart",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{field_val}|{file_name}|{}|{fcrc}|2", file_body.len())],
+            }
+        }
+    }
+}
+
+fn gen_http_server_query_lifecycle(rng: &mut Rng) -> Sample {
+    match rng.range(0, 3) {
+        0 => {
+            // Variant 0: url.parse_query with defaults, numeric parsing, and flag check
+            let fname = *rng.pick(&[
+                "read_query_opts",
+                "parse_search_qs",
+                "decode_filters",
+                "extract_query",
+                "normalize_qs",
+            ]);
+            let k_name = *rng.pick(&["q", "term", "name", "user", "topic"]);
+            let k_lim = *rng.pick(&["limit", "size", "page", "count", "max"]);
+            let k_flag = *rng.pick(&["exact", "raw", "strict", "verbose", "draft"]);
+            let def_lim = rng.range(5, 50) as i64;
+            let w1 = *rng.pick(&["rust", "plang", "http", "zlib", "jpeg", "async", "codec"]);
+            let w2 = *rng.pick(&["guide", "bench", "spec", "tools", "api", "core"]);
+            let lim_val = rng.range(10, 200) as i64;
+            let has_flag = rng.range(0, 2) == 0;
+            let qs = if has_flag {
+                format!("?{k_name}={w1}+{w2}&{k_lim}={lim_val}&{k_flag}")
+            } else {
+                format!("?{k_name}={w1}+{w2}&{k_lim}={lim_val}")
+            };
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} qs` using `url.parse_query qs` that returns `{{term: q[\"{k_name}\"] ?? \"\", limit: int(q[\"{k_lim}\"] ?? \"\") ?? {def_lim}, flag: \"{k_flag}\" in q}}`."
+            );
+            let dsl = format!(
+                "fn {fname} qs\n\
+                 \x20\x20q = url.parse_query qs\n\
+                 \x20\x20term = q[\"{k_name}\"] ?? \"\"\n\
+                 \x20\x20limit = int(q[\"{k_lim}\"] ?? \"\") ?? {def_lim}\n\
+                 \x20\x20flag = \"{k_flag}\" in q\n\
+                 \x20\x20{{term limit flag}}\n"
+            );
+            let driver = format!(
+                "r = {fname} \"{qs}\"\nout \"${{r.term}}|${{r.limit}}|${{r.flag}}\"\n"
+            );
+            Sample {
+                category: "http_server_query_lifecycle",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{w1} {w2}|{lim_val}|{has_flag}")],
+            }
+        }
+        1 => {
+            // Variant 1: Live http.start("127.0.0.1", 0) + req.query_params + atom counter + srv.close()
+            let fname = *rng.pick(&[
+                "run_echo_probe",
+                "serve_query_once",
+                "test_ephemeral_api",
+                "live_query_check",
+                "ping_local_server",
+            ]);
+            let route = *rng.pick(&["/greet", "/lookup", "/search", "/echo", "/info"]);
+            let qkey = *rng.pick(&["who", "item", "tag", "key", "code"]);
+            let prefix = *rng.pick(&["ok", "hi", "res", "got", "val"]);
+            let v1 = format!(
+                "{}+{}",
+                rng.pick(&["Alice", "Bob", "Cara", "Dan", "Eva", "Finn"]),
+                rng.range(1, 99)
+            );
+            let v1_dec = v1.replace('+', " ");
+            let v2 = format!(
+                "{}%2F{}",
+                rng.pick(&["west", "east", "core", "edge", "prod"]),
+                rng.range(10, 99)
+            );
+            let v2_dec = v2.replace("%2F", "/");
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} prefix` that creates `hits = atom.new 0`, registers a GET route `\"{route}\"` via `http.get` returning `http.send 200 \"${{prefix}}:${{req.query_params[\"{qkey}\"]}}:${{n}}\"` where `n = atom.swap hits fn c -> c + 1`, starts a non-blocking server on an ephemeral port via `srv = http.start \"127.0.0.1\" 0`, fetches `\"${{srv.url}}{route}?{qkey}={v1}\"` and `\"${{srv.url}}{route}?{qkey}={v2}\"`, shuts down the server via `srv.close()`, and returns `\"${{r1.json}}|${{r2.json}}|${{atom.get hits}}\"`."
+            );
+            let dsl = format!(
+                "fn {fname} prefix\n\
+                 \x20\x20hits = atom.new 0\n\
+                 \x20\x20h = fn req ->\n\
+                 \x20\x20\x20\x20n = atom.swap hits fn c -> c + 1\n\
+                 \x20\x20\x20\x20http.send 200 \"${{prefix}}:${{req.query_params[\"{qkey}\"]}}:$n\"\n\
+                 \x20\x20http.get \"{route}\" h\n\
+                 \x20\x20srv = http.start \"127.0.0.1\" 0\n\
+                 \x20\x20r1 = http.fetch \"${{srv.url}}{route}?{qkey}={v1}\"\n\
+                 \x20\x20r2 = http.fetch \"${{srv.url}}{route}?{qkey}={v2}\"\n\
+                 \x20\x20srv.close()\n\
+                 \x20\x20\"${{r1.json}}|${{r2.json}}|${{atom.get hits}}\"\n"
+            );
+            let driver = format!("out ({fname} \"{prefix}\")\n");
+            Sample {
+                category: "http_server_query_lifecycle",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{prefix}:{v1_dec}:1|{prefix}:{v2_dec}:2|2")],
+            }
+        }
+        _ => {
+            // Variant 2: Live http.start("127.0.0.1", 0) + POST req.multipart + http.close srv
+            let fname = *rng.pick(&[
+                "upload_roundtrip",
+                "serve_multipart_once",
+                "test_upload_route",
+                "multipart_server_probe",
+                "live_form_upload",
+            ]);
+            let route = *rng.pick(&["/upload", "/ingest", "/submit", "/media"]);
+            let fkey = *rng.pick(&["label", "name", "note", "kind"]);
+            let filek = *rng.pick(&["file", "blob", "data", "img"]);
+            let fval = format!(
+                "{}_{}",
+                rng.pick(&["cover", "thumb", "badge", "icon", "tile"]),
+                rng.range(10, 999)
+            );
+            let file_name = format!(
+                "{}_{}.dat",
+                rng.pick(&["pic", "buf", "chunk", "part"]),
+                rng.range(1, 99)
+            );
+            let file_payload = format!(
+                "BYTES_{}_{}",
+                rng.pick(&["ALPHA", "OMEGA", "ZLIB", "JPEG", "PNG"]),
+                rng.range(100, 999)
+            );
+            let bnd = format!("SrvBnd{}", rng.range(1000, 9999));
+            let prompt = format!(
+                "Write a `.plang` function `fn {fname} bnd` that registers a POST route `\"{route}\"` reading `mp = req.multipart` and returning `http.send 200 \"${{mp.fields[\"{fkey}\"]}}|${{mp.files[\"{filek}\"].filename}}|${{len mp.files[\"{filek}\"].bytes}}\"`, starts a non-blocking server via `srv = http.start \"127.0.0.1\" 0`, posts a `multipart/form-data` body with field `{fkey}=\"{fval}\"` and file `{filek}` (`filename=\"{file_name}\"`, body `\"{file_payload}\"`), closes the server with `http.close srv`, and returns `r.json`."
+            );
+            let dsl = format!(
+                "fn {fname} bnd\n\
+                 \x20\x20h = fn req ->\n\
+                 \x20\x20\x20\x20mp = req.multipart\n\
+                 \x20\x20\x20\x20f = mp.files[\"{filek}\"]\n\
+                 \x20\x20\x20\x20http.send 200 \"${{mp.fields[\"{fkey}\"]}}|${{f.filename}}|${{len f.bytes}}\"\n\
+                 \x20\x20http.post \"{route}\" h\n\
+                 \x20\x20srv = http.start \"127.0.0.1\" 0\n\
+                 \x20\x20body = \"--$bnd\\r\\nContent-Disposition: form-data; name=\\\"{fkey}\\\"\\r\\n\\r\\n{fval}\\r\\n--$bnd\\r\\nContent-Disposition: form-data; name=\\\"{filek}\\\"; filename=\\\"{file_name}\\\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n{file_payload}\\r\\n--$bnd--\\r\\n\"\n\
+                 \x20\x20r = http.fetch \"${{srv.url}}{route}\" {{method: \"POST\" headers: dict{{\"content-type\": \"multipart/form-data; boundary=$bnd\"}} body}}\n\
+                 \x20\x20http.close srv\n\
+                 \x20\x20r.json\n"
+            );
+            let driver = format!("out ({fname} \"{bnd}\")\n");
+            Sample {
+                category: "http_server_query_lifecycle",
+                difficulty: "hard",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![format!("{fval}|{file_name}|{}", file_payload.len())],
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSONL Serialization & Main Driver
 // ---------------------------------------------------------------------------
@@ -5166,7 +5481,7 @@ fn write_ir_jsonl(
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut out_dir = "training/data".to_string();
-    let mut count: usize = 8200;
+    let mut count: usize = 8600;
     let mut seed: u64 = 42;
 
     let mut i = 1;

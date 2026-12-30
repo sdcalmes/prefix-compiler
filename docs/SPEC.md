@@ -32,20 +32,21 @@ Integers in `0..=999` encode as a single `SmallInt` token. Negative integers, in
 - `<NUM> <EXP_POS|EXP_NEG> ...` — scientific-notation floats
 
 ### Table-Overflow Escape (`<EXT>`, Vocab ID `4111`)
-`VOCAB_SIZE = 4,120` and the 520-byte `VocabMask` remain fixed even for programs exceeding the v0.1 direct table ranges (`1,024` user functions, `1,024` strings, `512` keys, `240` user types). IDs inside the direct ranges always emit their single-token fast path; IDs beyond the direct range emit a fixed 4-token `<EXT>` sequence:
+`VOCAB_SIZE = 4,120` and the 520-byte `VocabMask` remain fixed even for programs exceeding the v0.1 direct table ranges (`1,024` user functions, `1,024` strings, `512` keys, `240` user types, `32` simultaneous lexical locals). IDs inside the direct ranges always emit their single-token fast path; IDs beyond the direct range emit a fixed 4-token `<EXT>` sequence:
 
 ```text
-<EXT>  <class: SmallInt(0..=3)>  <hi: SmallInt(0..=65)>  <lo: SmallInt(0..=999)>
+<EXT>  <class: SmallInt(0..=4)>  <hi: SmallInt(0..=65)>  <lo: SmallInt(0..=999)>
 ```
 
-| `class` | Sidecar Table | Direct Single-Token Range | `<EXT>` Overflow Range | Resolved ID |
+| `class` | Table / Slot | Direct Single-Token Range | `<EXT>` Overflow Range | Resolved ID |
 |---|---|---|---|---|
 | `0` | User function (`#fn`) | `#128`–`#1151` (`1,024` entries) | `#1152`–`#65535` | `hi * 1000 + lo` |
 | `1` | String literal (`S:id`) | `S:0`–`S:1023` (`1,024` entries) | `S:1024`–`S:65535` | `hi * 1000 + lo` |
 | `2` | Field key (`K:id`) | `K:0`–`K:511` (`512` entries) | `K:512`–`K:65535` | `hi * 1000 + lo` |
 | `3` | Type schema (`T:id`) | `T:16`–`T:255` (`240` user entries) | `T:256`–`T:65535` | `hi * 1000 + lo` |
+| `4` | De Bruijn local (`@d`) | `@0`–`@31` (`32` live slots) | `@32`–`@255` (`MAX_EXT_LOCALS = 255`) | `hi * 1000 + lo` |
 
-`PrefixDecoder` enforces exact sidecar table bounds during constrained decoding: `<EXT>` is only permitted in a slot when that slot's table overflows its direct range, and `<class>`, `<hi>`, and `<lo>` are masked so only strictly in-bounds overflow IDs can be sampled.
+`PrefixDecoder` enforces exact sidecar table and lexical local-depth bounds during constrained decoding: `<EXT>` is only permitted in a slot when that slot overflows its direct range (e.g., `local_depth > 32` for `class = 4`), and `<class>`, `<hi>`, and `<lo>` are masked so only strictly in-bounds overflow IDs can be sampled. In addition, the compiler closes dead-local prefixes inside `<SEQ>` blocks once a local is never referenced again, reusing `@0`–`@31` slots with zero `<EXT>` tokens for sequential multi-phase functions.
 
 ---
 
@@ -173,7 +174,7 @@ The English DSL uses **2-space indentation** for blocks (no braces or semicolons
     ```
 - **Declarative HTTP routes:**
   - `get "/items/:id:int" req`, `post "/items" {name: str} req`, `put`, `patch`, `del` lower into `#49`–`#52` / `#57` calls carrying a hoisted `T:id` validator schema that automatically returns `400` (invalid path param) or `422` (missing/mismatched JSON field) before entering the handler closure.
-  - Request bodies are auto-parsed into `req.json` only when `Content-Type` is `application/json` (or `*+json`) or when the matched route declares a typed JSON body schema; all other content types (`text/plain`, `image/*`, `multipart/form-data`, etc.) leave `req.json == none` with raw `req.body` and `req.bytes` intact.
+  - Request bodies are auto-parsed into `req.json` only when `Content-Type` is `application/json` (or `*+json`) or when the matched route declares a typed JSON body schema; `multipart/form-data` bodies are auto-parsed into `req.multipart` (`{parts, fields, files}`); query strings are pre-parsed into `req.query_params` (`dict<str, str>`); raw `req.body` and `req.bytes` are always preserved intact.
 - **Literals, discard binders, shorthand records & compound assignments:**
   - Numeric literals support hex (`0xFF`), binary (`0b1010_0101`), and `_` digit separators (`1_000_000`, `1_000.25`) — lowering to the exact same `SmallInt` / `<NUM>` IR tokens.
   - Bare `_` is accepted as a discard binder in `for _ in 0..n`, `_ = expr`, `catch _`, and function/closure parameters without triggering unused-variable warnings.

@@ -468,10 +468,13 @@ impl SharedAtom {
 
 type ParallelTask = Box<dyn FnOnce(&mut Rt) -> Res + Send>;
 type ParallelFactory = Box<dyn Fn(&Rt) -> Option<ParallelTask>>;
+type ParallelWorkerInit = Box<dyn Fn(&mut Rt) -> Val + Send + Sync>;
+type ParallelCallFactory = Box<dyn Fn(&Rt, bool) -> Option<ParallelWorkerInit>>;
 
 struct AotClosure {
     call: Box<dyn Fn(&mut Rt, &[Val]) -> Res>,
     parallel: Option<ParallelFactory>,
+    parallel_call: Option<ParallelCallFactory>,
 }
 
 #[derive(Clone)]
@@ -932,6 +935,8 @@ struct Rt {
     pending_http_query: Option<String>,
     const_cache: Vec<Option<Val>>,
     const_initializing: Vec<bool>,
+    send_alias_map: RefCell<Option<HashMap<usize, usize>>>,
+    recv_alias_map: Option<HashMap<usize, Val>>,
 }
 
 impl Rt {
@@ -973,6 +978,8 @@ impl Rt {
             pending_http_query: None,
             const_cache: Vec::new(),
             const_initializing: Vec::new(),
+            send_alias_map: RefCell::new(None),
+            recv_alias_map: None,
         }
     }
 
@@ -1029,6 +1036,8 @@ impl Rt {
             pending_http_query: None,
             const_cache: vec![None; num_consts],
             const_initializing: vec![false; num_consts],
+            send_alias_map: RefCell::new(None),
+            recv_alias_map: None,
         };
         for (i, opt) in cfg.const_cache.into_iter().enumerate() {
             if let Some(sv) = opt {
@@ -1146,6 +1155,74 @@ impl Rt {
         ])))
     }
 
+    fn build_multipart_value(&mut self, parts: Vec<codec_native::MultipartPart>) -> Val {
+        let k_parts = self.intern_key("parts");
+        let k_fields = self.intern_key("fields");
+        let k_files = self.intern_key("files");
+        let k_name = self.intern_key("name");
+        let k_filename = self.intern_key("filename");
+        let k_content_type = self.intern_key("content_type");
+        let k_headers = self.intern_key("headers");
+        let k_bytes = self.intern_key("bytes");
+        let k_text = self.intern_key("text");
+
+        let mut parts_list = Vec::with_capacity(parts.len());
+        let mut fields_dict = OrderedDict::new();
+        let mut files_dict = OrderedDict::new();
+
+        for part in parts {
+            let mut hdr_dict = OrderedDict::with_capacity(part.headers.len());
+            for (hk, hv) in part.headers {
+                hdr_dict.set(Val::Str(Rc::from(hk)), Val::Str(Rc::from(hv)));
+            }
+            let text_opt = std::str::from_utf8(&part.bytes).ok().map(String::from);
+            let is_file = part.filename.is_some();
+            let part_name_for_map = part.name.clone();
+            if !is_file && !part.name.is_empty() {
+                let field_val = text_opt
+                    .clone()
+                    .unwrap_or_else(|| String::from_utf8_lossy(&part.bytes).into_owned());
+                fields_dict.set(
+                    Val::Str(Rc::from(part.name.clone())),
+                    Val::Str(Rc::from(field_val)),
+                );
+            }
+            let part_rec = Val::Rec(Rc::new(RefCell::new(vec![
+                (k_name, Val::Str(Rc::from(part.name))),
+                (
+                    k_filename,
+                    part.filename
+                        .map(|f| Val::Str(Rc::from(f)))
+                        .unwrap_or(Val::None),
+                ),
+                (
+                    k_content_type,
+                    part.content_type
+                        .map(|c| Val::Str(Rc::from(c)))
+                        .unwrap_or(Val::None),
+                ),
+                (k_headers, Val::Dict(Rc::new(RefCell::new(hdr_dict)))),
+                (k_bytes, Val::Bytes(Rc::new(RefCell::new(part.bytes)))),
+                (
+                    k_text,
+                    text_opt
+                        .map(|t| Val::Str(Rc::from(t)))
+                        .unwrap_or(Val::None),
+                ),
+            ])));
+            if is_file && !part_name_for_map.is_empty() {
+                files_dict.set(Val::Str(Rc::from(part_name_for_map)), part_rec.clone());
+            }
+            parts_list.push(part_rec);
+        }
+
+        Val::Rec(Rc::new(RefCell::new(vec![
+            (k_parts, Val::List(Rc::new(RefCell::new(parts_list)))),
+            (k_fields, Val::Dict(Rc::new(RefCell::new(fields_dict)))),
+            (k_files, Val::Dict(Rc::new(RefCell::new(files_dict)))),
+        ])))
+    }
+
     fn dispatch_http(&mut self, method: &str, req_path: &str, json_body: Option<Val>) -> Val {
         let raw_bytes_val = self.pending_http_bytes.take().unwrap_or_default();
         let raw_body_str = String::from_utf8_lossy(&raw_bytes_val).into_owned();
@@ -1153,9 +1230,28 @@ impl Rt {
         let raw_query = self.pending_http_query.take().unwrap_or_default();
 
         let mut hdr_dict = OrderedDict::with_capacity(raw_headers.len());
+        let mut ct_header: Option<String> = None;
         for (k, v) in raw_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                ct_header = Some(v.clone());
+            }
             hdr_dict.set(Val::Str(Rc::from(k)), Val::Str(Rc::from(v)));
         }
+
+        let qp_pairs = codec_native::parse_query_pairs(&raw_query);
+        let mut qp_dict = OrderedDict::with_capacity(qp_pairs.len());
+        for (k, v) in qp_pairs {
+            qp_dict.set(Val::Str(Rc::from(k)), Val::Str(Rc::from(v)));
+        }
+
+        let multipart_val = if let Some(ct) = ct_header.as_deref()
+            && ct.to_ascii_lowercase().starts_with("multipart/form-data")
+            && let Ok(parts) = codec_native::parse_multipart(ct, &raw_bytes_val)
+        {
+            self.build_multipart_value(parts)
+        } else {
+            Val::None
+        };
 
         let k_params = self.intern_key("params");
         let k_json = self.intern_key("json");
@@ -1165,6 +1261,8 @@ impl Rt {
         let k_method = self.intern_key("method");
         let k_headers = self.intern_key("headers");
         let k_query = self.intern_key("query");
+        let k_query_params = self.intern_key("query_params");
+        let k_multipart = self.intern_key("multipart");
 
         let req = Val::Rec(Rc::new(RefCell::new(vec![
             (k_params, Val::Rec(Rc::new(RefCell::new(Vec::new())))),
@@ -1175,6 +1273,8 @@ impl Rt {
             (k_method, Val::Str(Rc::from(method.to_ascii_uppercase()))),
             (k_headers, Val::Dict(Rc::new(RefCell::new(hdr_dict)))),
             (k_query, Val::Str(Rc::from(raw_query))),
+            (k_query_params, Val::Dict(Rc::new(RefCell::new(qp_dict)))),
+            (k_multipart, multipart_val),
         ])));
 
         let mws = self.middlewares.clone();
@@ -1186,6 +1286,7 @@ impl Rt {
                 rt.dispatch_http_route(&method_owned, &path_owned, json_body.clone(), r)
             }),
             parallel: None,
+            parallel_call: None,
         }));
         for mw in mws.into_iter().rev() {
             let next_val = chain;
@@ -1195,6 +1296,7 @@ impl Rt {
                     rt.call_val(&mw, &[r, next_val.clone()])
                 }),
                 parallel: None,
+                parallel_call: None,
             }));
         }
         match self.call_val(&chain, &[req]) {
@@ -1412,6 +1514,89 @@ impl Rt {
         )
     }
 
+    fn handle_http_job(&mut self, job: HttpJob) {
+        let mut parse_err: Option<String> = None;
+        let should_parse_json = is_json_content_type(job.content_type.as_deref())
+            || self.matched_route_expects_json_body(&job.method, &job.path);
+        let json_body = match job.raw_bytes {
+            Some(ref raw) if !raw.is_empty() && should_parse_json => match std::str::from_utf8(raw)
+            {
+                Ok(s) if !s.trim().is_empty() => match parse_json(s, self) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        parse_err = Some(format!("invalid JSON body: {e}"));
+                        None
+                    }
+                },
+                Ok(_) => None,
+                Err(_) => {
+                    parse_err = Some("invalid JSON body: invalid UTF-8".to_string());
+                    None
+                }
+            },
+            _ => None,
+        };
+        self.pending_http_bytes = job.raw_bytes;
+        self.pending_http_headers = Some(job.headers);
+        self.pending_http_query = Some(job.query);
+        let response_val = if let Some(err_msg) = parse_err {
+            self.pending_http_bytes = None;
+            self.pending_http_headers = None;
+            self.pending_http_query = None;
+            self.make_http_err(400, &err_msg)
+        } else {
+            self.dispatch_http(&job.method, &job.path, json_body)
+        };
+        let resp = self.format_http_response(&response_val);
+        let _ = job.reply.send(resp);
+    }
+
+    fn snapshot_http_handlers(
+        &self,
+        strict_shared: bool,
+    ) -> Option<(Vec<SendRouteSpec>, Vec<Arc<ParallelWorkerInit>>)> {
+        if !strict_shared {
+            *self.send_alias_map.borrow_mut() = Some(HashMap::new());
+        }
+        let res = (|| {
+            let make_init = |v: &Val| -> Option<Arc<ParallelWorkerInit>> {
+                match v {
+                    Val::FnRef(id) => {
+                        let fid = *id;
+                        Some(Arc::new(
+                            Box::new(move |_rt: &mut Rt| Val::FnRef(fid)) as ParallelWorkerInit
+                        ))
+                    }
+                    Val::Closure(cl) => cl
+                        .parallel_call
+                        .as_ref()
+                        .and_then(|f| f(self, strict_shared))
+                        .map(Arc::new),
+                    _ => None,
+                }
+            };
+            let mut s_routes = Vec::with_capacity(self.routes.len());
+            for r in &self.routes {
+                let init = make_init(&r.handler)?;
+                s_routes.push(SendRouteSpec {
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                    schema_type: r.schema_type,
+                    handler: init,
+                });
+            }
+            let mut s_mws = Vec::with_capacity(self.middlewares.len());
+            for mw in &self.middlewares {
+                s_mws.push(make_init(mw)?);
+            }
+            Some((s_routes, s_mws))
+        })();
+        if !strict_shared {
+            *self.send_alias_map.borrow_mut() = None;
+        }
+        res
+    }
+
     fn serve_http(&mut self, host: &str, port: u16) -> Result<(), String> {
         let addr = format!("{host}:{port}");
         let listener =
@@ -1459,50 +1644,278 @@ impl Rt {
         }
         drop(job_tx);
 
-        for job in job_rx {
-            let mut parse_err: Option<String> = None;
-            let should_parse_json = is_json_content_type(job.content_type.as_deref())
-                || self.matched_route_expects_json_body(&job.method, &job.path);
-            let json_body = match job.raw_bytes {
-                Some(ref raw) if !raw.is_empty() && should_parse_json => match std::str::from_utf8(raw)
-                {
-                    Ok(s) if !s.trim().is_empty() => match parse_json(s, self) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            parse_err = Some(format!("invalid JSON body: {e}"));
-                            None
-                        }
-                    },
-                    Ok(_) => None,
-                    Err(_) => {
-                        parse_err = Some("invalid JSON body: invalid UTF-8".to_string());
-                        None
+        if let Some((s_routes, s_mws)) = self.snapshot_http_handlers(true) {
+            let pool_threads = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 16);
+            let shared_rx = Arc::new(Mutex::new(job_rx));
+            let base_cfg = self.worker_cfg();
+            let routes_arc = Arc::new(s_routes);
+            let mws_arc = Arc::new(s_mws);
+            let mut handler_workers = Vec::with_capacity(pool_threads);
+            for _ in 0..pool_threads {
+                let rx = Arc::clone(&shared_rx);
+                let cfg = base_cfg.clone();
+                let sd = Arc::clone(&shutdown);
+                let r_snap = Arc::clone(&routes_arc);
+                let mw_snap = Arc::clone(&mws_arc);
+                handler_workers.push(thread::spawn(move || {
+                    let mut worker = Rt::from_worker_cfg(cfg, Arc::clone(&sd));
+                    worker.routes = r_snap
+                        .iter()
+                        .map(|sr| Route {
+                            method: sr.method.clone(),
+                            path: sr.path.clone(),
+                            schema_type: sr.schema_type,
+                            handler: (sr.handler)(&mut worker),
+                        })
+                        .collect();
+                    worker.middlewares = mw_snap
+                        .iter()
+                        .map(|mw| (mw)(&mut worker))
+                        .collect();
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap();
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        };
+                        worker.handle_http_job(job);
                     }
-                },
-                _ => None,
-            };
-            self.pending_http_bytes = job.raw_bytes;
-            self.pending_http_headers = Some(job.headers);
-            self.pending_http_query = Some(job.query);
-            let response_val = if let Some(err_msg) = parse_err {
-                self.pending_http_bytes = None;
-                self.pending_http_headers = None;
-                self.pending_http_query = None;
-                self.make_http_err(400, &err_msg)
-            } else {
-                self.dispatch_http(&job.method, &job.path, json_body)
-            };
-            let resp = self.format_http_response(&response_val);
-            let _ = job.reply.send(resp);
+                }));
+            }
+            for hw in handler_workers {
+                let _ = hw.join();
+            }
+        } else {
+            for job in job_rx {
+                self.handle_http_job(job);
+            }
         }
 
         shutdown.store(true, Ordering::Release);
-        let _ = TcpStream::connect(local_addr);
+        let wake_addr = wake_socket_addr(local_addr);
+        let _ = TcpStream::connect(wake_addr);
         for w in workers {
             let _ = w.join();
         }
         Ok(())
     }
+
+    fn start_http_server(&mut self, host: &str, port: u16) -> Result<Val, String> {
+        let addr = format!("{host}:{port}");
+        let listener =
+            TcpListener::bind(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let actual_port = local_addr.port();
+
+        let (s_routes, s_mws, handler_count) =
+            if let Some((sr, sm)) = self.snapshot_http_handlers(true) {
+                let n = thread::available_parallelism()
+                    .map(|c| c.get())
+                    .unwrap_or(4)
+                    .clamp(2, 16);
+                (sr, sm, n)
+            } else if let Some((sr, sm)) = self.snapshot_http_handlers(false) {
+                (sr, sm, 1usize)
+            } else {
+                return Err(
+                    "http.start: route/middleware captures non-sendable mutable variable; use atom.new for shared state"
+                        .to_string(),
+                );
+            };
+
+        let io_workers = thread::available_parallelism()
+            .map(|n| n.get() * 2)
+            .unwrap_or(8)
+            .clamp(4, 32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shared_listener = Arc::new(Mutex::new(listener));
+        let (job_tx, job_rx) = mpsc::channel::<HttpJob>();
+
+        let mut threads = Vec::with_capacity(io_workers + handler_count);
+        for _ in 0..io_workers {
+            let lst = Arc::clone(&shared_listener);
+            let sd = Arc::clone(&shutdown);
+            let tx = job_tx.clone();
+            threads.push(thread::spawn(move || {
+                let mut read_buf = Vec::<u8>::with_capacity(4096);
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<HttpReply>(1);
+                loop {
+                    let stream = {
+                        let guard = lst.lock().unwrap();
+                        if sd.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match guard.accept() {
+                            Ok((s, _)) => s,
+                            Err(_) => {
+                                if sd.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    if sd.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    serve_io_connection(stream, &tx, &reply_tx, &reply_rx, &mut read_buf, &sd);
+                }
+            }));
+        }
+        drop(job_tx);
+
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+        let base_cfg = self.worker_cfg();
+        let routes_arc = Arc::new(s_routes);
+        let mws_arc = Arc::new(s_mws);
+        for _ in 0..handler_count {
+            let rx = Arc::clone(&shared_rx);
+            let cfg = base_cfg.clone();
+            let sd = Arc::clone(&shutdown);
+            let r_snap = Arc::clone(&routes_arc);
+            let mw_snap = Arc::clone(&mws_arc);
+            threads.push(thread::spawn(move || {
+                let mut worker = Rt::from_worker_cfg(cfg, Arc::clone(&sd));
+                worker.recv_alias_map = Some(HashMap::new());
+                worker.routes = r_snap
+                    .iter()
+                    .map(|sr| Route {
+                        method: sr.method.clone(),
+                        path: sr.path.clone(),
+                        schema_type: sr.schema_type,
+                        handler: (sr.handler)(&mut worker),
+                    })
+                    .collect();
+                worker.middlewares = mw_snap
+                    .iter()
+                    .map(|mw| (mw)(&mut worker))
+                    .collect();
+                worker.recv_alias_map = None;
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap();
+                        match guard.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
+                    worker.handle_http_job(job);
+                }
+            }));
+        }
+
+        let srv = SharedHttpServer::new(local_addr, shutdown, threads);
+        let srv_close = srv.clone();
+        let close_closure = Val::Closure(Rc::new(AotClosure {
+            call: Box::new(move |_rt: &mut Rt, args: &[Val]| -> Res {
+                if !args.is_empty() {
+                    return Err(Sig::Err(format!(
+                        "http server `close` expects 0 args, got {}",
+                        args.len()
+                    )));
+                }
+                srv_close.close();
+                Ok(Val::None)
+            }),
+            parallel: None,
+            parallel_call: None,
+        }));
+        let k_host = self.intern_key("host");
+        let k_port = self.intern_key("port");
+        let k_url = self.intern_key("url");
+        let k_close = self.intern_key("close");
+        let url_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+        Ok(Val::Rec(Rc::new(RefCell::new(vec![
+            (k_host, Val::Str(Rc::from(host))),
+            (k_port, Val::Int(actual_port as i64)),
+            (k_url, Val::Str(Rc::from(format!("http://{url_host}:{actual_port}")))),
+            (k_close, close_closure),
+        ]))))
+    }
+}
+
+fn wake_socket_addr(local_addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    if local_addr.ip().is_unspecified() {
+        if local_addr.is_ipv6() {
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], local_addr.port()))
+        } else {
+            std::net::SocketAddr::from(([127, 0, 0, 1], local_addr.port()))
+        }
+    } else {
+        local_addr
+    }
+}
+
+#[derive(Clone)]
+struct SharedHttpServer {
+    inner: Arc<HttpServerInner>,
+}
+
+struct HttpServerInner {
+    local_addr: std::net::SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    closed: AtomicBool,
+}
+
+impl SharedHttpServer {
+    fn new(
+        local_addr: std::net::SocketAddr,
+        shutdown: Arc<AtomicBool>,
+        threads: Vec<thread::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(HttpServerInner {
+                local_addr,
+                shutdown,
+                threads: Mutex::new(threads),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn close(&self) {
+        self.inner.close_inner();
+    }
+}
+
+impl HttpServerInner {
+    fn close_inner(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(wake_socket_addr(self.local_addr));
+        let handles: Vec<_> = {
+            let mut guard = self.threads.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        let cur = thread::current().id();
+        for h in handles {
+            if h.thread().id() != cur {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for HttpServerInner {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
+}
+
+struct SendRouteSpec {
+    method: String,
+    path: String,
+    schema_type: Option<u16>,
+    handler: Arc<ParallelWorkerInit>,
 }
 
 type HttpReply = (i64, &'static str, Vec<(String, String)>, Vec<u8>);
@@ -2158,6 +2571,447 @@ fn rt_get_k_i(rt: &mut Rt, obj: &Val, kid: u16, idx: &Val) -> Res {
             }
         }
         _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
+    }
+}
+
+#[inline(always)]
+fn rt_idiv_i64(a: i64, b: i64) -> Result<i64, Sig> {
+    if b == 0 {
+        Err(Sig::Throw(Val::Str(Rc::from("integer division by zero"))))
+    } else {
+        Ok(a / b)
+    }
+}
+
+#[inline(always)]
+fn rt_mod_i64(a: i64, b: i64) -> Result<i64, Sig> {
+    if b == 0 {
+        Err(Sig::Throw(Val::Str(Rc::from("modulo by zero"))))
+    } else {
+        Ok(a % b)
+    }
+}
+
+#[inline(always)]
+fn rt_div_f64(a: f64, b: f64) -> Result<f64, Sig> {
+    if b == 0.0 {
+        Err(Sig::Throw(Val::Str(Rc::from("division by zero"))))
+    } else {
+        Ok(a / b)
+    }
+}
+
+#[inline(always)]
+fn rt_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+fn rt_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+fn rt_opt_i64_to_val(v: Option<i64>) -> Val {
+    match v {
+        Some(i) => Val::Int(i),
+        None => Val::None,
+    }
+}
+
+#[inline(always)]
+fn rt_opt_i64_unwrap(v: Option<i64>) -> Result<i64, Sig> {
+    v.ok_or_else(|| Sig::Err("expected integer operand".to_string()))
+}
+
+#[inline]
+fn rt_sub_assign_k(obj: &Val, kid: u16, rhs: &Val) -> Result<(), Sig> {
+    match obj {
+        Val::Rec(r) => {
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                match (&*slot, rhs) {
+                    (Val::Int(x), Val::Int(y)) => {
+                        *slot = Val::Int(x.wrapping_sub(*y));
+                        Ok(())
+                    }
+                    (Val::Float(x), Val::Float(y)) => {
+                        *slot = Val::Float(x - y);
+                        Ok(())
+                    }
+                    (Val::Int(x), Val::Float(y)) => {
+                        *slot = Val::Float(*x as f64 - y);
+                        Ok(())
+                    }
+                    (Val::Float(x), Val::Int(y)) => {
+                        *slot = Val::Float(x - *y as f64);
+                        Ok(())
+                    }
+                    _ => Err(Sig::Err("arithmetic operators require numeric operands".to_string())),
+                }
+            } else {
+                Err(Sig::Err("arithmetic operators require numeric operands".to_string()))
+            }
+        }
+        _ => Err(Sig::Err("<SET_K> target must be a record".to_string())),
+    }
+}
+
+#[inline]
+fn rt_get_k_i64(obj: &Val, kid: u16) -> Result<i64, Sig> {
+    match obj {
+        Val::Rec(r) => {
+            let fields = r.borrow();
+            match fields.iter().find(|(k, _)| *k == kid).map(|(_, v)| v) {
+                Some(Val::Int(i)) => Ok(*i),
+                _ => Err(Sig::Err("expected integer operand".to_string())),
+            }
+        }
+        _ => {
+            let v = rt_get_k(obj, kid)?;
+            as_i64(&v)
+        }
+    }
+}
+
+#[inline]
+fn rt_get_i_i64(col: &Val, i: i64) -> Result<i64, Sig> {
+    match col {
+        Val::Bytes(b) => {
+            let items = b.borrow();
+            resolve_index(i, items.len())
+                .map(|ui| items[ui] as i64)
+                .ok_or_else(|| Sig::Err("expected integer operand".to_string()))
+        }
+        Val::List(l) => {
+            let items = l.borrow();
+            match resolve_index(i, items.len()).and_then(|ui| items.get(ui)) {
+                Some(Val::Int(v)) => Ok(*v),
+                _ => Err(Sig::Err("expected integer operand".to_string())),
+            }
+        }
+        Val::Dict(d) => match d.borrow().get(&Val::Int(i)) {
+            Some(Val::Int(v)) => Ok(*v),
+            _ => Err(Sig::Err("expected integer operand".to_string())),
+        },
+        _ => Err(Sig::Err("expected integer operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_get_k_i_i64(obj: &Val, kid: u16, i: i64) -> Result<i64, Sig> {
+    match obj {
+        Val::Rec(r) => {
+            let fields = r.borrow();
+            if let Some((_, inner)) = fields.iter().find(|(k, _)| *k == kid) {
+                rt_get_i_i64(inner, i)
+            } else {
+                Err(Sig::Err("expected integer operand".to_string()))
+            }
+        }
+        _ => Err(Sig::Err("<GET_K> requires record operand".to_string())),
+    }
+}
+
+#[inline]
+fn rt_set_i_i64(col: &Val, i: i64, v: i64) -> Result<(), Sig> {
+    match col {
+        Val::Bytes(b) => {
+            if (v as u64) > 255 {
+                return Err(Sig::Err(format!("byte value {v} out of range 0..=255")));
+            }
+            let mut items = b.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("bytes index {i} out of bounds")));
+            };
+            items[ui] = v as u8;
+            Ok(())
+        }
+        Val::List(l) => {
+            let mut items = l.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("list index {i} out of bounds")));
+            };
+            items[ui] = Val::Int(v);
+            Ok(())
+        }
+        Val::Dict(d) => {
+            d.borrow_mut().set(Val::Int(i), Val::Int(v));
+            Ok(())
+        }
+        _ => Err(Sig::Err(
+            "<SET_I> target must be list[int], bytes[int], dict[key], or rec[str]".to_string(),
+        )),
+    }
+}
+
+#[inline]
+fn rt_set_i_stmt(rt: &mut Rt, col: &Val, idx: Val, val: Val) -> Result<(), Sig> {
+    match (col, idx) {
+        (Val::List(l), Val::Int(i)) => {
+            let mut items = l.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("list index {i} out of bounds")));
+            };
+            items[ui] = val;
+            Ok(())
+        }
+        (Val::Bytes(b), Val::Int(i)) => {
+            let byte = as_byte(&val)?;
+            let mut items = b.borrow_mut();
+            let Some(ui) = resolve_index(i, items.len()) else {
+                return Err(Sig::Err(format!("bytes index {i} out of bounds")));
+            };
+            items[ui] = byte;
+            Ok(())
+        }
+        (Val::Dict(d), key) => {
+            if matches!(&key, Val::Str(_) | Val::Int(_)) {
+                d.borrow_mut().set(key, val);
+            } else {
+                let existing = d.borrow().find_non_primitive_index(&key);
+                d.borrow_mut().set_non_primitive_at(existing, key, val);
+            }
+            Ok(())
+        }
+        (Val::Rec(r), Val::Str(key)) => {
+            let kid = rt.intern_key(&key);
+            let mut fields = r.borrow_mut();
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| *k == kid) {
+                *slot = val;
+            } else {
+                fields.push((kid, val));
+            }
+            Ok(())
+        }
+        _ => Err(Sig::Err(
+            "<SET_I> target must be list[int], bytes[int], dict[key], or rec[str]".to_string(),
+        )),
+    }
+}
+
+enum HoistRoGuard<'a> {
+    Bytes(std::cell::Ref<'a, Vec<u8>>),
+    Ints(std::cell::Ref<'a, Vec<Val>>),
+}
+
+impl<'a> HoistRoGuard<'a> {
+    #[inline(always)]
+    fn get_opt_i64(&self, i: i64) -> Option<i64> {
+        match self {
+            HoistRoGuard::Bytes(b) => {
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = b.len() as i64 + i;
+                    if n < 0 {
+                        return None;
+                    }
+                    n as usize
+                };
+                b.get(idx).map(|&x| x as i64)
+            }
+            HoistRoGuard::Ints(l) => {
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = l.len() as i64 + i;
+                    if n < 0 {
+                        return None;
+                    }
+                    n as usize
+                };
+                match l.get(idx) {
+                    Some(Val::Int(v)) => Some(*v),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_i64(&self, i: i64) -> Result<i64, Sig> {
+        self.get_opt_i64(i)
+            .ok_or_else(|| Sig::Err("expected integer operand".to_string()))
+    }
+
+    #[inline(always)]
+    fn get_val(&self, i: i64) -> Val {
+        match self.get_opt_i64(i) {
+            Some(v) => Val::Int(v),
+            None => Val::None,
+        }
+    }
+
+    #[inline(always)]
+    fn len_i64(&self) -> i64 {
+        match self {
+            HoistRoGuard::Bytes(b) => b.len() as i64,
+            HoistRoGuard::Ints(l) => l.len() as i64,
+        }
+    }
+}
+
+enum HoistRwGuard<'a> {
+    Bytes(std::cell::RefMut<'a, Vec<u8>>),
+    Ints(std::cell::RefMut<'a, Vec<Val>>),
+}
+
+impl<'a> HoistRwGuard<'a> {
+    #[inline(always)]
+    fn get_opt_i64(&self, i: i64) -> Option<i64> {
+        match self {
+            HoistRwGuard::Bytes(b) => {
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = b.len() as i64 + i;
+                    if n < 0 {
+                        return None;
+                    }
+                    n as usize
+                };
+                b.get(idx).map(|&x| x as i64)
+            }
+            HoistRwGuard::Ints(l) => {
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = l.len() as i64 + i;
+                    if n < 0 {
+                        return None;
+                    }
+                    n as usize
+                };
+                match l.get(idx) {
+                    Some(Val::Int(v)) => Some(*v),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_i64(&self, i: i64) -> Result<i64, Sig> {
+        self.get_opt_i64(i)
+            .ok_or_else(|| Sig::Err("expected integer operand".to_string()))
+    }
+
+    #[inline(always)]
+    fn get_val(&self, i: i64) -> Val {
+        match self.get_opt_i64(i) {
+            Some(v) => Val::Int(v),
+            None => Val::None,
+        }
+    }
+
+    #[inline(always)]
+    fn set_i64(&mut self, i: i64, v: i64) -> Result<(), Sig> {
+        match self {
+            HoistRwGuard::Bytes(b) => {
+                if (v as u64) > 255 {
+                    return Err(Sig::Err(format!("byte value {v} out of range 0..=255")));
+                }
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = b.len() as i64 + i;
+                    if n < 0 {
+                        return Err(Sig::Err(format!("bytes index {i} out of bounds")));
+                    }
+                    n as usize
+                };
+                if let Some(slot) = b.get_mut(idx) {
+                    *slot = v as u8;
+                    Ok(())
+                } else {
+                    Err(Sig::Err(format!("bytes index {i} out of bounds")))
+                }
+            }
+            HoistRwGuard::Ints(l) => {
+                let idx = if i >= 0 {
+                    i as usize
+                } else {
+                    let n = l.len() as i64 + i;
+                    if n < 0 {
+                        return Err(Sig::Err(format!("list index {i} out of bounds")));
+                    }
+                    n as usize
+                };
+                if let Some(slot) = l.get_mut(idx) {
+                    *slot = Val::Int(v);
+                    Ok(())
+                } else {
+                    Err(Sig::Err(format!("list index {i} out of bounds")))
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn len_i64(&self) -> i64 {
+        match self {
+            HoistRwGuard::Bytes(b) => b.len() as i64,
+            HoistRwGuard::Ints(l) => l.len() as i64,
+        }
+    }
+}
+
+#[inline]
+fn rt_hoist_ro(v: &Val, max_list_scan: usize) -> Option<HoistRoGuard<'_>> {
+    match v {
+        Val::Bytes(b) => b.try_borrow().ok().map(HoistRoGuard::Bytes),
+        Val::List(l) => {
+            let r = l.try_borrow().ok()?;
+            if r.len() <= max_list_scan && r.iter().all(|x| matches!(x, Val::Int(_))) {
+                Some(HoistRoGuard::Ints(r))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn rt_hoist_rw(v: &Val, max_list_scan: usize) -> Option<HoistRwGuard<'_>> {
+    match v {
+        Val::Bytes(b) => b.try_borrow_mut().ok().map(HoistRwGuard::Bytes),
+        Val::List(l) => {
+            let r = l.try_borrow_mut().ok()?;
+            if r.len() <= max_list_scan && r.iter().all(|x| matches!(x, Val::Int(_))) {
+                Some(HoistRwGuard::Ints(r))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn rt_len_i64(col: &Val) -> Result<i64, Sig> {
+    match col {
+        Val::List(l) => Ok(l.borrow().len() as i64),
+        Val::Bytes(b) => Ok(b.borrow().len() as i64),
+        Val::Str(s) => Ok(s.chars().count() as i64),
+        Val::Rec(r) => Ok(r.borrow().len() as i64),
+        Val::Dict(d) => Ok(d.borrow().len() as i64),
+        Val::Set(s) => Ok(s.borrow().len() as i64),
+        Val::Range(a, b) => Ok((*b - *a).max(0)),
+        _ => Err(Sig::Err("<LEN> requires collection or string".to_string())),
     }
 }
 
@@ -4711,6 +5565,8 @@ enum SendVal {
     Range(i64, i64),
     FnRef(u16),
     TypeRef(u16),
+    Shared(usize, Box<SendVal>),
+    Alias(usize),
 }
 
 enum SendSig {
@@ -4722,10 +5578,33 @@ enum SendSig {
 
 fn to_send_val(rt: &Rt, v: &Val) -> Option<SendVal> {
     let mut seen: Vec<usize> = Vec::new();
-    to_send_val_inner(rt, v, &mut seen)
+    to_send_val_inner(rt, v, &mut seen, false)
 }
 
-fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal> {
+fn to_send_val_for_http(rt: &Rt, v: &Val, strict_shared: bool) -> Option<SendVal> {
+    let mut seen: Vec<usize> = Vec::new();
+    to_send_val_inner(rt, v, &mut seen, strict_shared)
+}
+
+fn send_alias_lookup_or_insert(rt: &Rt, ptr: usize) -> (Option<usize>, Option<usize>) {
+    let mut guard = rt.send_alias_map.borrow_mut();
+    let Some(map) = guard.as_mut() else {
+        return (None, None);
+    };
+    if let Some(&id) = map.get(&ptr) {
+        return (Some(id), None);
+    }
+    let id = map.len();
+    map.insert(ptr, id);
+    (None, Some(id))
+}
+
+fn to_send_val_inner(
+    rt: &Rt,
+    v: &Val,
+    seen: &mut Vec<usize>,
+    strict_shared: bool,
+) -> Option<SendVal> {
     if seen.len() >= MAX_STRUCT_DEPTH {
         return None;
     }
@@ -4735,7 +5614,21 @@ fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal>
         Val::Int(i) => SendVal::Int(*i),
         Val::Float(f) => SendVal::Float(*f),
         Val::Str(s) => SendVal::Str(s.to_string()),
-        Val::Bytes(b) => SendVal::Bytes(b.borrow().clone()),
+        Val::Bytes(b) => {
+            if strict_shared {
+                return None;
+            }
+            let ptr = Rc::as_ptr(b) as usize;
+            let (existing, new_id) = send_alias_lookup_or_insert(rt, ptr);
+            if let Some(id) = existing {
+                return Some(SendVal::Alias(id));
+            }
+            let sv = SendVal::Bytes(b.borrow().clone());
+            match new_id {
+                Some(id) => SendVal::Shared(id, Box::new(sv)),
+                None => sv,
+            }
+        }
         Val::Chan(c) => SendVal::Chan(c.clone()),
         Val::Atom(a) => SendVal::Atom(a.clone()),
         Val::TcpStream(s) => SendVal::TcpStream(s.clone()),
@@ -4746,27 +5639,45 @@ fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal>
         Val::FnRef(id) => SendVal::FnRef(*id),
         Val::TypeRef(tid) => SendVal::TypeRef(*tid),
         Val::List(l) => {
+            if strict_shared {
+                return None;
+            }
             let ptr = Rc::as_ptr(l) as usize;
             if seen.contains(&ptr) {
                 return None;
+            }
+            let (existing, new_id) = send_alias_lookup_or_insert(rt, ptr);
+            if let Some(id) = existing {
+                return Some(SendVal::Alias(id));
             }
             seen.push(ptr);
             let items = l.borrow();
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
-                let Some(sv) = to_send_val_inner(rt, item, seen) else {
+                let Some(sv) = to_send_val_inner(rt, item, seen, strict_shared) else {
                     seen.pop();
                     return None;
                 };
                 out.push(sv);
             }
             seen.pop();
-            SendVal::List(out)
+            let sv = SendVal::List(out);
+            match new_id {
+                Some(id) => SendVal::Shared(id, Box::new(sv)),
+                None => sv,
+            }
         }
         Val::Rec(r) => {
+            if strict_shared {
+                return None;
+            }
             let ptr = Rc::as_ptr(r) as usize;
             if seen.contains(&ptr) {
                 return None;
+            }
+            let (existing, new_id) = send_alias_lookup_or_insert(rt, ptr);
+            if let Some(id) = existing {
+                return Some(SendVal::Alias(id));
             }
             seen.push(ptr);
             let fields = r.borrow();
@@ -4777,27 +5688,38 @@ fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal>
                     .get(*kid as usize)
                     .cloned()
                     .unwrap_or_else(|| format!("k{kid}"));
-                let Some(sv) = to_send_val_inner(rt, val, seen) else {
+                let Some(sv) = to_send_val_inner(rt, val, seen, strict_shared) else {
                     seen.pop();
                     return None;
                 };
                 out.push((kname, sv));
             }
             seen.pop();
-            SendVal::Rec(out)
+            let sv = SendVal::Rec(out);
+            match new_id {
+                Some(id) => SendVal::Shared(id, Box::new(sv)),
+                None => sv,
+            }
         }
         Val::Dict(d) => {
+            if strict_shared {
+                return None;
+            }
             let ptr = Rc::as_ptr(d) as usize;
             if seen.contains(&ptr) {
                 return None;
+            }
+            let (existing, new_id) = send_alias_lookup_or_insert(rt, ptr);
+            if let Some(id) = existing {
+                return Some(SendVal::Alias(id));
             }
             seen.push(ptr);
             let borrow = d.borrow();
             let mut out = Vec::with_capacity(borrow.len());
             for (k, val) in borrow.iter() {
                 let (Some(sk), Some(sv)) = (
-                    to_send_val_inner(rt, k, seen),
-                    to_send_val_inner(rt, val, seen),
+                    to_send_val_inner(rt, k, seen, strict_shared),
+                    to_send_val_inner(rt, val, seen, strict_shared),
                 ) else {
                     seen.pop();
                     return None;
@@ -4805,25 +5727,40 @@ fn to_send_val_inner(rt: &Rt, v: &Val, seen: &mut Vec<usize>) -> Option<SendVal>
                 out.push((sk, sv));
             }
             seen.pop();
-            SendVal::Dict(out)
+            let sv = SendVal::Dict(out);
+            match new_id {
+                Some(id) => SendVal::Shared(id, Box::new(sv)),
+                None => sv,
+            }
         }
         Val::Set(s) => {
+            if strict_shared {
+                return None;
+            }
             let ptr = Rc::as_ptr(s) as usize;
             if seen.contains(&ptr) {
                 return None;
+            }
+            let (existing, new_id) = send_alias_lookup_or_insert(rt, ptr);
+            if let Some(id) = existing {
+                return Some(SendVal::Alias(id));
             }
             seen.push(ptr);
             let borrow = s.borrow();
             let mut out = Vec::with_capacity(borrow.len());
             for item in borrow.iter() {
-                let Some(sv) = to_send_val_inner(rt, item, seen) else {
+                let Some(sv) = to_send_val_inner(rt, item, seen, strict_shared) else {
                     seen.pop();
                     return None;
                 };
                 out.push(sv);
             }
             seen.pop();
-            SendVal::Set(out)
+            let sv = SendVal::Set(out);
+            match new_id {
+                Some(id) => SendVal::Shared(id, Box::new(sv)),
+                None => sv,
+            }
         }
         Val::Closure(_) => return None,
     })
@@ -4846,6 +5783,18 @@ fn from_send_val(rt: &mut Rt, sv: SendVal) -> Val {
         SendVal::Range(a, b) => Val::Range(a, b),
         SendVal::FnRef(id) => Val::FnRef(id),
         SendVal::TypeRef(tid) => Val::TypeRef(tid),
+        SendVal::Shared(id, inner) => {
+            let v = from_send_val(rt, *inner);
+            if let Some(map) = rt.recv_alias_map.as_mut() {
+                map.insert(id, v.clone());
+            }
+            v
+        }
+        SendVal::Alias(id) => rt
+            .recv_alias_map
+            .as_ref()
+            .and_then(|map| map.get(&id).cloned())
+            .unwrap_or(Val::None),
         SendVal::List(items) => {
             let out: Vec<Val> = items.into_iter().map(|x| from_send_val(rt, x)).collect();
             Val::List(Rc::new(RefCell::new(out)))
@@ -6349,6 +7298,146 @@ fn rt_ext_intrinsic(rt: &mut Rt, name: &str, args: &[Val]) -> Res {
             let x = as_i64(x_v)?;
             let shift = as_i64(s_v)?;
             return Ok(Val::Int(((x as u64).wrapping_shr(shift as u32)) as i64));
+        }
+        "crypto.crc32" | "crypto.adler32" => {
+            let bytes_vec = match args.first() {
+                Some(Val::Bytes(b)) => b.borrow().clone(),
+                Some(Val::Str(s)) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                        "{name} expects (data: bytes | str)"
+                    )))));
+                }
+            };
+            let sum = if name == "crypto.crc32" {
+                codec_native::crc32(&bytes_vec)
+            } else {
+                codec_native::adler32(&bytes_vec)
+            };
+            return Ok(Val::Int(sum as i64));
+        }
+        "zlib.compress" | "zlib.deflate" | "zlib.gzip" => {
+            let bytes_vec = match args.first() {
+                Some(Val::Bytes(b)) => b.borrow().clone(),
+                Some(Val::Str(s)) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                        "{name} expects (data: bytes | str [, level: int])"
+                    )))));
+                }
+            };
+            let level = match args.get(1) {
+                None | Some(Val::None) => 6u8,
+                Some(v) => {
+                    let lv = as_i64(v)?;
+                    if !(0..=9).contains(&lv) {
+                        return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                            "{name}: compression level must be 0..=9, got {lv}"
+                        )))));
+                    }
+                    lv as u8
+                }
+            };
+            let out = match name {
+                "zlib.compress" => codec_native::zlib_compress(&bytes_vec, level),
+                "zlib.deflate" => codec_native::deflate_raw(&bytes_vec, level),
+                _ => codec_native::gzip_compress(&bytes_vec, level),
+            };
+            return Ok(Val::Bytes(Rc::new(RefCell::new(out))));
+        }
+        "zlib.decompress" | "zlib.inflate" | "zlib.gunzip" => {
+            let bytes_vec = match args.first() {
+                Some(Val::Bytes(b)) => b.borrow().clone(),
+                Some(Val::Str(s)) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(format!(
+                        "{name} expects (data: bytes)"
+                    )))));
+                }
+            };
+            let res = match name {
+                "zlib.decompress" => codec_native::zlib_decompress(&bytes_vec),
+                "zlib.inflate" => codec_native::inflate_raw(&bytes_vec),
+                _ => codec_native::gzip_decompress(&bytes_vec),
+            };
+            return match res {
+                Ok(out) => Ok(Val::Bytes(Rc::new(RefCell::new(out)))),
+                Err(e) => Err(Sig::Throw(Val::Str(Rc::from(format!("{name}: {e}"))))),
+            };
+        }
+        "url.parse_query" => {
+            let qs = match args.first() {
+                Some(Val::Str(s)) => s.to_string(),
+                Some(Val::None) | None => String::new(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "url.parse_query expects (qs: str)",
+                    ))));
+                }
+            };
+            let pairs = codec_native::parse_query_pairs(&qs);
+            let mut d = OrderedDict::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                d.set(Val::Str(Rc::from(k)), Val::Str(Rc::from(v)));
+            }
+            return Ok(Val::Dict(Rc::new(RefCell::new(d))));
+        }
+        "http.parse_multipart" => {
+            let (Some(Val::Str(ct)), Some(body_v)) = (args.first(), args.get(1)) else {
+                return Err(Sig::Throw(Val::Str(Rc::from(
+                    "http.parse_multipart expects (content_type: str, body: bytes | str)",
+                ))));
+            };
+            let ct_s = ct.to_string();
+            let body_bytes = match body_v {
+                Val::Bytes(b) => b.borrow().clone(),
+                Val::Str(s) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "http.parse_multipart expects body to be bytes or str",
+                    ))));
+                }
+            };
+            let parts = codec_native::parse_multipart(&ct_s, &body_bytes)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(format!("http.parse_multipart: {e}")))))?;
+            return Ok(rt.build_multipart_value(parts));
+        }
+        "http.start" => {
+            let (host, port_i) = match args {
+                [Val::Int(p)] => ("127.0.0.1".to_string(), *p),
+                [Val::Str(h), Val::Int(p)] => (h.to_string(), *p),
+                [_, Val::Int(p)] => ("127.0.0.1".to_string(), *p),
+                [_, Val::Str(h), Val::Int(p)] => (h.to_string(), *p),
+                _ => {
+                    return Err(Sig::Throw(Val::Str(Rc::from(
+                        "http.start expects (port) or (host, port)",
+                    ))));
+                }
+            };
+            let port = u16::try_from(port_i).map_err(|_| {
+                Sig::Throw(Val::Str(Rc::from(format!("http.start: invalid port {port_i}"))))
+            })?;
+            return rt
+                .start_http_server(&host, port)
+                .map_err(|e| Sig::Throw(Val::Str(Rc::from(e))));
+        }
+        "http.close" => {
+            if let Some(Val::Rec(r)) = args.first() {
+                let k_close = rt.intern_key("close");
+                let close_fn = r
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| *k == k_close)
+                    .map(|(_, v)| v.clone());
+                if let Some(f) = close_fn {
+                    return rt.call_val(&f, &[]);
+                }
+            } else if let Some(f @ Val::Closure(_)) = args.first() {
+                return rt.call_val(f, &[]);
+            }
+            return Err(Sig::Throw(Val::Str(Rc::from(
+                "http.close expects a server handle returned by http.start",
+            ))));
         }
         _ => {}
     }

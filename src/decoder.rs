@@ -14,16 +14,17 @@ use crate::ir::{CompiledModule, NumFlag, SidecarTables, Token};
 use crate::opcode::Opcode;
 use crate::vocab::{
     BASE_ARITY, BASE_KEY, BASE_LOCAL, BASE_PARAM, BASE_SMALL_INT, BASE_STR, BASE_TYPE,
-    BASE_USER_FN, EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_STR, EXT_CLASS_TYPE, MAX_ARITY, MAX_KEYS,
-    MAX_LOCALS, MAX_STRS, MAX_TYPES, MAX_USER_FNS, MAX_USER_TYPES, META_EXP_NEG, META_EXP_POS,
-    META_EXT, META_FLOAT_NEG, META_FLOAT_POS, META_INT_NEG, META_INT_POS, META_WILDCARD, VocabId,
-    VocabMask,
+    BASE_USER_FN, EXT_CLASS_FN, EXT_CLASS_KEY, EXT_CLASS_LOCAL, EXT_CLASS_STR, EXT_CLASS_TYPE,
+    MAX_ARITY, MAX_EXT_LOCALS, MAX_KEYS, MAX_LOCALS, MAX_STRS, MAX_TYPES, MAX_USER_FNS,
+    MAX_USER_TYPES, META_EXP_NEG, META_EXP_POS, META_EXT, META_FLOAT_NEG, META_FLOAT_POS,
+    META_INT_NEG, META_INT_POS, META_WILDCARD, VocabId, VocabMask,
 };
 
 const EXT_MASK_FN: u8 = 1 << 0;
 const EXT_MASK_STR: u8 = 1 << 1;
 const EXT_MASK_KEY: u8 = 1 << 2;
 const EXT_MASK_TYPE: u8 = 1 << 3;
+const EXT_MASK_LOCAL: u8 = 1 << 4;
 
 /// Table cardinality limits used by the decoder to bound valid sidecar IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,9 @@ impl PrefixDecoder {
         if (allowed_classes & EXT_MASK_TYPE) != 0 && self.bounds.num_user_types > MAX_USER_TYPES {
             m |= EXT_MASK_TYPE;
         }
+        if (allowed_classes & EXT_MASK_LOCAL) != 0 && self.local_depth > MAX_LOCALS {
+            m |= EXT_MASK_LOCAL;
+        }
         m
     }
 
@@ -301,6 +305,9 @@ impl PrefixDecoder {
             }
             StackItem::LocalRef => {
                 mask.allow_range(BASE_LOCAL, self.local_depth.min(MAX_LOCALS) as u16);
+                if self.ext_mask_for(EXT_MASK_LOCAL) != 0 {
+                    mask.allow(VocabId(META_EXT));
+                }
             }
             StackItem::KeyId => {
                 mask.allow_range(BASE_KEY, self.bounds.num_keys.min(MAX_KEYS));
@@ -352,7 +359,7 @@ impl PrefixDecoder {
                         (1u8, MAX_ARITY)
                     }
                     ArityKind::FnParams => {
-                        let room = MAX_LOCALS.saturating_sub(self.local_depth);
+                        let room = MAX_EXT_LOCALS.saturating_sub(self.local_depth);
                         (0u8, room.min(MAX_ARITY))
                     }
                     ArityKind::CallArgs { target_fn } => {
@@ -415,6 +422,9 @@ impl PrefixDecoder {
                 if (classes & EXT_MASK_TYPE) != 0 {
                     mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_TYPE));
                 }
+                if (classes & EXT_MASK_LOCAL) != 0 {
+                    mask.allow(VocabId(BASE_SMALL_INT + EXT_CLASS_LOCAL));
+                }
             }
             StackItem::ExtHi { min_id, max_id, .. } => {
                 let min_hi = min_id / 1000;
@@ -457,7 +467,7 @@ impl PrefixDecoder {
             BASE_TYPE + FIRST_USER_TYPE_ID,
             self.bounds.num_user_types.min(MAX_USER_TYPES),
         );
-        if self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE) != 0 {
+        if self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE | EXT_MASK_LOCAL) != 0 {
             mask.allow(VocabId(META_EXT));
         }
 
@@ -471,7 +481,7 @@ impl PrefixDecoder {
                 Opcode::Ret if !self.in_fn => continue,
                 Opcode::Set if self.local_depth == 0 => continue,
                 Opcode::Let | Opcode::Box | Opcode::For | Opcode::Try
-                    if self.local_depth >= MAX_LOCALS =>
+                    if self.local_depth == MAX_EXT_LOCALS =>
                 {
                     continue;
                 }
@@ -556,7 +566,9 @@ impl PrefixDecoder {
             },
             StackItem::Expr => {
                 if matches!(tok, Token::Ext(_)) {
-                    let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE);
+                    let classes = self.ext_mask_for(
+                        EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE | EXT_MASK_LOCAL,
+                    );
                     self.stack.push(StackItem::ExtClass {
                         classes,
                         target: ExtTarget::None,
@@ -569,7 +581,9 @@ impl PrefixDecoder {
                 if let Token::Fn(fn_id) = tok {
                     self.stamp_ext_fn_target(ExtTarget::CallTarget, fn_id);
                 } else if matches!(tok, Token::Ext(_)) {
-                    let classes = self.ext_mask_for(EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE);
+                    let classes = self.ext_mask_for(
+                        EXT_MASK_FN | EXT_MASK_STR | EXT_MASK_TYPE | EXT_MASK_LOCAL,
+                    );
                     self.stack.push(StackItem::ExtClass {
                         classes,
                         target: ExtTarget::CallTarget,
@@ -621,7 +635,15 @@ impl PrefixDecoder {
                     });
                 }
             }
-            StackItem::LocalRef | StackItem::SmallIntDigit => {}
+            StackItem::LocalRef => {
+                if matches!(tok, Token::Ext(_)) {
+                    self.stack.push(StackItem::ExtClass {
+                        classes: self.ext_mask_for(EXT_MASK_LOCAL),
+                        target: ExtTarget::None,
+                    });
+                }
+            }
+            StackItem::SmallIntDigit => {}
             StackItem::ExtLo {
                 class, hi, target, ..
             } => {
@@ -647,6 +669,10 @@ impl PrefixDecoder {
                         MAX_TYPES,
                         FIRST_USER_TYPE_ID
                             .saturating_add(self.bounds.num_user_types.saturating_sub(1)),
+                    ),
+                    EXT_CLASS_LOCAL => (
+                        MAX_LOCALS as u16,
+                        (self.local_depth as u16).saturating_sub(1),
                     ),
                     _ => unreachable!("mask guarantees valid EXT class"),
                 };
