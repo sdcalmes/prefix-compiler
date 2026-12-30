@@ -1,13 +1,14 @@
-//! Verified synthetic dataset generator for fine-tuning Qwen3.5-9B (Path 1: English DSL via mlx-lm,
-//! Path 2: Native 4,120-token Prefix IR with VocabMask).
+//! Verified synthetic dataset generator for fine-tuning Qwen3.5-4B / 9B (Path 1: English DSL via
+//! mlx-lm, Path 2: Native 4,120-token Prefix IR with VocabMask).
 //!
-//! Covers 41 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
+//! Covers 43 task families across 3 difficulty tiers (easy / medium / hard) and 5 task formats
 //! (from-scratch function, multi-function micro-app, multi-file architecture/consumption/refactoring,
 //! bug-fix/code-repair, and refactoring), spanning all 64 core opcodes, #0–#125 standard library
 //! intrinsics, extended stdlib (`bytes.extend`, `bytes.index_from`, `bytes.fill`, `bytes.copy_into`,
-//! endian u16/u32 helpers, `list.fill`, `ushr`), built-in types T:0–T:15, hex/binary/separator
-//! literals, `_` discard binders, module-level `const` / `pub const`, and multi-module linking
-//! (`use` / `pub fn` / `pub type` / `pub const`).
+//! endian u16/u32 helpers, `list.fill`, `ushr`, `zlib.*`, `crypto.crc32`/`adler32`,
+//! `http.parse_multipart`, `url.parse_query`, `http.start`/`close`), built-in types T:0–T:15,
+//! hex/binary/separator literals, `_` discard binders, module-level `const` / `pub const`, and
+//! multi-module linking (`use` / `pub fn` / `pub type` / `pub const`).
 //!
 //! Every generated example is compiled (via `compile` or `compile_file`), verified with
 //! `verify_module` (520-byte `VocabMask`), deduplicated globally across all splits (zero
@@ -15,7 +16,7 @@
 //! its test driver before being written to disk.
 //!
 //! Usage:
-//!   cargo run --release --example gen_dataset -- --out training/data --count 8200 --seed 42
+//!   cargo run --release --example gen_dataset -- --out training/data --count 8600 --seed 42
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -4600,30 +4601,37 @@ fn gen_net_tcp(rng: &mut Rng) -> Sample {
                 "loopback_echo",
                 "ping_tcp",
                 "echo_once",
+                "tcp_exchange",
+                "socket_echo",
             ]);
-            let prefix = *rng.pick(&["echo:", "reply:", "pong:", "ok:", "ack:"]);
+            let p_msg = *rng.pick(&["msg", "data", "payload", "text"]);
+            let prefix = *rng.pick(&[
+                "echo:", "reply:", "pong:", "ok:", "ack:", "rx:", "resp:", "srv:",
+            ]);
+            let max_bytes = *rng.pick(&[128, 256, 512, 1024]);
+            let timeout_ms = *rng.pick(&[1000, 1500, 2000, 2500, 3000]);
             let word = *rng.pick(&["hello", "ping", "world", "alpha", "beta", "gamma", "delta"]);
             let num = rng.range(10, 999);
             let payload = format!("{word}_{num}");
             let prompt = format!(
-                "Write `fn {fname} msg` that binds a loopback TCP listener on `127.0.0.1` port `0` (`defer net.close srv`), runs server & client concurrently via `task.all` where the server accepts a connection, reads up to 256 bytes, writes `\"{prefix}\"` + received text back, and the client connects to `srv.port`, writes `msg`, reads up to 256 bytes, and returns the decoded string."
+                "Write `fn {fname} {p_msg}` that binds a loopback TCP listener on `127.0.0.1` port `0` (`defer net.close srv`), runs server & client concurrently via `task.all` (timeout `{timeout_ms}` ms) where the server accepts a connection, reads up to `{max_bytes}` bytes, writes `\"{prefix}\"` + received text back, and the client connects to `srv.port`, writes `{p_msg}`, reads up to `{max_bytes}` bytes, and returns the decoded string."
             );
             let dsl = format!(
-                "fn {fname} msg\n\
+                "fn {fname} {p_msg}\n\
                  \x20\x20srv = net.tcp_listen \"127.0.0.1\" 0\n\
                  \x20\x20defer net.close srv\n\
                  \x20\x20port = srv.port\n\
                  \x20\x20server = fn ->\n\
-                 \x20\x20\x20\x20conn = net.tcp_accept srv 2000\n\
+                 \x20\x20\x20\x20conn = net.tcp_accept srv {timeout_ms}\n\
                  \x20\x20\x20\x20defer net.close conn\n\
-                 \x20\x20\x20\x20raw = net.read conn 256 2000\n\
+                 \x20\x20\x20\x20raw = net.read conn {max_bytes} {timeout_ms}\n\
                  \x20\x20\x20\x20txt = bytes.to_str raw\n\
                  \x20\x20\x20\x20net.write conn \"{prefix}$txt\"\n\
                  \x20\x20client = fn ->\n\
-                 \x20\x20\x20\x20c = net.tcp_connect \"127.0.0.1\" port 2000\n\
+                 \x20\x20\x20\x20c = net.tcp_connect \"127.0.0.1\" port {timeout_ms}\n\
                  \x20\x20\x20\x20defer net.close c\n\
-                 \x20\x20\x20\x20net.write c msg\n\
-                 \x20\x20\x20\x20bytes.to_str (net.read c 256 2000)\n\
+                 \x20\x20\x20\x20net.write c {p_msg}\n\
+                 \x20\x20\x20\x20bytes.to_str (net.read c {max_bytes} {timeout_ms})\n\
                  \x20\x20res = task.all [server client]\n\
                  \x20\x20res[1]\n"
             );
@@ -4680,7 +4688,7 @@ fn gen_net_tcp(rng: &mut Rng) -> Sample {
 }
 
 fn gen_regex_nfa(rng: &mut Rng) -> Sample {
-    match rng.range(0, 3) {
+    match rng.range(0, 4) {
         0 => {
             let fname = *rng.pick(&[
                 "extract_nums",
@@ -4688,18 +4696,51 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 "scan_ints",
                 "parse_digits",
                 "collect_nums",
+                "read_ints",
+                "pull_numbers",
+                "gather_digits",
             ]);
+            let p_text = *rng.pick(&["text", "raw", "line", "input"]);
+            let rx_var = *rng.pick(&["rx", "pat", "re_num"]);
+            let pat = *rng.pick(&["\\\\d+", "[0-9]+"]);
+            let min_v = rng.range(0, 35);
             let a = rng.range(10, 99);
             let b = rng.range(100, 999);
-            let c = rng.range(1, 9);
+            let c = rng.range(1, 30);
             let tag = *rng.pick(&["id", "code", "item", "val", "num"]);
-            let prompt = format!(
-                "Write `fn {fname} text` that compiles `re.compile \"\\\\d+\"`, finds all matches in `text` via `re.find_all`, and returns the list of matched integer values."
-            );
-            let dsl = format!(
-                "fn {fname} text\n\
-                 \x20\x20rx = re.compile \"\\\\d+\"\n\
-                 \x20\x20re.find_all rx text | map (int it.text)\n"
+            let (prompt, dsl, expected_nums) = if min_v == 0 {
+                (
+                    format!(
+                        "Write `fn {fname} {p_text}` that compiles `{rx_var} = re.compile \"{pat}\"`, finds all matches in `{p_text}` via `re.find_all`, and returns the list of matched integer values."
+                    ),
+                    format!(
+                        "fn {fname} {p_text}\n\
+                         \x20\x20{rx_var} = re.compile \"{pat}\"\n\
+                         \x20\x20re.find_all {rx_var} {p_text} | map (int it.text)\n"
+                    ),
+                    vec![a, b, c],
+                )
+            } else {
+                let kept: Vec<usize> = [a, b, c].into_iter().filter(|&v| v >= min_v).collect();
+                (
+                    format!(
+                        "Write `fn {fname} {p_text}` that compiles `{rx_var} = re.compile \"{pat}\"`, extracts all integer matches in `{p_text}` via `re.find_all`, and keeps only values `>= {min_v}`."
+                    ),
+                    format!(
+                        "fn {fname} {p_text}\n\
+                         \x20\x20{rx_var} = re.compile \"{pat}\"\n\
+                         \x20\x20re.find_all {rx_var} {p_text} | map (int it.text) | keep it >= {min_v}\n"
+                    ),
+                    kept,
+                )
+            };
+            let exp_str = format!(
+                "[{}]",
+                expected_nums
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             let driver = format!("out ({fname} \"{tag}={a}, next={b}, last={c}\")\n");
             Sample {
@@ -4709,7 +4750,7 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("[{a}, {b}, {c}]")],
+                expected_stdout: vec![exp_str],
             }
         }
         1 => {
@@ -4719,7 +4760,14 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 "extract_kv",
                 "match_kv",
                 "read_tag",
+                "decode_kv",
+                "find_binding",
+                "capture_pair",
             ]);
+            let p_s = *rng.pick(&["s", "text", "line", "raw"]);
+            let in_sep = *rng.pick(&["=", ":", "->"]);
+            let out_sep = *rng.pick(&[":", "=", "/", "|"]);
+            let fallback = *rng.pick(&["none", "missing", "empty", "unset", "n/a"]);
             let k = *rng.pick(&["host", "user", "mode", "role", "env"]);
             let v = format!(
                 "{}_{}",
@@ -4727,17 +4775,17 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 rng.range(1, 99)
             );
             let prompt = format!(
-                "Write `fn {fname} s` that uses `re.find \"(\\\\w+)=(\\\\w+)\" s` and returns `\"${{m.groups[0]}}:${{m.groups[1]}}\"` if matched, or `\"none\"` otherwise."
+                "Write `fn {fname} {p_s}` that uses `re.find \"(\\\\w+){in_sep}(\\\\w+)\" {p_s}` and returns `\"${{m.groups[0]}}{out_sep}${{m.groups[1]}}\"` if matched, or `\"{fallback}\"` otherwise."
             );
             let dsl = format!(
-                "fn {fname} s\n\
-                 \x20\x20m = re.find \"(\\\\w+)=(\\\\w+)\" s\n\
+                "fn {fname} {p_s}\n\
+                 \x20\x20m = re.find \"(\\\\w+){in_sep}(\\\\w+)\" {p_s}\n\
                  \x20\x20if m == none\n\
-                 \x20\x20\x20\x20ret \"none\"\n\
-                 \x20\x20\"${{m.groups[0]}}:${{m.groups[1]}}\"\n"
+                 \x20\x20\x20\x20ret \"{fallback}\"\n\
+                 \x20\x20\"${{m.groups[0]}}{out_sep}${{m.groups[1]}}\"\n"
             );
             let driver = format!(
-                "out ({fname} \"[{k}={v}]\")\nout ({fname} \"no_equals_here\")\n"
+                "out ({fname} \"[{k}{in_sep}{v}]\")\nout ({fname} \"no_separator_here\")\n"
             );
             Sample {
                 category: "regex_nfa",
@@ -4746,27 +4794,48 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("{k}:{v}"), "none".to_string()],
+                expected_stdout: vec![format!("{k}{out_sep}{v}"), fallback.to_string()],
             }
         }
-        _ => {
+        2 => {
             let fname = *rng.pick(&[
                 "redact_digits",
                 "mask_numbers",
                 "scrub_nums",
                 "hide_digits",
+                "censor_ints",
+                "obfuscate_nums",
+                "strip_digits",
             ]);
-            let mask = *rng.pick(&["#", "*", "X", "?"]);
+            let p_s = *rng.pick(&["s", "text", "raw", "line"]);
+            let pat = *rng.pick(&["\\\\d+", "[0-9]+"]);
+            let mask = *rng.pick(&["#", "*", "X", "?", "_", "0", "NUM", "[N]"]);
+            let pfx = *rng.pick(&["", "clean:", "redacted:", "safe:"]);
             let n1 = rng.range(100, 999);
             let n2 = rng.range(10, 99);
             let w = *rng.pick(&["order", "ticket", "acct", "ref", "case"]);
-            let prompt = format!(
-                "Write `fn {fname} s` that uses `re.replace \"\\\\d+\" s \"{mask}\"` to replace all digit runs with `\"{mask}\"`."
-            );
-            let dsl = format!(
-                "fn {fname} s\n\
-                 \x20\x20re.replace \"\\\\d+\" s \"{mask}\"\n"
-            );
+            let (prompt, dsl) = if pfx.is_empty() {
+                (
+                    format!(
+                        "Write `fn {fname} {p_s}` that uses `re.replace \"{pat}\" {p_s} \"{mask}\"` to replace all digit runs with `\"{mask}\"`."
+                    ),
+                    format!(
+                        "fn {fname} {p_s}\n\
+                         \x20\x20re.replace \"{pat}\" {p_s} \"{mask}\"\n"
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "Write `fn {fname} {p_s}` that replaces all digit runs matching `\"{pat}\"` in `{p_s}` with `\"{mask}\"` via `re.replace` and prefixes the result with `\"{pfx}\"`."
+                    ),
+                    format!(
+                        "fn {fname} {p_s}\n\
+                         \x20\x20out_s = re.replace \"{pat}\" {p_s} \"{mask}\"\n\
+                         \x20\x20\"{pfx}$out_s\"\n"
+                    ),
+                )
+            };
             let driver = format!("out ({fname} \"{w}-{n1}-{n2}\")\n");
             Sample {
                 category: "regex_nfa",
@@ -4775,7 +4844,45 @@ fn gen_regex_nfa(rng: &mut Rng) -> Sample {
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("{w}-{mask}-{mask}")],
+                expected_stdout: vec![format!("{pfx}{w}-{mask}-{mask}")],
+            }
+        }
+        _ => {
+            let fname = *rng.pick(&[
+                "is_valid_code",
+                "check_token_fmt",
+                "match_id_fmt",
+                "validate_slug",
+                "verify_code",
+                "matches_tag",
+            ]);
+            let p_s = *rng.pick(&["s", "code", "raw", "val"]);
+            let pfx = *rng.pick(&["ID", "USR", "ORD", "SKU", "JOB", "TXN", "KEY", "SRV"]);
+            let sep = *rng.pick(&["-", "_", ":"]);
+            let ok_tag = *rng.pick(&["valid", "ok", "pass", "matched"]);
+            let bad_tag = *rng.pick(&["invalid", "bad", "reject", "miss"]);
+            let num = rng.range(100, 9999);
+            let pattern = format!("^{pfx}{sep}\\\\d+$");
+            let prompt = format!(
+                "Write `fn {fname} {p_s}` that checks whether `{p_s}` matches `\"{pattern}\"` using `re.match`, returning `\"{ok_tag}\"` if true or `\"{bad_tag}\"` otherwise."
+            );
+            let dsl = format!(
+                "fn {fname} {p_s}\n\
+                 \x20\x20if re.match \"{pattern}\" {p_s}\n\
+                 \x20\x20\x20\x20ret \"{ok_tag}\"\n\
+                 \x20\x20\"{bad_tag}\"\n"
+            );
+            let driver = format!(
+                "out ({fname} \"{pfx}{sep}{num}\")\nout ({fname} \"{pfx}{sep}abc\")\n"
+            );
+            Sample {
+                category: "regex_nfa",
+                difficulty: "medium",
+                task_type: "generate",
+                prompt,
+                dsl,
+                test_driver: driver,
+                expected_stdout: vec![ok_tag.to_string(), bad_tag.to_string()],
             }
         }
     }
@@ -4841,7 +4948,13 @@ fn gen_bytes_buffers_endian(rng: &mut Rng) -> Sample {
                 "collect_markers",
                 "index_segments",
                 "locate_parts",
+                "scan_markers",
+                "extract_between",
             ]);
+            let p_raw = *rng.pick(&["raw", "buf", "data"]);
+            let p_delim = *rng.pick(&["delim", "sep", "marker"]);
+            let v_off = *rng.pick(&["offsets", "hits", "marks"]);
+            let out_sep = *rng.pick(&[":", "|", "->"]);
             let delim = *rng.pick(&["--", "::", "||", "##", "==", ";;", "@@", "~~"]);
             let w1 = format!(
                 "{}{}",
@@ -4858,29 +4971,29 @@ fn gen_bytes_buffers_endian(rng: &mut Rng) -> Sample {
                 *rng.pick(&["north", "south", "east", "west"]),
                 rng.range(1, 99)
             );
-            let fill_ch = *rng.pick(&[0x2Au8, 0x2Du8, 0x3Du8, 0x5Fu8]);
+            let fill_ch = *rng.pick(&[0x2Au8, 0x2Du8, 0x3Du8, 0x5Fu8, 0x23u8, 0x7Eu8]);
             let joined = format!("{w1}{delim}{w2}{delim}{w3}");
             let p1 = w1.len();
             let p2 = w1.len() + delim.len() + w2.len();
             let prompt = format!(
-                "Write `fn {fname} raw delim` that scans `raw` (`bytes`) without slicing using `bytes.index_from` in a `while` loop to collect all byte offsets of `delim` into a list, also copies the bytes between the first two delimiters into a `bytes.fill` buffer initialized with `0x{fill_ch:02X}` using `bytes.copy_into`, and returns `\"${{offsets}}:${{bytes.to_str mid}}\"`."
+                "Write `fn {fname} {p_raw} {p_delim}` that scans `{p_raw}` (`bytes`) without slicing using `bytes.index_from` in a `while` loop to collect all byte offsets of `{p_delim}` into `{v_off}`, also copies the bytes between the first two delimiters into a `bytes.fill` buffer initialized with `0x{fill_ch:02X}` using `bytes.copy_into`, and returns `\"${{{v_off}}}{out_sep}${{bytes.to_str mid}}\"`."
             );
             let dsl = format!(
-                "fn {fname} raw delim\n\
-                 \x20\x20offsets = []\n\
+                "fn {fname} {p_raw} {p_delim}\n\
+                 \x20\x20{v_off} = []\n\
                  \x20\x20pos = 0\n\
-                 \x20\x20dlen = len delim\n\
+                 \x20\x20dlen = len {p_delim}\n\
                  \x20\x20while true\n\
-                 \x20\x20\x20\x20found = bytes.index_from raw delim pos\n\
+                 \x20\x20\x20\x20found = bytes.index_from {p_raw} {p_delim} pos\n\
                  \x20\x20\x20\x20if found == none\n\
                  \x20\x20\x20\x20\x20\x20break\n\
-                 \x20\x20\x20\x20offsets.push found\n\
+                 \x20\x20\x20\x20{v_off}.push found\n\
                  \x20\x20\x20\x20pos = found + dlen\n\
-                 \x20\x20span = offsets[1] - (offsets[0] + dlen)\n\
+                 \x20\x20span = {v_off}[1] - ({v_off}[0] + dlen)\n\
                  \x20\x20mid = bytes.new span\n\
                  \x20\x20bytes.fill mid 0x{fill_ch:02X}\n\
-                 \x20\x20bytes.copy_into mid 0 raw (offsets[0] + dlen) span\n\
-                 \x20\x20\"$offsets:${{bytes.to_str mid}}\"\n"
+                 \x20\x20bytes.copy_into mid 0 {p_raw} ({v_off}[0] + dlen) span\n\
+                 \x20\x20\"${v_off}{out_sep}${{bytes.to_str mid}}\"\n"
             );
             let driver = format!(
                 "out ({fname} (bytes.from_str \"{joined}\") (bytes.from_str \"{delim}\"))\n"
@@ -4892,7 +5005,7 @@ fn gen_bytes_buffers_endian(rng: &mut Rng) -> Sample {
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("[{p1}, {p2}]:{w2}")],
+                expected_stdout: vec![format!("[{p1}, {p2}]{out_sep}{w2}")],
             }
         }
         _ => {
@@ -5107,8 +5220,14 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
                 "pack_verify",
                 "codec_probe",
                 "deflate_audit",
+                "verify_codecs",
+                "gzip_zlib_test",
+                "measure_compress",
             ]);
-            let level = rng.range(1, 10);
+            let p_text = *rng.pick(&["text", "raw", "data", "src"]);
+            let z_level = rng.range(1, 10);
+            let g_level = rng.range(1, 10);
+            let d_level = rng.range(1, 10);
             let reps = rng.range(16, 48);
             let word = *rng.pick(&[
                 "alpha", "beacon", "cipher", "delta", "epoch", "frame", "glyph", "helix",
@@ -5117,18 +5236,20 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
             let sep = *rng.pick(&["-", ":", "_", "/"]);
             let suffix = rng.range(10, 99);
             let text = format!("{word}{sep}{suffix} ").repeat(reps);
-            let z_len = prefix_compiler::codec_native::zlib_compress(text.as_bytes(), level as u8).len();
-            let g_len = prefix_compiler::codec_native::gzip_compress(text.as_bytes(), level as u8).len();
+            let z_len =
+                prefix_compiler::codec_native::zlib_compress(text.as_bytes(), z_level as u8).len();
+            let g_len =
+                prefix_compiler::codec_native::gzip_compress(text.as_bytes(), g_level as u8).len();
             let prompt = format!(
-                "Write a `.plang` function `fn {fname} text` that compresses `text` with `zlib.compress text {level}`, `zlib.gzip text {level}`, and `zlib.deflate text {level}`, verifies all three round-trip back to `text` via `zlib.decompress`, `zlib.gunzip`, and `zlib.inflate` + `bytes.to_str`, and returns `{{ok: bool, shrunk: len z < len text and len g < len text, zlen: len z, glen: len g}}`."
+                "Write a `.plang` function `fn {fname} {p_text}` that compresses `{p_text}` with `zlib.compress {p_text} {z_level}`, `zlib.gzip {p_text} {g_level}`, and `zlib.deflate {p_text} {d_level}`, verifies all three round-trip back to `{p_text}` via `zlib.decompress`, `zlib.gunzip`, and `zlib.inflate` + `bytes.to_str`, and returns `{{ok: bool, shrunk: len z < len {p_text} and len g < len {p_text}, zlen: len z, glen: len g}}`."
             );
             let dsl = format!(
-                "fn {fname} text\n\
-                 \x20\x20z = zlib.compress text {level}\n\
-                 \x20\x20g = zlib.gzip text {level}\n\
-                 \x20\x20d = zlib.deflate text {level}\n\
-                 \x20\x20ok = bytes.to_str (zlib.decompress z) == text and bytes.to_str (zlib.gunzip g) == text and bytes.to_str (zlib.inflate d) == text\n\
-                 \x20\x20shrunk = len z < len text and len g < len text\n\
+                "fn {fname} {p_text}\n\
+                 \x20\x20z = zlib.compress {p_text} {z_level}\n\
+                 \x20\x20g = zlib.gzip {p_text} {g_level}\n\
+                 \x20\x20d = zlib.deflate {p_text} {d_level}\n\
+                 \x20\x20ok = bytes.to_str (zlib.decompress z) == {p_text} and bytes.to_str (zlib.gunzip g) == {p_text} and bytes.to_str (zlib.inflate d) == {p_text}\n\
+                 \x20\x20shrunk = len z < len {p_text} and len g < len {p_text}\n\
                  \x20\x20{{ok shrunk zlen: len z glen: len g}}\n"
             );
             let shrunk = z_len < text.len() && g_len < text.len();
@@ -5147,14 +5268,37 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
             }
         }
         1 => {
-            // Variant 1: CRC-32 + Adler-32 checksum packet with big-endian binary framing
+            // Variant 1: Magic + CRC-32 + Adler-32 checksum packet with binary framing
             let fname = *rng.pick(&[
                 "frame_checksums",
                 "packet_digest",
                 "verify_sums",
                 "crc_adler_pack",
                 "chunk_integrity",
+                "checksum_frame",
+                "digest_header",
+                "pack_checksums",
             ]);
+            let p_payload = *rng.pick(&["payload", "data", "raw", "chunk"]);
+            let magic = rng.range(0x1000, 0xFFFE) as u16;
+            let big_endian = rng.range(0, 2) == 0;
+            let (push16, push32, read16, read32, endian_desc) = if big_endian {
+                (
+                    "bytes.push_u16_be",
+                    "bytes.push_u32_be",
+                    "bytes.u16_be",
+                    "bytes.u32_be",
+                    "big-endian",
+                )
+            } else {
+                (
+                    "bytes.push_u16_le",
+                    "bytes.push_u32_le",
+                    "bytes.u16_le",
+                    "bytes.u32_le",
+                    "little-endian",
+                )
+            };
             let tag = *rng.pick(&["IHDR", "IDAT", "DATA", "BLOB", "SYNC", "META", "AUTH", "BODY"]);
             let payload_word = *rng.pick(&[
                 "telemetry", "snapshot", "payload", "manifest", "journal", "archive", "vector",
@@ -5166,16 +5310,17 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
             let crc = prefix_compiler::codec_native::crc32(payload.as_bytes()) as i64;
             let adler = prefix_compiler::codec_native::adler32(payload.as_bytes()) as i64;
             let prompt = format!(
-                "Write a `.plang` function `fn {fname} payload` that computes `crc = crypto.crc32 payload` and `adler = crypto.adler32 payload`, packs both into an 8-byte buffer using `bytes.new 0`, `bytes.push_u32_be`, and returns `{{crc, adler, round_ok: bytes.u32_be buf 0 == crc and bytes.u32_be buf 4 == adler}}`."
+                "Write a `.plang` function `fn {fname} {p_payload}` that computes `crc = crypto.crc32 {p_payload}` and `adler = crypto.adler32 {p_payload}`, packs a 10-byte {endian_desc} header (`0x{magic:04X}`, `crc`, `adler`) into `buf = bytes.new 0` using `{push16}` and `{push32}`, and returns `{{crc, adler, round_ok: {read16} buf 0 == 0x{magic:04X} and {read32} buf 2 == crc and {read32} buf 6 == adler}}`."
             );
             let dsl = format!(
-                "fn {fname} payload\n\
-                 \x20\x20crc = crypto.crc32 payload\n\
-                 \x20\x20adler = crypto.adler32 payload\n\
+                "fn {fname} {p_payload}\n\
+                 \x20\x20crc = crypto.crc32 {p_payload}\n\
+                 \x20\x20adler = crypto.adler32 {p_payload}\n\
                  \x20\x20buf = bytes.new 0\n\
-                 \x20\x20bytes.push_u32_be buf crc\n\
-                 \x20\x20bytes.push_u32_be buf adler\n\
-                 \x20\x20round_ok = bytes.u32_be buf 0 == crc and bytes.u32_be buf 4 == adler\n\
+                 \x20\x20{push16} buf 0x{magic:04X}\n\
+                 \x20\x20{push32} buf crc\n\
+                 \x20\x20{push32} buf adler\n\
+                 \x20\x20round_ok = {read16} buf 0 == 0x{magic:04X} and {read32} buf 2 == crc and {read32} buf 6 == adler\n\
                  \x20\x20{{crc adler round_ok}}\n"
             );
             let driver = format!(
@@ -5199,9 +5344,18 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
                 "inspect_multipart",
                 "read_upload_part",
                 "decode_form_data",
+                "unpack_upload",
+                "parse_upload_body",
+                "audit_multipart",
             ]);
-            let field_key = *rng.pick(&["title", "label", "tag", "author", "category"]);
-            let file_key = *rng.pick(&["file", "image", "asset", "blob", "doc"]);
+            let p_ct = *rng.pick(&["ct", "ctype", "content_type"]);
+            let p_body = *rng.pick(&["body", "raw", "payload"]);
+            let field_key = *rng.pick(&[
+                "title", "label", "tag", "author", "category", "name", "slug", "owner",
+            ]);
+            let file_key = *rng.pick(&[
+                "file", "image", "asset", "blob", "doc", "upload", "media", "data",
+            ]);
             let field_val = format!(
                 "{}_{}",
                 rng.pick(&["thumb", "avatar", "banner", "clip", "draft", "report"]),
@@ -5220,11 +5374,11 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
             let bnd = format!("PlangBnd{}", rng.range(1000, 9999));
             let fcrc = prefix_compiler::codec_native::crc32(file_body.as_bytes()) as i64;
             let prompt = format!(
-                "Write a `.plang` function `fn {fname} ct body` that parses a `multipart/form-data` payload with `http.parse_multipart ct body` and returns `{{field: mp.fields[\"{field_key}\"], fname: f.filename, fsize: len f.bytes, fcrc: crypto.crc32 f.bytes, count: len mp.parts}}` where `f = mp.files[\"{file_key}\"]`."
+                "Write a `.plang` function `fn {fname} {p_ct} {p_body}` that parses a `multipart/form-data` payload with `http.parse_multipart {p_ct} {p_body}` and returns `{{field: mp.fields[\"{field_key}\"], fname: f.filename, fsize: len f.bytes, fcrc: crypto.crc32 f.bytes, count: len mp.parts}}` where `f = mp.files[\"{file_key}\"]`."
             );
             let dsl = format!(
-                "fn {fname} ct body\n\
-                 \x20\x20mp = http.parse_multipart ct body\n\
+                "fn {fname} {p_ct} {p_body}\n\
+                 \x20\x20mp = http.parse_multipart {p_ct} {p_body}\n\
                  \x20\x20f = mp.files[\"{file_key}\"]\n\
                  \x20\x20field = mp.fields[\"{field_key}\"]\n\
                  \x20\x20fname = f.filename\n\
@@ -5246,7 +5400,10 @@ fn gen_zlib_checksums_multipart(rng: &mut Rng) -> Sample {
                 prompt,
                 dsl,
                 test_driver: driver,
-                expected_stdout: vec![format!("{field_val}|{file_name}|{}|{fcrc}|2", file_body.len())],
+                expected_stdout: vec![format!(
+                    "{field_val}|{file_name}|{}|{fcrc}|2",
+                    file_body.len()
+                )],
             }
         }
     }

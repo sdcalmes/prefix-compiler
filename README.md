@@ -81,18 +81,19 @@ python3 examples/docdb/benchmark_large_n.py
 
 > On the MiniDocDB codebase, v0.1 Prefix IR uses **3.2× fewer tokens than Python** (~6,090 BPE) and **4.8× fewer tokens than core Rust** (~9,111 BPE), with **9.4× fewer constrained information bits** than core Rust — and compiles via `prefix-compiler build` into a standalone 984 KB native binary that outperforms Python across every metric (**3.8× faster load, 2.4× less RAM, 3.8× higher concurrent throughput, 4.7× faster 10k queries, and 3.6× faster 10k aggregations**, landing within **1.4×** of hand-written statically-typed Rust on 10k aggregations).
 
-## Fine-Tuning on Apple Silicon (`Qwen3.5-9B-4bit` via MLX)
+## Fine-Tuning on Apple Silicon (`Qwen3.5-4B` / `9B` via MLX)
 
-See [`training/README.md`](training/README.md) for the complete end-to-end guide. Quick start on a 36 GB M3 MacBook Pro:
+See [`training/README.md`](training/README.md) for the complete end-to-end guide. Quick start on Apple Silicon (16–36 GB):
 
 ```bash
-# 1. Generate 5,800 globally unique, compiler- & VM-verified examples across 29 task families (including multi-file projects)
-cargo run --release --example gen_dataset -- --out training/data --count 5800
+# 1. Generate 8,600 globally unique, compiler- & VM-verified examples across 43 task families (including multi-file projects)
+cargo run --release --example gen_dataset -- --out training/data --count 8600
 
 # 2. Verify the evaluation harness & Rust FFI logit mask
 python3 training/eval_model.py --backend gold
 python3 training/prefix_mask.py
 
-# 3. Run QLoRA fine-tuning on Apple Silicon (mlx-lm)
-bash training/train_mlx.sh
+# 3. Run smoke test, then QLoRA fine-tuning on Apple Silicon (mlx-lm)
+./training/train_mlx.sh --smoke
+SKIP_GEN=1 ./training/train_mlx.sh
 ```

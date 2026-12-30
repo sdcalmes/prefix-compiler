@@ -77,18 +77,25 @@ class PrefixMaskDecoder:
             num_user_fns, num_strs, num_keys, num_user_types
         )
 
+    def _require_open(self) -> int:
+        if not self._ptr:
+            raise RuntimeError("PrefixMaskDecoder has been closed")
+        return self._ptr
+
     def register_fn_arity(
         self, fn_id: int, min_arity: int, max_arity: int | None = None
     ) -> None:
         """Pre-register a legal `[min_arity, max_arity]` range for user/sidecar function `#128+`."""
+        ptr = self._require_open()
         hi = min_arity if max_arity is None else max_arity
-        rc = int(self._lib.plang_decoder_register_fn_arity(self._ptr, fn_id, min_arity, hi))
+        rc = int(self._lib.plang_decoder_register_fn_arity(ptr, fn_id, min_arity, hi))
         if rc != 0:
             raise RuntimeError("plang_decoder_register_fn_arity failed")
 
     def allowed_mask_words(self) -> tuple[list[int], int]:
         """Returns (65 u64 BitSet words [520 bytes], allowed_token_count)."""
-        count = int(self._lib.plang_decoder_allowed_mask(self._ptr, self._buf))
+        ptr = self._require_open()
+        count = int(self._lib.plang_decoder_allowed_mask(ptr, self._buf))
         return list(self._buf), count
 
     def allowed_ids(self) -> list[int]:
@@ -113,18 +120,27 @@ class PrefixMaskDecoder:
         return mask
 
     def feed(self, vocab_id: int) -> None:
-        rc = int(self._lib.plang_decoder_feed(self._ptr, vocab_id))
+        ptr = self._require_open()
+        rc = int(self._lib.plang_decoder_feed(ptr, vocab_id))
         if rc != 0:
             raise ValueError(f"VocabId {vocab_id} rejected by PrefixDecoder grammar mask")
 
     @property
     def is_complete(self) -> bool:
-        return bool(self._lib.plang_decoder_is_complete(self._ptr))
+        ptr = self._require_open()
+        return bool(self._lib.plang_decoder_is_complete(ptr))
 
     def close(self) -> None:
         if getattr(self, "_ptr", None):
             self._lib.plang_decoder_free(self._ptr)
             self._ptr = None
+
+    def __enter__(self) -> PrefixMaskDecoder:
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def __del__(self) -> None:
         self.close()

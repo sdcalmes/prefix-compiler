@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated compiler + VM evaluation harness for Qwen3.5-9B (base vs. LoRA) on the v0.1 DSL.
+"""Automated compiler + VM evaluation harness for Qwen3.5-4B/9B (base vs. LoRA) on the v0.1 DSL.
 
 Scores every generated solution directly against the Rust `prefix-compiler` binary:
   - Compile + Grammar-Mask Verification Rate (`check`)
@@ -13,14 +13,17 @@ Examples:
   python3 training/eval_model.py --backend gold
   python3 training/eval_model.py --backend gold --eval-file training/data/eval_hard.jsonl
 
-  # 2. Evaluate a local MLX model (base or fine-tuned) on your MacBook Pro:
-  python3 training/eval_model.py --backend mlx --model mlx-community/Qwen3.5-9B-4bit --limit 50
-  python3 training/eval_model.py --backend mlx --model mlx-community/Qwen3.5-9B-4bit \
-      --adapter-path training/adapters/qwen35-9b-plang --limit 50
+  # 2. Evaluate base Qwen3.5-4B (use --no-thinking to avoid burning tokens on CoT):
+  python3 training/eval_model.py --backend mlx --model mlx-community/Qwen3.5-4B-MLX-4bit \
+      --no-thinking --limit 43
 
-  # 3. Evaluate via an OpenAI-compatible local server (mlx_lm.server, Ollama, LM Studio):
+  # 3. Evaluate fine-tuned LoRA adapter (default template matches mlx-lm ChatDataset training):
+  python3 training/eval_model.py --backend mlx --model mlx-community/Qwen3.5-4B-MLX-4bit \
+      --adapter-path training/adapters/qwen35-4b-plang
+
+  # 4. Evaluate via an OpenAI-compatible local server (mlx_lm.server, Ollama, LM Studio):
   python3 training/eval_model.py --backend openai --base-url http://127.0.0.1:8080/v1 \
-      --model mlx-community/Qwen3.5-9B-4bit --limit 50
+      --model mlx-community/Qwen3.5-4B-MLX-4bit --no-thinking --limit 43
 """
 
 from __future__ import annotations
@@ -123,11 +126,21 @@ class MockHttpServer:
 
 
 def strip_code_fences(text: str) -> str:
-    """Strip optional thinking tags or markdown fences if a base model emits them."""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    """Strip Qwen3.5 thinking blocks (full or prompt-prefilled) and markdown fences."""
+    # Qwen3.5's default chat template appends `<think>\n` to the prompt, so the model's
+    # completion begins inside the thinking block and only emits the closing `</think>`.
+    # Taking everything after the last `</think>` handles both `<think>...</think>code`
+    # and prompt-prefilled `...</think>code` (including empty `\n</think>\n\n` from LoRA).
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1]
+    # Also strip any unclosed `<think>...` block if generation hit max_tokens mid-thought.
+    text = re.sub(r"<think>.*$", "", text, flags=re.DOTALL).strip()
     m = re.search(r"```[a-zA-Z0-9_-]*\n(.*?)```", text, flags=re.DOTALL)
     if m:
         return m.group(1).strip() + "\n"
+    if text.startswith("```"):
+        lines = text.splitlines()
+        return "\n".join(lines[1:]).strip() + "\n"
     return text.strip() + "\n"
 
 
@@ -143,8 +156,12 @@ def parse_multi_file_blocks(code: str, default_entry: str = "main.plang") -> dic
                 files[cur_name] = "\n".join(cur_lines).rstrip() + "\n"
                 cur_lines = []
             raw_name = s[len("# === file:") : -len("===")].strip()
-            # Keep safe basename only (prevent directory traversal)
-            cur_name = Path(raw_name).name
+            # Keep safe basename only (prevent directory traversal or empty/dot paths)
+            safe_name = Path(raw_name).name if raw_name else ""
+            if safe_name and safe_name not in (".", "..") and "\x00" not in safe_name:
+                cur_name = safe_name
+            else:
+                cur_name = None
             continue
         if cur_name is not None:
             cur_lines.append(line)
@@ -196,19 +213,26 @@ def verify_and_run_solution(
             )
 
         for fname, fbody in unpacked.items():
-            (tmp_path / fname).write_text(fbody, encoding="utf-8")
+            try:
+                (tmp_path / fname).write_text(fbody, encoding="utf-8")
+            except OSError as exc:
+                return False, False, 0, f"invalid filename `{fname}`: {exc}"
 
         entry_path = tmp_path / entry_file
         if not entry_path.exists():
             return False, False, 0, f"missing entry file `{entry_file}`"
 
-        chk = subprocess.run(
-            [str(compiler_bin), "check", str(entry_path)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env=run_env,
-        )
+        try:
+            chk = subprocess.run(
+                [str(compiler_bin), "check", str(entry_path)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=run_env,
+            )
+        except subprocess.TimeoutExpired:
+            return False, False, 0, "compile timeout (>5s)"
+
         if chk.returncode != 0:
             err = (
                 (chk.stderr or chk.stdout).strip().splitlines()[0]
@@ -222,13 +246,17 @@ def verify_and_run_solution(
 
         entry_orig = entry_path.read_text(encoding="utf-8")
         entry_path.write_text(f"{entry_orig}\n{test_driver}\n", encoding="utf-8")
-        run = subprocess.run(
-            [str(compiler_bin), "run", str(entry_path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=run_env,
-        )
+        try:
+            run = subprocess.run(
+                [str(compiler_bin), "run", str(entry_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=run_env,
+            )
+        except subprocess.TimeoutExpired:
+            return True, False, ir_tokens, "runtime: timeout (>10s)"
+
         if run.returncode != 0:
             err = (
                 (run.stderr or run.stdout).strip().splitlines()[0]
@@ -254,9 +282,10 @@ def make_generator(args: argparse.Namespace):
 
     if args.backend == "openai":
         url = args.base_url.rstrip("/") + "/chat/completions"
+        api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
 
         def gen_openai(row: dict) -> str:
-            payload = {
+            payload: dict = {
                 "model": args.model,
                 "temperature": args.temperature,
                 "max_tokens": args.max_tokens,
@@ -265,19 +294,32 @@ def make_generator(args: argparse.Namespace):
                     {"role": "user", "content": row["prompt"]},
                 ],
             }
+            if args.no_thinking:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
             )
             with urllib.request.urlopen(req, timeout=120) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            return strip_code_fences(data["choices"][0]["message"]["content"])
+            content = data["choices"][0]["message"].get("content") or ""
+            return strip_code_fences(content)
 
         return gen_openai
 
     if args.backend == "mlx":
         from mlx_lm import generate, load  # type: ignore
+
+        try:
+            from mlx_lm.sample_utils import make_sampler  # type: ignore
+
+            sampler = make_sampler(temp=args.temperature)
+        except ImportError:
+            sampler = None
 
         model, tokenizer = load(args.model, adapter_path=args.adapter_path)
 
@@ -286,16 +328,26 @@ def make_generator(args: argparse.Namespace):
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": row["prompt"]},
             ]
-            prompt = tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-            out = generate(
-                model,
-                tokenizer,
-                prompt=prompt,
-                max_tokens=args.max_tokens,
-                verbose=False,
-            )
+            template_kwargs: dict = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
+            if args.no_thinking:
+                template_kwargs["enable_thinking"] = False
+            try:
+                prompt = tokenizer.apply_chat_template(messages, **template_kwargs)
+            except TypeError:
+                template_kwargs.pop("enable_thinking", None)
+                prompt = tokenizer.apply_chat_template(messages, **template_kwargs)
+
+            gen_kwargs: dict = {
+                "prompt": prompt,
+                "max_tokens": args.max_tokens,
+                "verbose": False,
+            }
+            if sampler is not None:
+                gen_kwargs["sampler"] = sampler
+            out = generate(model, tokenizer, **gen_kwargs)
             return strip_code_fences(out)
 
         return gen_mlx
@@ -309,17 +361,30 @@ def main() -> None:
     )
     parser.add_argument("--eval-file", default="training/data/eval_suite.jsonl")
     parser.add_argument("--backend", choices=["gold", "mlx", "openai"], default="gold")
-    parser.add_argument("--model", default="mlx-community/Qwen3.5-9B-4bit")
+    parser.add_argument("--model", default="mlx-community/Qwen3.5-4B-MLX-4bit")
     parser.add_argument("--adapter-path", default=None)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--api-key", default=None)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Pass enable_thinking=False to chat template (recommended for base Qwen3.5; omit for mlx-lm LoRA adapters trained with default ChatDataset)",
+    )
+    parser.add_argument(
+        "--save-results",
+        default=None,
+        help="Optional path to write per-task evaluation results as JSONL",
+    )
     parser.add_argument("--limit", type=int, default=0, help="0 = evaluate all tasks")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
     compiler_bin = find_compiler_bin(root)
-    eval_path = root / args.eval_file
+    eval_path = Path(args.eval_file)
+    if not eval_path.is_absolute():
+        eval_path = root / eval_path
     if not eval_path.exists():
         print(f"Eval file not found: {eval_path}. Run gen_dataset first.", file=sys.stderr)
         sys.exit(1)
@@ -335,6 +400,12 @@ def main() -> None:
     needs_mock = any("MOCK_URL" in row.get("test_driver", "") for row in rows)
     mock_srv = MockHttpServer() if needs_mock else None
     extra_env = {"MOCK_URL": mock_srv.base_url} if mock_srv else None
+
+    results_fp = None
+    if args.save_results:
+        out_p = Path(args.save_results)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        results_fp = out_p.open("w", encoding="utf-8")
 
     try:
         generate_fn = make_generator(args)
@@ -379,8 +450,27 @@ def main() -> None:
                 cat_pass[cat] += 1
                 diff_pass[diff] += 1
                 type_pass[ttype] += 1
-            elif len(sample_failures) < 5:
+            elif len(sample_failures) < 10:
                 sample_failures.append((cat, err))
+
+            if results_fp is not None:
+                results_fp.write(
+                    json.dumps(
+                        {
+                            "idx": idx,
+                            "category": cat,
+                            "difficulty": diff,
+                            "task_type": ttype,
+                            "compiled": ok_compile,
+                            "passed": ok_run,
+                            "ir_tokens": ir_toks,
+                            "error": err,
+                            "generated": code,
+                        }
+                    )
+                    + "\n"
+                )
+                results_fp.flush()
 
             if idx % 25 == 0 or idx == total:
                 print(
@@ -395,6 +485,9 @@ def main() -> None:
         )
         if args.adapter_path:
             print(f"Adapter:            {args.adapter_path}")
+        if args.backend != "gold":
+            print(f"Thinking mode:      {'off (--no-thinking)' if args.no_thinking else 'template default'}")
+            print(f"Temperature:        {args.temperature}")
         print(f"Eval file:          {args.eval_file}")
         print(f"Tasks evaluated:    {total} in {dt:.2f}s")
         print(f"Compile+Verify:     {compiled}/{total} ({100.0 * compiled / total:.1f}%)")
@@ -419,7 +512,7 @@ def main() -> None:
         for cat in sorted(cat_total):
             c_tot = cat_total[cat]
             c_ok = cat_pass[cat]
-            print(f"  {cat:<14} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
+            print(f"  {cat:<28} {c_ok:3d}/{c_tot:<3d} ({100.0 * c_ok / c_tot:5.1f}%)")
 
         if sample_failures:
             print("\nFirst failure samples:")
@@ -429,6 +522,8 @@ def main() -> None:
         if args.backend == "gold" and passed != total:
             sys.exit(1)
     finally:
+        if results_fp is not None:
+            results_fp.close()
         if mock_srv:
             mock_srv.close()
 

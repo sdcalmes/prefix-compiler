@@ -1,40 +1,65 @@
-# mlx-lm QLoRA configuration tuned for Qwen3.5-9B-4bit on a 36 GB M3 MacBook Pro.
+# mlx-lm QLoRA configuration tuned for Qwen3.5-4B-MLX-4bit on Apple Silicon (16-36 GB).
 # Run via:
-#   mlx_lm.lora --config training/lora_config.yaml
+#   python3 -m mlx_lm lora --config training/lora_config.yaml
+#
+# Model alternatives (override with `--model` or `MODEL=... ./training/train_mlx.sh`):
+#   - mlx-community/Qwen3.5-4B-MLX-4bit   (~2.9 GB weights, fast, fits 16-36 GB Macs)
+#   - mlx-community/Qwen3.5-4B-MLX-8bit   (~5.0 GB weights, higher precision on 36 GB Macs)
+#   - mlx-community/Qwen3.5-9B-4bit       (larger 9B target on 36 GB Macs)
 
-model: "mlx-community/Qwen3.5-9B-4bit"
+model: "mlx-community/Qwen3.5-4B-MLX-4bit"
 train: true
 fine_tune_type: lora
 data: "training/data"
-adapter_path: "training/adapters/qwen35-9b-plang"
+adapter_path: "training/adapters/qwen35-4b-plang"
 
-# Memory-safe batching for 36 GB unified memory + Qwen3.5 hybrid DeltaNet layers
-# 2048 tokens cleanly fits 3-file projects, context-file prompts, and refactor pairs
+# Memory-safe batching for Qwen3.5 hybrid Gated DeltaNet layers.
+# Longest multi-file examples are ~5,550 chars (~2,100-2,300 BPE tokens), so 2560 avoids
+# truncation and prevents mask_prompt NaN when a prompt reaches max_seq_length.
+# (mlx-lm pads dynamically per batch, so typical ~1,600-token rows pay zero extra RAM.)
 batch_size: 1
 grad_accumulation_steps: 8
 grad_checkpoint: true
-max_seq_length: 2048
+max_seq_length: 2560
 
-# Train only on assistant (DSL code) tokens, not the system/user prompt
+# Train only on assistant completion tokens, not the system/user prompt
 mask_prompt: true
 
-# Training schedule (~2.24 epochs over 4,640 train examples at eff. batch size 8)
-iters: 1300
-learning_rate: 1.5e-4
+# Explicit AdamW with bias_correction: true (MLX defaults bias_correction to false,
+# which causes 3-6x early-step overshoot without gradient clipping).
+optimizer: adamw
+optimizer_config:
+  adamw:
+    bias_correction: true
+    weight_decay: 0.01
+
+# Training schedule:
+#   - In mlx-lm, `iters` counts MICRO-STEPS (batches of `batch_size`), NOT optimizer updates.
+#   - 6,880 micro-steps at batch_size=1 = 1.0 full epoch over train.jsonl (8,600 * 0.8).
+#   - With grad_accumulation_steps=8, that is 860 optimizer updates.
+#   - `lr_schedule` steps once per optimizer update (43 warmup + 817 cosine decay = 860).
+#   - Note: `learning_rate` is ignored by mlx-lm when `lr_schedule` is set, kept here for reference.
+iters: 6880
+learning_rate: 1.0e-4
 lr_schedule:
   name: cosine_decay
-  warmup: 65
-  arguments: [1.5e-4, 1300, 1.5e-5]
+  warmup: 43
+  arguments: [1.0e-4, 817, 1.0e-5]
 
-# LoRA hyperparameters (applied across the top 16 layers; set num_layers: -1 for all 32)
+# LoRA hyperparameters:
+#   - Qwen3.5-4B has 32 layers; num_layers: 16 adapts the top half (set -1 for all 32).
+#   - CRITICAL: In mlx-lm, `scale` is applied directly as `y + scale * (x @ A @ B)` — it is
+#     `alpha / rank`, NOT `lora_alpha` like Hugging Face PEFT.
+#   - rank=16 + scale=2.0 equals PEFT alpha=32, and `scale * peak_lr = 2.0e-4` (matching
+#     mlx-lm's safe default `scale=20.0 * lr=1e-5 = 2.0e-4`).
 num_layers: 16
 lora_parameters:
   rank: 16
-  scale: 32.0
+  scale: 2.0
   dropout: 0.05
 
-steps_per_report: 25
-steps_per_eval: 150
+steps_per_report: 40
+steps_per_eval: 400
 val_batches: 32
-save_every: 300
+save_every: 860
 seed: 42
