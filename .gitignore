@@ -7,9 +7,10 @@
 __pycache__/
 *.py[cod]
 
-# Generated training datasets & LoRA adapter weights (regenerate via `gen_dataset`)
+# Generated training datasets, eval results & LoRA adapter weights
 training/data/
 training/adapters/
+training/results/
 
 # OS & editor files
 .DS_Store
